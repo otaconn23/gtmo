@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GTMO — Google Takeout Media Organizer (v3.0).
+"""GTMO — Google Takeout Media Organizer (v4.0).
 
 Unpacks Google Takeout ZIP archives (via 7-Zip or Python zipfile), generates a
 manifest (JSON, CSV entries table, and readable summary text), reads manifest.csv
@@ -11,12 +11,15 @@ stamps metadata only when missing or differing, and syncs OS timestamps.
 Album names are derived dynamically from the Takeout archive path structure —
 nothing is hardcoded.
 
-Single-file rebuild of v2.14 with:
+Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 workflows with:
 - Typed dataclasses for all data structures
 - Protocol-based tool abstraction (7-Zip, ExifTool)
 - Pipeline stages as focused functions with dependency injection
 - Parallel execution for hashing, EXIF read/write, date resolution
 - Structured logging with documented error codes
+- Safe ZIP extraction and run-scoped staging cleanup
+- Deterministic duplicate handling
+- Reversible JSON sidecar archiving to ./json
 - Interactive CLI with prompts (no flags required)
 """
 
@@ -40,11 +43,31 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Protocol
 
+
+
+def walk(root: Path, topdown: bool = True):
+    """Path-based os.walk with deterministic ordering (Python 3.10+)."""
+    for base, dirs, files in os.walk(root, topdown=topdown):
+        dirs.sort(key=str.lower)
+        files.sort(key=str.lower)
+        yield Path(base), dirs, files
+
+
+def safe_member_path(name: str) -> Optional[Path]:
+    """Reject absolute, drive-qualified, traversal, and empty ZIP member paths."""
+    raw = name.replace("\\", "/")
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return Path(*parts)
+
 # ═══════════════════════════════════════════════════════════════════════════
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "3.0.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.0.0"
 SUB = "Unpacks Takeout exports, flattens folders, stamps true dates, and cleans duplicates."
 
 MNF_JSON = "manifest.json"
@@ -190,7 +213,7 @@ class RunStats:
     from_exif: int = 0
     unresolved: int = 0
     synced: int = 0
-    cleaned_jsons: int = 0
+    cleaned_jsons: int = 0  # JSON sidecars moved to ./json
     skipped: int = 0
     needs_attn: int = 0
 
@@ -208,6 +231,7 @@ class Config:
     chunk_size: int = 200
     hash_chunk_mb: int = 1
     album_filter: Optional[str] = None
+    move_json: bool = True
 
     @property
     def manifest_json(self) -> Path:
@@ -562,8 +586,11 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                         "file_count": len(blocks), "uncompressed_bytes": sum(sizes),
                     })
                     for b in blocks:
-                        nm = b["Path"].replace("\\", "/").strip("/")
-                        ps = [p for p in nm.split("/") if p]
+                        safe = safe_member_path(b["Path"])
+                        if safe is None:
+                            continue
+                        nm = safe.as_posix()
+                        ps = list(safe.parts)
                         fn = ps[-1] if ps else nm
                         ext = Path(fn).suffix.lower()
                         sz = int(b["Size"]) if b.get("Size", "").isdigit() else None
@@ -587,8 +614,11 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                             "file_count": len(infos), "uncompressed_bytes": sum(inf.file_size for inf in infos),
                         })
                         for inf in infos:
-                            nm = inf.filename.replace("\\", "/").strip("/")
-                            ps = [p for p in nm.split("/") if p]
+                            safe = safe_member_path(inf.filename)
+                            if safe is None:
+                                continue
+                            nm = safe.as_posix()
+                            ps = list(safe.parts)
                             fn = ps[-1] if ps else nm
                             ext = Path(fn).suffix.lower()
                             album = detect_album(config.target_dir, config.target_dir / Path(*ps)) if len(ps) > 1 else None
@@ -605,7 +635,7 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
         elif entry.is_dir():
             low = entry.name.lower()
             if not low.startswith("_stage_") and (low == "takeout" or low.startswith("takeout-")):
-                for dp, _, fs in entry.walk():
+                for dp, _, fs in walk(entry):
                     for fn in fs:
                         fp = dp / fn
                         rel = fp.relative_to(config.target_dir).as_posix()
@@ -746,7 +776,7 @@ def load_csv_index(config: Config, extra_roots: list[Path] = None) -> tuple[dict
         if not rk or rk in seen_roots or not r.exists():
             continue
         seen_roots.add(rk)
-        for dp, _, fs in r.walk():
+        for dp, _, fs in walk(r):
             for fn in fs:
                 low = fn.lower()
                 if low in ("manifest.csv", "list.csv"):
@@ -774,7 +804,7 @@ def load_csv_index(config: Config, extra_roots: list[Path] = None) -> tuple[dict
                         continue
                     sz_raw = (row.get("sizeBytes") or row.get("size") or "").strip()
                     sz = int(sz_raw) if sz_raw.isdigit() else None
-                    by_name[fn.lower()].append((dt, sz, row.get("sourceAlbumTitle") or ""))
+                    by_name[fn.lower()].append((dt, sz, row.get("sourceAlbumTitle") or row.get("albumTitle") or ""))
                     total_rows += 1
         except Exception as e:
             print(f"  CSV read warning ({cp.name}): {e}")
@@ -817,64 +847,50 @@ def lookup_csv_date(
 # ----- Stage 3: Extract -----
 
 def extract_archives(config: Config, sevenzip: Optional[SevenZip], archives: list[Path]) -> list[Path]:
-    """Extract ZIPs to _stage_* folders under target. Returns list of staging dirs.
-    
-    If config.album_filter is set, only extracts members whose path contains
-    that album name (avoids extracting unrelated albums).
-    """
-    if not archives:
-        return []
+    """Safely extract selected ZIP members into run-owned staging folders."""
     staging_dirs = []
-    timestamp = int(time.time())
-    album_filter = config.album_filter.strip().lower() if config.album_filter else None
-    for idx, zp in enumerate(archives):
-        base_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", zp.stem)
-        stage_dir = config.target_dir / f"_stage_{base_tag}_{timestamp}_{idx}"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        staging_dirs.append(stage_dir)
-        extracted = False
-        # When album_filter is set, use Python zipfile with filtering
-        # (7-Zip extracts entire archives, ignoring the filter)
-        if sevenzip and not album_filter:
-            try:
-                if sevenzip.extract(zp, stage_dir):
-                    extracted = True
-            except Exception as e:
-                print(f"  7z extract failed for {zp.name}: {e}")
-        if not extracted:
-            try:
-                with zipfile.ZipFile(zp, "r") as zf:
-                    for member in zf.infolist():
-                        if member.is_dir():
+    album_filter = config.album_filter.strip().casefold() if config.album_filter else None
+    for idx, archive in enumerate(archives):
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:60]
+        stage = config.target_dir / f"_stage_{tag}_{os.getpid()}_{idx}"
+        stage.mkdir(parents=True, exist_ok=False)
+        staging_dirs.append(stage)
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                for member in zf.infolist():
+                    rel = safe_member_path(member.filename)
+                    if member.is_dir() or rel is None:
+                        if not member.is_dir() and rel is None:
+                            print(f"  Skipping unsafe ZIP path: {archive.name} :: {member.filename}")
+                        continue
+                    if album_filter:
+                        parts = rel.parts
+                        i = 0
+                        while i < len(parts) and (parts[i].casefold() in ("takeout", "google photos") or parts[i].casefold().startswith("takeout-")):
+                            i += 1
+                        if i >= len(parts) or parts[i].strip().casefold() != album_filter:
                             continue
-                        rel = member.filename.replace("\\", "/").lstrip("/")
-                        # When album_filter is set, skip members not in that album
-                        if album_filter:
-                            parts = [p for p in rel.split("/") if p]
-                            i = 0
-                            while i < len(parts) and parts[i].lower() in ("takeout", "google photos"):
-                                i += 1
-                            while i < len(parts) and parts[i].lower().startswith("takeout-"):
-                                i += 1
-                            album_in_zip = parts[i] if i < len(parts) else ""
-                            if album_in_zip.strip().lower() != album_filter:
-                                continue
-                        target = stage_dir / Path(*rel.split("/"))
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(member, "r") as src, target.open("wb") as dst:
-                            shutil.copyfileobj(src, dst, length=1024 * 1024)
-            except Exception as e:
-                print(f"  Failed extracting {zp.name}: {e}")
+                    dest = stage / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    # Do not follow a pre-existing symlink inside staging.
+                    if any(parent.is_symlink() for parent in (dest, *dest.parents) if parent != stage.parent):
+                        raise RuntimeError(f"Symlink encountered in staging path: {dest}")
+                    with zf.open(member) as src, dest.open("xb") as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+        except Exception as exc:
+            print(f"  Extraction warning ({archive.name}): {exc}")
     return staging_dirs
 
 
 def cleanup_staging(config: Config, staging_dirs: list[Path]) -> None:
-    for sd in staging_dirs:
-        if sd.exists():
-            shutil.rmtree(sd, ignore_errors=True)
-    for entry in config.target_dir.iterdir():
-        if entry.is_dir() and entry.name.lower().startswith("_stage_"):
-            shutil.rmtree(entry, ignore_errors=True)
+    root = config.target_dir.resolve()
+    for stage in staging_dirs:
+        try:
+            resolved = stage.resolve()
+            if resolved.parent == root and stage.name.startswith("_stage_"):
+                shutil.rmtree(stage, ignore_errors=True)
+        except OSError as exc:
+            print(f"  Staging cleanup warning ({stage.name}): {exc}")
 
 
 # ----- Stage 4: Discover Media & Hash -----
@@ -885,9 +901,8 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
     target_norm = str(config.target_dir.resolve()).lower()
     album_filter = config.album_filter.strip().lower() if config.album_filter else None
     for root in scan_roots:
-        for dp, _, fs in root.walk():
-            if dp.name.lower() == "duplicates":
-                continue
+        for dp, dirs, fs in walk(root):
+            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json")]
             for fn in fs:
                 ext = Path(fn).suffix.lower()
                 if ext == ".json":
@@ -905,7 +920,7 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
                 except ValueError:
                     rel = fn
                 album = detect_album(config.target_dir, fp)
-                if album_filter and album.strip().lower() != album_filter:
+                if album_filter and (album or "").strip().casefold() != album_filter:
                     continue
                 item = MediaItem(
                     path=fp, orig_path=fp, rel_path=rel, name=fn,
@@ -916,37 +931,31 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
 
 
 def hash_same_size(items: list[MediaItem], workers: int, chunk_mb: int) -> dict[str, MediaItem]:
-    """SHA-256 hash files that share a size; marks duplicates by hash."""
-    size_groups = defaultdict(list)
-    for it in items:
-        if it.size is not None:
-            size_groups[it.size].append(it)
-    same_size = [it for grp in size_groups.values() if len(grp) > 1 for it in grp]
-    if not same_size:
+    """Hash only same-size candidates; deterministic first path wins."""
+    groups = defaultdict(list)
+    for item in items:
+        if item.size is not None:
+            groups[item.size].append(item)
+    candidates = sorted((it for group in groups.values() if len(group) > 1 for it in group),
+                        key=lambda it: str(it.path).casefold())
+    if not candidates:
         return {}
-
-    def sha256_file(path: Path) -> str:
+    def digest(path: Path) -> str:
         h = hashlib.sha256()
-        with path.open("rb") as f:
-            while buf := f.read(chunk_mb * 1024 * 1024):
-                h.update(buf)
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(max(1, chunk_mb) * 1024 * 1024), b""):
+                h.update(block)
         return h.hexdigest()
-
-    seen = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(sha256_file, it.path): it for it in same_size}
-        for fut in as_completed(futures):
-            it = futures[fut]
-            try:
-                it.sha256 = fut.result()
-            except Exception:
-                it.sha256 = None
-            if it.sha256:
-                if it.sha256 in seen:
-                    it.is_duplicate = True
-                else:
-                    seen[it.sha256] = it
-    return seen
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(lambda item: (item, digest(item.path)), candidates))
+    first = {}
+    for item, value in results:
+        item.sha256 = value
+        if value in first:
+            item.is_duplicate = True
+        else:
+            first[value] = item
+    return first
 
 
 # ----- Stage 5: JSON Sidecar Index -----
@@ -964,7 +973,8 @@ class JSONIndex:
             if rk in seen or not r.exists():
                 continue
             seen.add(rk)
-            for dp, _, fs in r.walk():
+            for dp, dirs, fs in walk(r):
+                dirs[:] = [d for d in dirs if d.casefold() != "json" and d.casefold() != "duplicates"]
                 dp_norm = str(dp.resolve()).lower()
                 album = (detect_album(target_dir, dp) or "").lower()
                 for fn in fs:
@@ -1046,9 +1056,9 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
             it.error_code = ERR_FLATTEN
 
     # Prune empty folders (except target root and staging dirs)
-    for dp, _, _ in config.target_dir.walk(top_down=False):
+    for dp, _, _ in walk(config.target_dir, topdown=False):
         dp_norm = str(dp.resolve()).lower()
-        if dp_norm == str(config.target_dir.resolve()).lower():
+        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() == "json":
             continue
         if any(dp_norm.startswith(str(s.resolve()).lower()) for s in config.target_dir.glob("_stage_*")):
             continue
@@ -1137,31 +1147,35 @@ def write_metadata(items: list[MediaItem], exiftool: ExifTool, write_video: bool
     return failed_p | failed_v
 
 
-def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_index: JSONIndex) -> tuple[int, int]:
-    """Sync OS timestamps and remove processed JSON sidecars. Returns (synced, cleaned)."""
-    synced = cleaned = 0
-    for it in resolved:
-        if not it.capture_dt or not it.path.exists():
+def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
+                     target_dir: Path, move_json: bool = True) -> tuple[int, int]:
+    """Sync OS dates; archive matching JSON sidecars only after successful sync."""
+    synced = moved = 0
+    json_dir = target_dir / "json"
+    for item in resolved:
+        if not item.capture_dt or not item.path.exists():
             continue
-        if str(it.path.resolve()).lower() in failed_paths:
-            it.synced_ok = False
-            if it.error_code == 0:
-                it.error_code = ERR_SYNC
+        key = str(item.path.resolve()).casefold()
+        if key in failed_paths:
+            item.synced_ok = False
+            item.error_code = item.error_code or ERR_SYNC
             continue
-        if sync_os_timestamps(it.path, it.capture_dt):
-            synced += 1
-        else:
-            it.synced_ok = False
-            if it.error_code == 0:
-                it.error_code = ERR_SYNC
-        jp = json_index.find(it.path, it.album, it.orig_path)
-        if jp and jp.exists():
-            try:
-                jp.unlink()
-                cleaned += 1
-            except OSError:
-                pass
-    return synced, cleaned
+        if not sync_os_timestamps(item.path, item.capture_dt):
+            item.synced_ok = False
+            item.error_code = item.error_code or ERR_SYNC
+            continue
+        synced += 1
+        if move_json:
+            sidecar = json_index.find(item.path, item.album, item.orig_path)
+            if sidecar and sidecar.exists():
+                try:
+                    json_dir.mkdir(parents=True, exist_ok=True)
+                    dest = unique_dest(json_dir, sidecar.name)
+                    shutil.move(str(sidecar), str(dest))
+                    moved += 1
+                except OSError as exc:
+                    print(f"  JSON move warning ({sidecar.name}): {exc}")
+    return synced, moved
 
 
 # ----- Stage 9: List.csv -----
@@ -1402,7 +1416,7 @@ def run_pass(config: Config, stats: RunStats, is_dry: bool) -> None:
     else:
         failed_all = set()
 
-    stats.synced, stats.cleaned_jsons = sync_and_cleanup(resolved, failed_all, json_index)
+    stats.synced, stats.cleaned_jsons = sync_and_cleanup(resolved, failed_all, json_index, config.target_dir, config.move_json)
     cleanup_staging(config, staging_dirs)
 
     update_list_csv(config, items, list_rows)
@@ -1480,15 +1494,24 @@ def find_7zip() -> Optional[Path]:
 
 
 def prompt_target(default_target: Path) -> Path:
-    """Interactive prompt for the target directory."""
+    """Use the script folder by default; allow an existing folder to be selected."""
     shown_def = str(default_target).replace(str(Path.home()), "$HOME")
-    try:
-        raw = input(f"  ? Target folder [{shown_def}]: ").strip()
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        sys.exit(0)
-    chosen = Path(raw).expanduser().resolve() if raw else default_target
-    return chosen
+    while True:
+        try:
+            raw = input(f"  ? Target folder [Enter = script folder: {shown_def}]: ").strip()
+        except KeyboardInterrupt:
+            print("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default_target.resolve()
+
+        chosen = Path(raw).expanduser()
+        if not chosen.is_absolute():
+            chosen = default_target / chosen
+        chosen = chosen.resolve()
+        if chosen.is_dir():
+            return chosen
+        print(f"  Folder not found or not a directory: {chosen}")
 
 
 def prompt_path(label: str, default_path: Optional[Path], tool_type: Optional[str] = None) -> Optional[Path]:
@@ -1730,7 +1753,9 @@ def main() -> None:
     print(f"  {SUB}\n")
 
     home = Path.home()
-    def_target = home / "Desktop" / "Google Photos"
+    # Resolve from this file, not the shell's working directory. This also works
+    # when launched from a shortcut, another terminal folder, or a file manager.
+    def_target = Path(__file__).resolve().parent
     def_exif = find_tool(["exiftool.exe", "exiftool"], "EXIFTOOL_PATH") or home / "Downloads" / "exiftool"
     def_7z = (
         find_tool(["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH")
@@ -1777,9 +1802,10 @@ def main() -> None:
         if not alb:
             print("  No album specified — cancelled.")
             return
-        log_mode, log_path = prompt_log(def_target / DEFAULT_LOG_NAME)
+        log_mode, log_path = prompt_log(target_dir / DEFAULT_LOG_NAME)
         dup_mode = prompt_dups()
         video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+        move_json = prompt_bool("Move successfully applied JSON sidecars into a ./json folder?", default=True)
         cfg = Config(
             target_dir=target_dir,
             exiftool_path=exiftool_path,
@@ -1790,15 +1816,17 @@ def main() -> None:
             log_path=log_path,
             workers=min(8, (os.cpu_count() or 4)),
             album_filter=alb,
+            move_json=move_json,
         )
         stats = RunStats()
         run_pass(cfg, stats, is_dry=False)
         write_log(cfg, stats, [], "LIVE")
         return
 
-    log_mode, log_path = prompt_log(def_target / DEFAULT_LOG_NAME)
+    log_mode, log_path = prompt_log(target_dir / DEFAULT_LOG_NAME)
     dup_mode = prompt_dups()
     video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+    move_json = prompt_bool("Move successfully applied JSON sidecars into a ./json folder?", default=True)
 
     cfg = Config(
         target_dir=target_dir,
@@ -1806,6 +1834,7 @@ def main() -> None:
         sevenzip_path=sevenzip_path,
         duplicate_mode=dup_mode,
         write_video_metadata=video_meta,
+        move_json=move_json,
         log_mode=log_mode,
         log_path=log_path,
         workers=min(8, (os.cpu_count() or 4)),

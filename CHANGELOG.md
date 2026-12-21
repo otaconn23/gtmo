@@ -1,3 +1,8 @@
+# Changelog
+
+## 4.0.0
+- Add safer ZIP member-path handling and run-scoped staging cleanup.
+
 ## 3.0.0
 - Rebuild the v2.14 application around typed models, tool protocols and focused pipeline stages.
 - Add parallel hashing/date work, batched EXIF operations and structured error reporting.
