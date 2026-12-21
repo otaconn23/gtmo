@@ -20,10 +20,10 @@ from PySide6.QtWidgets import (
     QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
-from gtmo import engine as _engine
-from gtmo.application.cancellation import WorkflowCancelled
-from gtmo.infrastructure.platform import application_data_dir
-from gtmo.infrastructure.publishers import (
+import engine as _engine
+from cancel import WorkflowCancelled
+from plat import application_data_dir
+from publish import (
     ANDROID_LICENSE_NAME, ANDROID_LICENSE_URL, OfficialComponentProvider,
 )
 

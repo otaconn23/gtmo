@@ -2,10 +2,10 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-from gtmo.domain.dates import extract_filename_date, parse_taken_dt
+from dates import extract_filename_date, parse_taken_dt
 
 
 class CaptureDateParsingTests(unittest.TestCase):

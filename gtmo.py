@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 """GTMO compatibility launcher.
 
-The application engine now lives in the importable gtmo package. Public and
-legacy module symbols are re-exported here so existing imports continue to
-resolve while the command-line entry point remains unchanged.
+The processing engine lives in the root-level engine module. Public and
+legacy symbols are re-exported here to preserve the original CLI entry point.
 """
 
-from pathlib import Path
 import sys
 import types
 
-_SOURCE_PACKAGE = Path(__file__).resolve().parent / "src"
-if str(_SOURCE_PACKAGE) not in sys.path:
-    sys.path.insert(0, str(_SOURCE_PACKAGE))
-
-import gtmo.engine as _engine
+import engine as _engine
 
 class _EngineCompatibilityModule(types.ModuleType):
     """Preserve legacy monkeypatching of re-exported engine functions."""

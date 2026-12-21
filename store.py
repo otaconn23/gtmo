@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from ..domain.models import ListRow, ManifestEntry, MetadataRecord, STATE_DB_NAME
+from models import ListRow, ManifestEntry, MetadataRecord, STATE_DB_NAME
 
 
 class StateStore:

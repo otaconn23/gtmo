@@ -61,23 +61,19 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional, Protocol
 
-from gtmo.application.cancellation import WorkflowCancelled
+from cancel import WorkflowCancelled
 
-APP_ROOT = Path(__file__).resolve().parents[2]
+APP_ROOT = Path(__file__).resolve().parent
 
-_SOURCE_PACKAGE = Path(__file__).resolve().parents[1]
-if _SOURCE_PACKAGE.is_dir() and str(_SOURCE_PACKAGE) not in sys.path:
-    sys.path.insert(0, str(_SOURCE_PACKAGE))
-
-from gtmo.infrastructure.storage import StateStore
-from gtmo.domain.dates import extract_filename_date, parse_taken_dt
-from gtmo.domain.matching import (
+from store import StateStore
+from dates import extract_filename_date, parse_taken_dt
+from match import (
     _album_key, _filename_aliases, _item_csv_identity,
     lookup_csv_date, lookup_csv_match, metadata_unique_count,
 )
-from gtmo.domain.sidecars import _candidate_sidecar_names
+from sidecar import _candidate_sidecar_names
 
-from gtmo.domain.models import (
+from models import (
     Config, DateSource, DuplicateMode, ListRow, ManifestEntry, ManifestSummary,
     MediaItem, MediaType, MetadataAccount, MetadataRecord, RunPlan, RunStats,
     PHOTO_EXTS, VIDEO_EXTS, MEDIA_EXTS, MNF_CSV, MNF_JSON, MNF_TXT, STATE_DB_NAME,
@@ -110,7 +106,9 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.7.0-beta.1"
+from ver import __version__
+
+APP, VER = "GTMO — Google Takeout Media Organizer", __version__
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 

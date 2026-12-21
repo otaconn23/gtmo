@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from .models import MediaItem, MetadataRecord
+from models import MediaItem, MetadataRecord
 
 
 def _album_key(value: Optional[str]) -> str:

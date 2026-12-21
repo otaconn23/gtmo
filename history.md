@@ -1,4 +1,12 @@
-# Changelog
+## 5.7.0-beta.2 — Flat project layout
+
+
+- Flatten the Python source into root-level modules; remove nested application/domain/infrastructure/desktop package directories.
+- Shorten ordinary module, test, workflow, dependency and documentation filenames. Use lowercase names with no underscores and keep ordinary basenames to eight characters or fewer.
+- Update every import, test, launcher, workflow path, packaging command and documentation reference together.
+- Introduce `ver.py` as the single runtime version source shared by the CLI, engine and desktop app.
+- Preserve the v5.6.13 media-processing, SQLite recovery and optimized ADB transfer behaviour; this release is a naming/layout refactor, not a processing rewrite.
+
 
 ## 5.7.0-beta.1 — Desktop testing preview
 
@@ -29,7 +37,7 @@ This is the first desktop testing preview built on the v5.6.13 processing engine
 - Introduce UI-neutral workflow events, user-interaction requests and cooperative cancellation contracts.
 - Add cross-platform OS/architecture detection, application-data paths and a shared subprocess runner foundation.
 - Add selective, versioned component installation with HTTPS source restrictions, SHA-256 verification, archive-path validation and explicit licence acceptance support.
-- Extract the canonical media, metadata, configuration and run-statistics models into `src/gtmo/domain/models.py`; keep the existing CLI importing the same definitions.
+- Extract the canonical media, metadata, configuration and run-statistics models into `models.py`; keep the existing CLI importing the same definitions.
 - Add regression coverage for platform paths, process execution, component installation and model identity.
 
 

@@ -8,12 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-from gtmo.infrastructure.components import ComponentInstallError, _ApprovedRedirectHandler
-from gtmo.infrastructure.platform import PlatformTarget
-from gtmo.infrastructure.publishers import (
+from comps import ComponentInstallError, _ApprovedRedirectHandler
+from plat import PlatformTarget
+from publish import (
     OfficialComponentProvider, _find_exiftool_sha256, _select_sdk_platform_tools,
 )
 

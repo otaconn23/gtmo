@@ -14,14 +14,14 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from .components import (
+from comps import (
     _ApprovedRedirectHandler,
     ComponentArtifact,
     ComponentInstallError,
     ComponentInstallation,
     ComponentManager,
 )
-from .platform import application_data_dir, detect_platform
+from plat import application_data_dir, detect_platform
 
 
 EXIFTOOL_HOSTS = ("exiftool.sourceforge.net", "sourceforge.net", "downloads.sourceforge.net", ".dl.sourceforge.net")

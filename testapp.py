@@ -58,5 +58,15 @@ class ApplicationEventTests(unittest.TestCase):
             token.raise_if_cancelled()
 
 
+class VersionTests(unittest.TestCase):
+    def test_engine_and_cli_share_the_single_runtime_version(self):
+        import engine
+        import gtmo
+        from ver import __version__
+
+        self.assertEqual(engine.VER, __version__)
+        self.assertEqual(gtmo.__version__, __version__)
+
+
 if __name__ == "__main__":
     unittest.main()

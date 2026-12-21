@@ -6,14 +6,16 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from .window import MainWindow
+from ver import __version__
+
+from window import MainWindow
 
 
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("GTMO")
     app.setOrganizationName("GTMO")
-    app.setApplicationVersion("5.7.0-beta.1")
+    app.setApplicationVersion(__version__)
     window = MainWindow()
     window.show()
     return app.exec()

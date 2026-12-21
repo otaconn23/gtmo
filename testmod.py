@@ -3,11 +3,11 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-import gtmo.domain.models as models
-from gtmo.infrastructure.storage import StateStore as PackageStateStore
+import models
+from store import StateStore as PackageStateStore
 
 SPEC = importlib.util.spec_from_file_location("gtmo_domain_extraction_test", ROOT / "gtmo.py")
 GTMO = importlib.util.module_from_spec(SPEC)

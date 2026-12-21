@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "release-trigger.txt"
+      - "rel570.md"
   workflow_dispatch:
 
 permissions:
@@ -22,16 +22,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install desktop build dependencies
-        run: python -m pip install --upgrade pip -r requirements-desktop.txt
+        run: python -m pip install --upgrade pip -r deps.txt
       - name: Compile source
-        run: python -m compileall -q src
+        run: python -m compileall -q .
       - name: Run regression and desktop smoke tests
-        run: python -m unittest discover -s tests -v
+        run: python -m unittest discover -s . -p "test*.py" -v
       - name: Build standalone desktop application
-        shell: bash
-        run: |
-          cd src
-          python -m PyInstaller --clean --noconfirm --windowed --name GTMO --paths . --distpath ../dist --workpath ../build/pyinstaller desktop_launcher.py
+        run: python -m PyInstaller --clean --noconfirm --windowed --name GTMO --paths . --distpath dist --workpath build/pyinstaller app.py
       - name: Package Windows application
         shell: pwsh
         run: Compress-Archive -Path "dist/GTMO/*" -DestinationPath "GTMO-Windows-x64.zip"
@@ -60,10 +57,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: v5.7.0-beta.1
+          tag_name: v5.7.0-beta.2
           target_commitish: ${{ github.sha }}
-          name: GTMO 5.7.0 Beta 1
-          body_path: docs/releases/5.7.0-beta.1.md
+          name: GTMO 5.7.0 Beta 2
+          body_path: rel570.md
           prerelease: true
           draft: false
           make_latest: false

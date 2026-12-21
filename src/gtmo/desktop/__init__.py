@@ -1,1 +1,0 @@
-"""GTMO desktop application package."""

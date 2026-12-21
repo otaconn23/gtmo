@@ -1,0 +1,41 @@
+name: Desktop smoke
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    paths:
+      - "*.py"
+      - "deps.txt"
+      - ".github/workflows/desk.yml"
+  pull_request:
+    paths:
+      - "*.py"
+      - "deps.txt"
+      - ".github/workflows/desk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install desktop dependencies
+        run: python -m pip install --upgrade pip PySide6
+      - name: Compile application
+        run: python -m compileall -q .
+      - name: Construct every desktop screen
+        run: python -m unittest testgui -v

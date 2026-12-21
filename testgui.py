@@ -4,12 +4,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
 try:
     from PySide6.QtWidgets import QApplication
-    from gtmo.desktop.window import MainWindow
+    from window import MainWindow
     QT_AVAILABLE = True
 except ImportError:
     QT_AVAILABLE = False

@@ -1,1 +1,0 @@
-Trigger the gated GTMO 5.7.0-beta.1 Windows x64 build and release.

@@ -6,22 +6,22 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parent
 import sys
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT))
 
-from gtmo.infrastructure.components import (
+from comps import (
     ComponentArtifact,
     ComponentInstallError,
     ComponentManager,
 )
-from gtmo.infrastructure.platform import (
+from plat import (
     PlatformTarget,
     application_data_dir,
     detect_platform,
     executable_name,
 )
-from gtmo.infrastructure.process import (
+from process import (
     ProcessFailure,
     ProcessLaunchError,
     ProcessResult,

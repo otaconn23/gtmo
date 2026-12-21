@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Union
 
-from .platform import PlatformTarget, detect_platform
+from plat import PlatformTarget, detect_platform
 
 PathArg = Union[str, Path]
 
