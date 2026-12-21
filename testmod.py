@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-import models
+import data as models
 from store import StateStore as PackageStateStore
 
 SPEC = importlib.util.spec_from_file_location("gtmo_domain_extraction_test", ROOT / "gtmo.py")

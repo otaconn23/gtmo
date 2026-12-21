@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from dates import extract_filename_date, parse_taken_dt
+from data import extract_filename_date, parse_taken_dt
 
 
 class CaptureDateParsingTests(unittest.TestCase):

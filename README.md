@@ -1,16 +1,23 @@
 # GTMO
 
-**Google Takeout Media Organizer**
+**Media Organizer & Date Repair**
 
-[![Tests](https://github.com/otaconn23/gtmo/actions/workflows/test.yml/badge.svg)](https://github.com/otaconn23/gtmo/actions/workflows/test.yml)
+GTMO helps organize, repair and transfer photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing folder of media.
 
-GTMO helps preserve, organize, repair and transfer media from Google Photos Takeout exports. It reconciles Takeout media with Google's metadata while keeping every discovered media file accounted for—including unmatched and surplus files.
+> **Development status:** v5.7.0-beta.3 introduces a general existing-folder workflow, a simpler root-level source layout and a single-file Windows executable. Test with copies and small batches before using it on a full collection.
 
-> **Development status:** v5.7.0-beta.2 is the second 5.7.0 desktop beta. It keeps the v5.6.13 media-processing and ADB workflow logic, and follows beta.1 with a flat repository layout and consistent short filenames. Test with copies and small batches before using it on a full collection.
+## Choose what you are working with
+
+The desktop app begins with two source choices:
+
+- **Google Takeout export** — inventory ZIP archives, rebuild album folders, reconcile Google Photos metadata and preserve every discovered media file.
+- **Existing photo/video folder** — select any folder and scan its supported media. A Takeout export or `metadata.csv` is not required.
+
+Both workflows share the same date-resolution and metadata-writing engine wherever their operations overlap.
 
 ## Workflows
 
-### Organize Google Takeout
+### Google Takeout export
 - Inventory single and multipart Takeout ZIP exports.
 - Resume interrupted extraction using validated manifests and SQLite recovery state.
 - Match `metadata.csv` records without dropping media that has no CSV match.
@@ -18,10 +25,12 @@ GTMO helps preserve, organize, repair and transfer media from Google Photos Take
 - Resolve capture dates from CSV metadata, filenames, JSON sidecars and embedded tags.
 - Archive JSON sidecars separately and produce accounting/audit reports.
 
-### Repair media dates
-- Preview existing media and planned date changes before live repair.
-- Read and resolve embedded dates, write supported metadata fields, verify writes and synchronize filesystem timestamps where supported.
-- Reuse recorded work where it remains valid instead of repeating completed operations.
+### Existing photo/video folder
+- Scan supported photo and video formats recursively in the selected folder.
+- Use a matching `metadata.csv` when one is available, but never require it.
+- Resolve dates from reference CSV data, filenames, associated JSON sidecars and embedded media tags.
+- Preview date changes before writing metadata or synchronizing filesystem timestamps.
+- Do not extract archives, flatten folders or reorganize the collection.
 
 ### Transfer to Android
 - Preview eligible media, destinations and conflicts.
@@ -33,44 +42,51 @@ GTMO helps preserve, organize, repair and transfer media from Google Photos Take
 
 - **Every discovered media file matters.** Unmatched or surplus Takeout media remains inventoried and eligible for date processing and transfer; it is not treated as disposable orphan data.
 - SQLite is the authoritative processing and recovery store.
-- Preview/dry-run is available before live changes.
+- Preview is performed before live changes.
 - JSON archival is independent of date correction.
 - Android transfer does not run unrelated date-repair work.
 - A local transfer source is deleted only after successful remote verification.
 - Reports retain the counts and outcomes needed to investigate discrepancies.
 
-## Desktop beta
+## Windows desktop app
 
-Launch the desktop application with the bundled `GTMO` executable. For development:
+The release download is a single `GTMO.exe`. It contains the Python and Qt runtime plus the verified Windows ExifTool and Android Debug Bridge components needed by the workflows. There is no ZIP to extract and no adjacent dependency folder to keep beside the executable.
+
+PyInstaller unpacks its internal runtime resources to a private temporary location when the EXE starts. This is automatic and does not create an install folder you need to manage. Startup can be slightly slower than a folder-based application.
+
+For development:
 
 ```bash
 python -m pip install -r deps.txt
 python app.py
 ```
 
-The GUI uses the same engine workflow functions as the CLI. GTMO manages ExifTool and Android Platform-Tools from official publisher metadata, verifies each downloaded archive, installs only required files into the per-user application-data directory and reuses cached versions offline. Google Platform-Tools downloads require a one-time licence acknowledgement.
+Build the self-contained Windows executable on Windows:
 
-On macOS/Linux the official ExifTool Perl distribution requires a Perl runtime. The Windows ExifTool command-line executable package includes its runtime. Python ZIP support is used for Takeout archives; 7-Zip is not a normal prerequisite.
+```bash
+python build.py
+```
 
-The original command-line entry point remains available as `python gtmo.py`. The current 5.7.0 beta download is a Windows x64 package. The Windows regression suite, Qt smoke tests and standalone packaging are run before a prerelease is published.
+The build retrieves the required tools from their official publishers, verifies the published checksums and embeds the selected files into the EXE. Keep the included third-party notices with any redistribution.
+
+The current downloadable beta is Windows x64. macOS and Linux executables are not included yet. The original command-line entry point remains available as `python gtmo.py`.
 
 ## Desktop interface
 
-The delivered desktop application uses PySide6 / Qt Widgets and is intentionally compact:
+The delivered desktop application uses PySide6 / Qt Widgets and remains intentionally compact:
 
-- One small, approximately 420 × 380 px home window.
-- Three primary workflow choices and secondary Settings.
-- Workflow-specific setup, preview, progress and completion views in the same window.
+- One small, native-looking utility window.
+- Two radio-button choices for the source type.
+- A folder picker and separate Android transfer action.
+- Workflow-specific setup, preview, progress and completion views.
 - No tabs, permanent sidebar or always-visible log panels.
-- The GUI and CLI use the same workflows, domain models, state store and transfer implementation.
-
-The Windows beta is distributed as a self-contained application with its Python and Qt runtime included. GTMO obtains ExifTool and Android Platform-Tools from their official publishers only when a selected workflow needs them, verifies the downloads and retains managed versions for offline reuse. The current downloadable beta is Windows x64; macOS and Linux packages are not included yet.
+- The GUI and CLI use the same processing engine.
 
 ## Project layout and versioning
 
-The application modules live directly in the repository root. There is no nested source package: the CLI, desktop interface, engine and supporting modules use short, lowercase filenames. Tests and project notes are also kept at the root. GitHub Actions workflows remain under the required `.github/workflows` directory.
+All seven production scripts live directly in the repository root: `gtmo.py`, `app.py`, `data.py`, `store.py`, `tools.py`, `events.py` and `ver.py`. Tests and project notes are also root-level. GitHub Actions workflows remain under the required `.github/workflows` path.
 
-Runtime version information has one source: `ver.py`. The CLI, desktop application and engine read the same version value. Every published build receives a matching Git tag and version-history entry; existing release tags are never rewritten.
+Runtime version information has one source: `ver.py`. The CLI, desktop application and processing engine read the same value. Every published build receives a matching immutable Git tag and version-history entry; existing release tags are never rewritten.
 
 ## Development
 
@@ -86,13 +102,10 @@ Compile the application:
 python -m compileall -q .
 ```
 
-GitHub Actions runs the test suite across Windows, macOS and Ubuntu with Python 3.10–3.13. Passing CI is a prerequisite for calling cross-platform compatibility verified.
+GitHub Actions runs the regression suite across Windows, macOS and Ubuntu with Python 3.10–3.13. Qt window-construction tests run on all three platforms. The packaged one-file executable is built and tested on Windows x64.
 
 Project notes:
 - [Project layout and versioning](arch.md)
 - [Desktop interface design](gui.md)
 - [Version history](history.md)
-
-## Release approach
-
-The 5.7.0 beta retains the v5.6.13 media-processing and ADB behaviour while introducing the compact desktop interface and a flatter root-level project layout. The flat layout changes module paths and filenames only; the regression suite verifies that imports, workflow entry points and the CLI compatibility launcher remain connected.
+- [Third-party software notices](notice.md)

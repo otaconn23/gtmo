@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from cancel import CancellationToken, WorkflowCancelled
+from events import CancellationToken, WorkflowCancelled
 from events import (
     InteractionChoice,
     InteractionRequest,
@@ -60,7 +60,7 @@ class ApplicationEventTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_engine_and_cli_share_the_single_runtime_version(self):
-        import engine
+        import gtmo as engine
         import gtmo
         from ver import __version__
 

@@ -1,6 +1,30 @@
-"""UI-neutral events exchanged by GTMO workflows and presentation adapters."""
+"""Cancellation and UI-neutral workflow events."""
 
 from __future__ import annotations
+
+from threading import Event
+
+
+class CancellationToken:
+    """Thread-safe cancellation signal checked at safe workflow boundaries."""
+
+    def __init__(self) -> None:
+        self._event = Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self.is_cancelled:
+            raise WorkflowCancelled("The operation was cancelled at a safe checkpoint.")
+
+
+class WorkflowCancelled(Exception):
+    """Raised when a workflow observes cancellation at a safe checkpoint."""
 
 from dataclasses import dataclass
 from enum import Enum
@@ -84,3 +108,4 @@ RunEvent: TypeAlias = (
 class EventHandler(Protocol):
     def __call__(self, event: RunEvent) -> None:
         """Receive one immutable workflow event."""
+

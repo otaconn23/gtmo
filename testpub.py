@@ -11,9 +11,8 @@ from urllib.request import Request
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from comps import ComponentInstallError, _ApprovedRedirectHandler
-from plat import PlatformTarget
-from publish import (
+from tools import (
+    ComponentInstallError, _ApprovedRedirectHandler, PlatformTarget,
     OfficialComponentProvider, _find_exiftool_sha256, _select_sdk_platform_tools,
 )
 

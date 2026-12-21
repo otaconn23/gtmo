@@ -2,52 +2,56 @@
 
 ## Repository layout
 
-The Python application is deliberately kept flat. All application modules sit at the repository root; no nested `src`, package or feature directories are used.
+All seven production Python scripts sit directly in the Git root. Responsibilities are consolidated into cohesive files rather than split into many tiny modules.
 
 | File | Responsibility |
 |---|---|
-| `gtmo.py` | Original command-line entry point and compatibility exports |
-| `engine.py` | Shared workflows, inventory, date repair and Android transfer |
-| `models.py` | Canonical media, metadata, configuration and run models |
-| `dates.py` | Capture-date parsing |
-| `match.py` | Metadata reconciliation and filename identity |
-| `sidecar.py` | JSON sidecar naming rules |
-| `store.py` | SQLite state and recovery store |
-| `cancel.py`, `events.py` | Cooperative cancellation and UI-neutral events |
-| `plat.py`, `process.py` | Platform detection and subprocess execution |
-| `comps.py`, `publish.py` | Verified external-component installation and official publisher discovery |
-| `window.py`, `app.py` | Qt desktop window and application entry point |
+| `gtmo.py` | Shared processing engine, Takeout workflows, folder date repair, Android transfer and CLI entry point |
+| `app.py` | Complete Qt desktop interface and application entry point |
+| `data.py` | Media/domain models, date parsing, metadata matching and JSON sidecar naming |
+| `store.py` | SQLite processing state, operation records and recovery |
+| `tools.py` | Platform paths, subprocess execution, verified ExifTool/ADB installation and bundled-tool discovery |
+| `events.py` | Cooperative cancellation and UI-neutral workflow events |
 | `ver.py` | Single runtime version source |
 
-Regression and desktop smoke tests are root-level `test*.py` modules. Project notes are root-level Markdown files. GitHub Actions workflows remain under `.github/workflows`, which is a fixed GitHub requirement.
+Root-level `test*.py` files cover regression and desktop behaviour. Project notes and build/licensing files also remain at the root. GitHub Actions workflows stay under `.github/workflows`, a fixed GitHub convention.
 
 ## Naming rules
 
-Ordinary filenames use lowercase letters and short descriptive names, without underscores. The basename is no longer than eight characters where practical. The standard repository exceptions are `README.md`, `.gitignore`, and GitHub's required `.github/workflows` directory.
+Ordinary filenames use lowercase letters, no underscores and short descriptive basenames of eight characters or fewer. Standard exceptions are `README.md`, `.gitignore`, and GitHub's required `.github/workflows` directory.
 
-Do not create a second source tree, duplicate module, compatibility copy, or nested package just to group a feature. Keep cohesive responsibilities in the existing flat modules.
+Do not add nested source packages or tiny modules for one or two helpers. Keep the processing engine shared and cohesive. Split a production responsibility only when doing so clearly improves maintainability without duplicating workflow behaviour.
 
 ## Versioning
 
-`ver.py` is the only source of the runtime version:
+`ver.py` is the only source of the runtime version. The CLI, desktop application and recovery metadata all read the same value.
 
-- Engine recovery metadata uses the value imported from `ver.py`.
-- The Qt application window reports the same value to the operating system.
-- The CLI exposes the same value through its compatibility module.
-- Release notes and the version history use the same SemVer prerelease label.
+Each release has a matching immutable Git tag, such as `v5.7.0-beta.3`. Never move or overwrite a published tag or release. A later change receives a new prerelease identifier and its own history entry.
 
-Each release has a matching immutable Git tag, such as `v5.7.0-beta.2`. Never move or overwrite a previously published tag or release. A change after publication receives a new prerelease identifier and its own history entry.
+## Shared processing engine
 
-## Shared engine and compatibility
+`gtmo.py` is the sole owner of media inventory, Takeout extraction/organization, date resolution, metadata writing and verification, filesystem timestamp synchronization, SQLite checkpoints and ADB transfer. The CLI entry point and Qt desktop adapter call the same functions. The UI must not implement a second version of any processing stage.
 
-The desktop app and CLI both call `engine.py`. UI handlers must not duplicate inventory, date resolution, SQLite, metadata writing or ADB transfer logic. `gtmo.py` preserves the original CLI entry point and exposes engine symbols so existing integrations and regression tests can continue to patch the same functions.
+The two source workflows are:
 
-The current engine is intentionally kept as one connected workflow module. Further separation should happen only when a boundary is cohesive and the regression suite demonstrates that behaviour is unchanged.
+- **Google Takeout export:** archive inventory, metadata reconciliation, extraction, album organization, date processing and reports.
+- **Existing photo/video folder:** recursive media inventory and date processing without extraction or flattening. A reference `metadata.csv` is optional; filenames, JSON sidecars and embedded tags remain date sources.
+
+Both workflows share the same date and metadata pipeline where appropriate. Android transfer remains a separate operation and does not trigger unrelated date repair.
+
+## Single-file Windows release
+
+`build.py` stages the Windows third-party tools from official publisher archives, verifies upstream checksums, and builds one `GTMO.exe` using PyInstaller's one-file mode. Python, Qt, ExifTool, its support files, ADB and its required Windows support files are embedded.
+
+PyInstaller extracts bundled files automatically into its private temporary runtime directory when the application starts. Users do not need to install Python, unpack a ZIP or manage a folder beside the EXE. The build includes third-party licence notices; see `notice.md`.
+
+The release is built on Windows x64. A one-file bundle has a modest startup extraction cost compared with a folder-based build.
 
 ## Safety and performance invariants
 
 - SQLite remains the authoritative processing and recovery store.
 - Every discovered media file remains accounted for, including unmatched and surplus Takeout media.
+- A normal media folder does not require Takeout archives or `metadata.csv`.
 - JSON archival remains independent of date correction.
 - Android-only transfer does not run unrelated date repair.
 - ADB preflight, push, verification and media scanning remain batched.
@@ -56,14 +60,12 @@ The current engine is intentionally kept as one connected workflow module. Furth
 
 ## Development and release
 
-Install the desktop development dependencies with `python -m pip install -r deps.txt`.
+Install development dependencies with `python -m pip install -r deps.txt`.
 
-Run all regression and GUI tests with:
+Run regression and GUI tests with:
 
 ```bash
 python -m unittest discover -s . -p "test*.py" -v
 ```
 
-Run the CLI with `python gtmo.py`. Run the Qt desktop app with `python app.py`.
-
-The release workflow builds the Windows x64 application, reruns the complete test suite, packages it with PyInstaller and publishes a prerelease only after the build succeeds.
+Run the CLI with `python gtmo.py`; run the desktop app with `python app.py`; build the standalone Windows release with `python build.py`.

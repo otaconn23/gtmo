@@ -6,8 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from match import _album_key, _filename_aliases, lookup_csv_match
-from sidecar import _candidate_sidecar_names
+from data import _album_key, _filename_aliases, lookup_csv_match, _candidate_sidecar_names
 
 
 class MetadataMatchingTests(unittest.TestCase):

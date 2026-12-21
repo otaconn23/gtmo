@@ -10,22 +10,10 @@ ROOT = Path(__file__).resolve().parent
 import sys
 sys.path.insert(0, str(ROOT))
 
-from comps import (
-    ComponentArtifact,
-    ComponentInstallError,
-    ComponentManager,
-)
-from plat import (
-    PlatformTarget,
-    application_data_dir,
-    detect_platform,
-    executable_name,
-)
-from process import (
-    ProcessFailure,
-    ProcessLaunchError,
-    ProcessResult,
-    SubprocessRunner,
+from tools import (
+    ComponentArtifact, ComponentInstallError, ComponentManager,
+    PlatformTarget, application_data_dir, detect_platform, executable_name,
+    ProcessFailure, ProcessLaunchError, ProcessResult, SubprocessRunner,
 )
 
 

@@ -1,4 +1,4 @@
-name: Desktop release
+name: Windows single-file release
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -8,15 +8,14 @@ on:
   push:
     branches: [main]
     paths:
-      - "rel570.md"
-  workflow_dispatch:
+      - "rel573.md"
 
 permissions:
   contents: read
 
 jobs:
   build-windows:
-    name: Build and test (Windows x64)
+    name: Test and build GTMO.exe (Windows x64)
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
@@ -25,21 +24,23 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install desktop build dependencies
+      - name: Install build dependencies
         run: python -m pip install --upgrade pip -r deps.txt
       - name: Compile source
         run: python -m compileall -q .
       - name: Run regression and desktop smoke tests
         run: python -m unittest discover -s . -p "test*.py" -v
-      - name: Build standalone desktop application
-        run: python -m PyInstaller --clean --noconfirm --windowed --name GTMO --paths . --distpath dist --workpath build/pyinstaller app.py
-      - name: Package Windows application
+      - name: Build standalone executable
+        run: python build.py
+      - name: Verify single-file output
         shell: pwsh
-        run: Compress-Archive -Path "dist/GTMO/*" -DestinationPath "GTMO-Windows-x64.zip"
+        run: |
+          if (-not (Test-Path "dist/GTMO.exe" -PathType Leaf)) { throw "GTMO.exe was not produced." }
+          if ((Get-Item "dist/GTMO.exe").Length -lt 10000000) { throw "GTMO.exe is unexpectedly small." }
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-windows-x64
-          path: GTMO-Windows-x64.zip
+          name: gtmo-exe
+          path: dist/GTMO.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -53,20 +54,20 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          name: desktop-windows-x64
+          name: gtmo-exe
           path: release-assets
       - name: Verify release asset
-        run: test -s release-assets/GTMO-Windows-x64.zip
-      - name: Publish GTMO 5.7.0 beta
+        run: test -s release-assets/GTMO.exe
+      - name: Publish GTMO 5.7.0 Beta 3
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: v5.7.0-beta.2
+          tag_name: v5.7.0-beta.3
           target_commitish: ${{ github.sha }}
-          name: GTMO 5.7.0 Beta 2
-          body_path: rel570.md
+          name: GTMO 5.7.0 Beta 3
+          body_path: rel573.md
           prerelease: true
           draft: false
           make_latest: false
-          files: release-assets/GTMO-Windows-x64.zip
+          files: release-assets/GTMO.exe
           fail_on_unmatched_files: true
