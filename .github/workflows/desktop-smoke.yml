@@ -7,7 +7,7 @@ on:
       - "src/gtmo/infrastructure/**"
       - "src/gtmo/application/**"
       - "src/gtmo/engine.py"
-      - "desktop_launcher.py"
+      - "src/desktop_launcher.py"
       - "requirements-desktop.txt"
       - "tests/test_desktop_smoke.py"
       - ".github/workflows/desktop-smoke.yml"
