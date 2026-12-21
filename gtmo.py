@@ -72,7 +72,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.1"
 SUB = "Organizes Takeout media, normalizes capture dates, and supports controlled ADB transfer loops."
 
 MNF_JSON = "manifest.json"
@@ -5463,5 +5463,40 @@ def main() -> None:
     msg("Processing finished.", "success")
 
 
+def pause_before_exit() -> None:
+    """Keep the interactive console open until a key is pressed.
+
+    On Windows, msvcrt reads one key immediately (no Enter required). On
+    POSIX terminals, temporarily switch stdin to raw mode for the same
+    behaviour. Non-interactive runs are never blocked.
+    """
+    if sys.stdin is None or not sys.stdin.isatty():
+        return
+
+    try:
+        print(f"\n  {C}?{R} Press any key to exit...", end="", flush=True)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.getwch()
+        else:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            previous = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        print()
+    except (EOFError, KeyboardInterrupt, OSError):
+        print()
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n  Interrupted by user.")
+    finally:
+        pause_before_exit()

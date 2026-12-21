@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.2.1
+- Add an optional pause before exit so users can review final results and messages.
+
 ## 5.2.0
 - Add persistent run-recovery checkpoints, target-structure assessment and grouped Takeout archive handling.
 - Add ZIP-member validation to support safer resumable extraction.
