@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.7
+- Add collision-aware JSON sidecar aliases to improve matching when sidecar names overlap.
+
 ## 5.3.6
 - Add a flattened-album index and use metadata CSV expected sizes during matching.
 
