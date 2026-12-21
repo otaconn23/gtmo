@@ -83,7 +83,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.8"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.9"
 SUB = "Maps existing flattened album outputs directly, validates existing files, and extracts only missing entries."
 
 MNF_JSON = "manifest_export.json"
@@ -2932,6 +2932,28 @@ def _csv_expected_sizes(csv_map: Optional[dict], filename: str, album: Optional[
     return sizes
 
 
+def _crc32_file(path: Path, chunk_size: int = 256 * 1024) -> tuple[int, dict]:
+    """Read an immutable sidecar once and return CRC32 plus a stable stat signature.
+
+    JSON sidecars are small and immutable; CRC is sufficient to compare them to
+    their ZIP entry. Avoid computing SHA-256 as well, which was redundant work.
+    """
+    before = _path_stat_record(path)
+    crc = 0
+    actual_size = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            crc = zlib.crc32(chunk, crc)
+            actual_size += len(chunk)
+    after = _path_stat_record(path)
+    if before != after or actual_size != after["observed_size"]:
+        raise OSError(f"File changed while checking CRC: {path}")
+    return crc & 0xFFFFFFFF, after
+
+
 def _verify_existing_member(
     store: StateStore,
     cache: dict[tuple[str, str], dict],
@@ -3026,20 +3048,21 @@ def _verify_existing_member(
         pending_saves.append(dict(record))
         return "present_size_changed" if status == "size_changed_present" else "verified"
 
-    # JSON sidecars are small and immutable. Size match screens them cheaply;
-    # calculate CRC only for sidecars so equal-length corruption is detectable.
+    # JSON sidecars are immutable. Verify size first, then read only CRC32 once.
+    # SHA-256 is unnecessary for matching an immutable archive member here.
     if is_json:
         if observed_size != int(member.file_size):
             return "invalid"
         try:
-            measured = _fingerprint_file(path, chunk_size=256 * 1024)
+            actual_crc, measured_stat = _crc32_file(path, chunk_size=256 * 1024)
         except (OSError, ValueError):
             return "inconclusive"
-        if measured["actual_crc32"] != expected_crc:
+        if f"{actual_crc:08X}" != expected_crc:
             return "invalid"
         record = {
             "archive_key": archive_key, "member_name": member_name,
-            "output_path": str(path), **measured,
+            "output_path": str(path), **measured_stat,
+            "sha256": "", "actual_crc32": f"{actual_crc:08X}",
             "expected_size": int(member.file_size),
             "expected_crc32": expected_crc,
             "validation_status": "zip_crc_verified",
@@ -3287,14 +3310,69 @@ class FlattenedAlbumIndex:
 
     def find_json(self, filename: str) -> list[Path]:
         exact = self.json_by_filename.get(filename.casefold(), [])
-        # Include collision-renamed aliases as fallbacks too; an exact-name file
-        # may be stale/corrupt while a verified _1/_2 variant is also present.
         normalized = self.json_by_normalized_name.get(_json_collision_alias(filename), [])
         return list(dict.fromkeys([*exact, *normalized]))
+
+    def find_json_for_archive_member(
+        self, member_filename: str, album: str, related_media_names: list[str] | None = None,
+    ) -> list[Path]:
+        """Match an archive sidecar against previously archived JSON naming variants.
+
+        Earlier GTMO JSONIndex matching allowed a media file such as photo.jpg to
+        use photo.jpg.json, photo.json, or photo.jpg.supplemental-metadata.json.
+        The JSON archive step preserved the *matched sidecar's* original name,
+        which may therefore differ from the JSON member name in the ZIP. This
+        method recreates that same candidate set and also handles unique_dest()
+        collision suffixes such as _1 and (1).
+        """
+        candidate_names: list[str] = [Path(member_filename).name]
+        media_names = list(related_media_names or [])
+
+        name = Path(member_filename).name
+        lower = name.casefold()
+        suffixes = (
+            ".supplemental-metadata(3).json", ".supplemental-metadata(2).json",
+            ".supplemental-metadata(1).json", ".supplemental-metadata.json", ".json",
+        )
+        for suffix in suffixes:
+            if lower.endswith(suffix):
+                base = name[:-len(suffix)]
+                if base:
+                    if Path(base).suffix.casefold() in MEDIA_EXTS:
+                        media_names.append(base)
+                    else:
+                        # A JSON name without a media extension can still be
+                        # associated with the flattened/archive media by stem.
+                        album_key = (album or "Unsorted").casefold()
+                        stem = re.sub(r"(?:\s*\(\d+\)|_\d+)$", "", Path(base).stem, flags=re.I).casefold()
+                        for media_ext in MEDIA_EXTS:
+                            for path in self.media_by_stem.get((album_key, media_ext, stem), []):
+                                media_names.append(path.name)
+                break
+
+        for media_name in dict.fromkeys(media_names):
+            candidate_names.extend(_candidate_sidecar_names(media_name))
+
+        paths: list[Path] = []
+        seen: set[str] = set()
+        for candidate_name in candidate_names:
+            candidate_alias = _json_collision_alias(candidate_name)
+            for path in self.json_by_filename.get(candidate_name.casefold(), []):
+                key = os.path.normcase(os.path.abspath(str(path))).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(path)
+            for path in self.json_by_normalized_name.get(candidate_alias, []):
+                key = os.path.normcase(os.path.abspath(str(path))).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(path)
+        return paths
 
 def _matching_final_candidates(
     target_dir: Path, stage_hint: Path, rel: Path, member: zipfile.ZipInfo,
     final_index: Optional[FlattenedAlbumIndex] = None,
+    related_media_names: Optional[list[str]] = None,
 ) -> list[Path]:
     """Find an existing item in its expected flattened album before staging.
 
@@ -3329,7 +3407,9 @@ def _matching_final_candidates(
             candidates.append(album_dir / rel.name)
     elif ext == ".json":
         if final_index is not None:
-            candidates.extend(final_index.find_json(rel.name))
+            candidates.extend(final_index.find_json_for_archive_member(
+                rel.name, album, related_media_names
+            ))
         archived = target_dir / "json" / rel.name
         candidates.append(archived)
         album_dir = final_index.album_dirs.get(album.casefold()) if final_index else (target_dir / album)
@@ -3566,7 +3646,7 @@ def extract_archives(
     recovery: Optional[RecoveryCheckpoint] = None,
     csv_map: Optional[dict] = None,
 ) -> list[Path]:
-    """Reconcile all ZIP parts against final album output, staging and raw extraction.
+    """Reconcile ZIP parts against final album output, archived JSON and staging.
 
     Each archive central directory is loaded once. Existing media are resolved
     by the album derived from Takeout/Google Photos/<album>/ and basename. The
@@ -3609,6 +3689,53 @@ def extract_archives(
         except (OSError, zipfile.BadZipFile) as exc:
             raise RuntimeError(f"Cannot read Takeout archive {archive.name}: {exc}") from exc
 
+    # Build a cross-part media-name index. Google Takeout may store a sidecar as
+    # photo.json while the corresponding media is photo.jpg; the older JSONIndex
+    # intentionally supports that relationship. Keep the mapping at export/album
+    # scope so sidecars split into a different ZIP part can still be matched.
+    group_media_by_album: dict[str, dict[str, dict[str, list[str]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    for archive_path, members in archive_members.items():
+        group_key = str(group_by_archive.get(archive_path.name, archive_path.stem)).casefold()
+        album_map = group_media_by_album[group_key]
+        for archive_member in members:
+            media_rel = safe_member_path(archive_member.filename)
+            if media_rel is None or media_rel.suffix.casefold() not in MEDIA_EXTS:
+                continue
+            if media_rel.name.casefold() == METADATA_CSV_NAME:
+                continue
+            media_album_keys = _member_album_keys(media_rel)
+            media_album = media_album_keys[0] if media_album_keys else "unsorted"
+            album_map[media_album].setdefault(media_rel.name.casefold(), []).append(media_rel.name)
+            media_stem = re.sub(r"(?:\s*\(\d+\)|_\d+)$", "", media_rel.stem, flags=re.I).casefold()
+            album_map[media_album].setdefault("#stem:" + media_stem, []).append(media_rel.name)
+
+    def related_media_for_sidecar(group_key: str, album: str, sidecar_name: str) -> list[str]:
+        """Resolve archive sidecar basename to possible media names across ZIP parts."""
+        album_map = group_media_by_album.get(group_key.casefold(), {}).get((album or "unsorted").casefold(), {})
+        lower = sidecar_name.casefold()
+        suffixes = (
+            ".supplemental-metadata(3).json", ".supplemental-metadata(2).json",
+            ".supplemental-metadata(1).json", ".supplemental-metadata.json", ".json",
+        )
+        base = None
+        for suffix in suffixes:
+            if lower.endswith(suffix):
+                base = sidecar_name[:-len(suffix)]
+                break
+        if not base:
+            return []
+        base_path = Path(base)
+        if base_path.suffix.casefold() in MEDIA_EXTS:
+            exact = album_map.get(base.casefold(), [])
+            if exact:
+                return list(dict.fromkeys(exact))
+            stem = re.sub(r"(?:\s*\(\d+\)|_\d+)$", "", base_path.stem, flags=re.I).casefold()
+        else:
+            stem = re.sub(r"(?:\s*\(\d+\)|_\d+)$", "", base_path.stem, flags=re.I).casefold()
+        return list(dict.fromkeys(album_map.get("#stem:" + stem, [])))
+
     # Discover persistent and older stage roots directly under the selected target.
     stage_map: dict[str, list[Path]] = {}
     stable_map: dict[str, Path] = {}
@@ -3646,6 +3773,7 @@ def extract_archives(
     total_repaired = 0
     total_unverified = 0
     invalid_json_candidates: dict[tuple[str, str], tuple[Path, zipfile.ZipInfo, Path]] = {}
+    claimed_json_paths: set[str] = set()
     pending_extractions: list[tuple[Path, str, Path]] = []
 
     def save_batches(force: bool = False) -> None:
@@ -3707,9 +3835,20 @@ def extract_archives(
                 # have flattened the media into target/<album>/<filename>, and
                 # that completed output is more advanced than an older staging
                 # copy. Never let a valid staging copy hide a valid flattened one.
+                related_media_names = []
+                if ext == ".json":
+                    group_key = str(group_by_archive.get(archive.name, archive.stem)).casefold()
+                    album_key = album_keys[0] if album_keys else "unsorted"
+                    related_media_names = related_media_for_sidecar(group_key, album_key, rel.name)
                 candidates = _matching_final_candidates(
-                    config.target_dir, stable, rel, member, final_output_index
+                    config.target_dir, stable, rel, member, final_output_index,
+                    related_media_names=related_media_names,
                 )
+                if ext == ".json":
+                    candidates = [
+                        path for path in candidates
+                        if os.path.normcase(os.path.abspath(str(path))).casefold() not in claimed_json_paths
+                    ]
                 chosen: Optional[Path] = None
                 chosen_status = ""
                 pending_json_candidate: Optional[Path] = None
@@ -3741,7 +3880,12 @@ def extract_archives(
                         chosen, chosen_status = candidate, "size_changed_present"
                         break
                     if ext == ".json" and result == "invalid":
-                        pending_json_candidate = candidate
+                        # Replace a corrupt copy only when its name is the exact
+                        # archive name or a unique_dest collision alias. An
+                        # alternate sidecar naming variant may belong to a
+                        # different media entry; never overwrite it blindly.
+                        if _json_collision_alias(candidate.name) == _json_collision_alias(rel.name):
+                            pending_json_candidate = candidate
 
                 if chosen is not None and chosen_status in ("verified", "size_changed_present", "size_mismatch_preserved"):
                     album_name = album_keys[0] if album_keys else "unsorted"
@@ -3772,6 +3916,7 @@ def extract_archives(
                                         f"Cannot remove redundant staging copy {redundant}: {exc}"
                                     ) from exc
                     if ext == ".json":
+                        claimed_json_paths.add(os.path.normcase(os.path.abspath(str(chosen))).casefold())
                         archive_json_found += 1
                     else:
                         archive_media_found += 1
@@ -3830,6 +3975,7 @@ def extract_archives(
                     archive_reused += 1
                     archive_staged += 1
                     if ext == ".json":
+                        claimed_json_paths.add(os.path.normcase(os.path.abspath(str(staged_match_path))).casefold())
                         archive_json_found += 1
                     else:
                         archive_media_found += 1
@@ -6122,6 +6268,49 @@ def _block_validate_repair_plan(ctx: PipelineContext) -> None:
         "csv_map": plan.csv_map, "json_index": plan.json_index,
         "embedded_dates": plan.embedded_dates,
     })
+
+
+def cleanup_staging(config: Config, staging_dirs: list[Path]) -> int:
+    """Remove only fully empty staging trees; retain every unresolved file.
+
+    Earlier releases called this helper but did not include its definition,
+    causing a NameError after successful processing. This implementation never
+    deletes residual media, JSON, partial files, or unknown files.
+    """
+    removed = 0
+    for root in sorted({Path(p) for p in staging_dirs}, key=lambda p: len(p.parts), reverse=True):
+        if not root.exists() or not root.is_dir():
+            continue
+        # Prune empty child directories bottom-up, but never remove file contents.
+        try:
+            for base, dirs, files in os.walk(root, topdown=False):
+                if files:
+                    continue
+                for dirname in dirs:
+                    child = Path(base) / dirname
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
+                try:
+                    Path(base).rmdir()
+                    removed += 1
+                except OSError:
+                    pass
+        except OSError as exc:
+            msg(f"Could not finish staging cleanup for {root}: {exc}", "warning")
+        if root.exists():
+            residual = 0
+            try:
+                for _, _, files in os.walk(root):
+                    residual += len(files)
+            except OSError:
+                residual = -1
+            msg(
+                f"Preserved staging folder {root.name}: {residual if residual >= 0 else 'unknown'} unresolved file(s).",
+                "warning",
+            )
+    return removed
 
 
 def _block_write_full_reports(ctx: PipelineContext) -> None:

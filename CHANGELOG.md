@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.3.9
+- Use CRC32 plus a stable stat signature for immutable JSON sidecars instead of redundant SHA-256 reads.
+- Add centralized staging cleanup.
+
 ## 5.3.8
 - Refine archive reconciliation so only validated reused outputs contribute to the existing-output count.
 
