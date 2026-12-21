@@ -83,7 +83,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.7"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.8"
 SUB = "Maps existing flattened album outputs directly, validates existing files, and extracts only missing entries."
 
 MNF_JSON = "manifest_export.json"
@@ -3859,7 +3859,7 @@ def extract_archives(
                         archive, group=group_by_archive.get(archive.name, archive.stem),
                         status="in_progress", expected_entries=len(members),
                         verified_entries=archive_reused, extracted_entries=0,
-                        existing_outputs=archive_reused + archive_structural,
+                        existing_outputs=archive_reused,
                         repaired_entries=archive_repaired, current_member=member.filename,
                     )
 
@@ -3868,7 +3868,7 @@ def extract_archives(
                     archive, group=group_by_archive.get(archive.name, archive.stem),
                     status="existing_files_checked", expected_entries=len(members),
                     verified_entries=archive_reused, extracted_entries=0,
-                    existing_outputs=archive_reused + archive_structural,
+                    existing_outputs=archive_reused,
                     repaired_entries=archive_repaired,
                     stage_dirs=[str(path) for path in roots],
                 )

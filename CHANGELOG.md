@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.8
+- Refine archive reconciliation so only validated reused outputs contribute to the existing-output count.
+
 ## 5.3.7
 - Add collision-aware JSON sidecar aliases to improve matching when sidecar names overlap.
 
