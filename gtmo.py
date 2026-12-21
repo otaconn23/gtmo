@@ -9,6 +9,7 @@ import sys
 import types
 
 import engine as _engine
+from ver import __version__
 
 class _EngineCompatibilityModule(types.ModuleType):
     """Preserve legacy monkeypatching of re-exported engine functions."""
