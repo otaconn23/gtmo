@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.1"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.2"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -6531,6 +6531,39 @@ def _verify_remote_file(plan: AndroidTransferPlan, remote_path: str) -> tuple[in
         raise RuntimeError(f"Android returned incomplete verification for {remote_path}.")
     return int(size_match.group(1)), hash_match.group(1).lower()
 
+def _inspect_remote_batch(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> dict[int, Optional[tuple[int, str]]]:
+    """Check destination collisions in groups, avoiding one ADB round-trip per file."""
+    from itertools import islice
+    results: dict[int, Optional[tuple[int, str]]] = {}
+    # Keep each shell command comfortably below Windows command-line limits.
+    for base in range(0, len(records), 20):
+        chunk = records[base:base + 20]
+        commands = []
+        for offset, record in enumerate(chunk):
+            index = base + offset
+            path = shlex.quote(record.remote_path)
+            commands.append(
+                f"if [ -f {path} ]; then printf 'GTMO_EXISTS_{index}\\n'; "
+                f"printf 'GTMO_SIZE_{index}='; wc -c < {path}; "
+                f"printf 'GTMO_SHA_{index}='; sha256sum {path}; "
+                f"else printf 'GTMO_MISSING_{index}\\n'; fi"
+            )
+        proc = adb_shell(plan.adb_path, plan.device_serial, "; ".join(commands), timeout=240)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Could not inspect Android batch destinations.").strip())
+        for offset, _record in enumerate(chunk):
+            index = base + offset
+            if f"GTMO_MISSING_{index}" in proc.stdout:
+                results[index] = None
+                continue
+            size_match = re.search(rf"(?m)^GTMO_SIZE_{index}=(\d+)\s*$", proc.stdout)
+            hash_match = re.search(rf"(?m)^GTMO_SHA_{index}=.*?\b([0-9a-fA-F]{{64}})\b", proc.stdout)
+            if f"GTMO_EXISTS_{index}" not in proc.stdout or not size_match or not hash_match:
+                raise RuntimeError(f"Incomplete Android destination check for {chunk[offset].remote_path}.")
+            results[index] = (int(size_match.group(1)), hash_match.group(1).lower())
+    return results
+
+
 def _expected_remote_datetime(item: MediaItem) -> datetime:
     """Use GTMO's resolved capture date, falling back to the source file mtime."""
     if item.capture_dt:
@@ -6586,8 +6619,11 @@ def _request_android_media_scans(plan: AndroidTransferPlan, records: list[Androi
         for record in chunk:
             record.media_scan_status = status
 
-def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
-    """Transfer, verify content and timestamp, then safely remove the local source."""
+def _transfer_one_android_file(
+    plan: AndroidTransferPlan, record: AndroidTransferRecord,
+    existing: Optional[tuple[int, str]] = None,
+) -> None:
+    """Push, verify content and capture timestamp, then safely remove the local source."""
     item = record.item
     if not item.path or not item.path.is_file():
         raise RuntimeError("Local source file no longer exists.")
@@ -6602,8 +6638,7 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
     if (before.st_size, before.st_mtime_ns) != (after_hash.st_size, after_hash.st_mtime_ns):
         raise RuntimeError("Local source changed while its SHA-256 digest was being calculated.")
 
-    existing = _inspect_remote_file(plan, record.remote_path)
-    if existing:
+    if existing is not None:
         remote_size, remote_hash = existing
         if remote_size != before.st_size or remote_hash != record.local_sha256:
             record.transfer_status = "destination_collision"
@@ -6611,34 +6646,55 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
                 f"A different file already exists at {record.remote_path}; it was not overwritten."
             )
         record.transfer_status = "already_present"
-        record.remote_sha256 = remote_hash
-        record.integrity_status = "verified"
     else:
+        # -a preserves source timestamps; GTMO then applies the resolved capture date below.
         push_proc = adb_run(
             plan.adb_path, plan.device_serial,
-            "push", str(item.path), record.remote_path, timeout=900,
+            "push", "-a", str(item.path), record.remote_path, timeout=900,
         )
         if push_proc.returncode != 0:
             record.transfer_status = "failed"
             detail = (push_proc.stderr or push_proc.stdout or "adb push failed.").strip()
             raise RuntimeError(detail[-1200:])
         record.transfer_status = "pushed"
-        remote_size, record.remote_sha256 = _verify_remote_file(plan, record.remote_path)
-        if remote_size != before.st_size:
-            record.integrity_status = "failed"
-            raise RuntimeError(
-                f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}."
-            )
-        if record.remote_sha256 != record.local_sha256:
-            record.integrity_status = "failed"
-            raise RuntimeError("Remote SHA-256 does not match the local source file.")
-        record.integrity_status = "verified"
 
-    _set_and_verify_android_timestamp(plan, record)
-    if record.integrity_status != "verified" or record.timestamp_status != "verified":
-        raise RuntimeError("Remote integrity and timestamp verification did not both succeed.")
+    # One device round-trip verifies size + SHA-256, sets the resolved date, and reads it back.
+    expected_dt = _expected_remote_datetime(item)
+    expected_epoch = int(expected_dt.timestamp())
+    iso_value = expected_dt.isoformat(timespec="seconds")
+    quoted_path = shlex.quote(record.remote_path)
+    quoted_date = shlex.quote(iso_value)
+    proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        f"if [ -f {quoted_path} ]; then printf 'GTMO_SIZE='; wc -c < {quoted_path}; "
+        f"printf 'GTMO_SHA='; sha256sum {quoted_path}; "
+        f"touch -m -d {quoted_date} {quoted_path} && printf 'GTMO_MTIME=' && stat -c %Y {quoted_path}; "
+        f"else printf 'GTMO_MISSING\\n'; exit 4; fi",
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Remote verification or timestamp update failed.").strip())
+    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
+    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
+    time_match = re.search(r"(?m)^GTMO_MTIME=(\d{9,12})\s*$", proc.stdout)
+    if not size_match or not hash_match or not time_match:
+        raise RuntimeError(f"Incomplete remote verification for {record.remote_path}.")
+    remote_size = int(size_match.group(1))
+    record.remote_sha256 = hash_match.group(1).lower()
+    if remote_size != before.st_size:
+        record.integrity_status = "failed"
+        raise RuntimeError(f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}.")
+    if record.remote_sha256 != record.local_sha256:
+        record.integrity_status = "failed"
+        raise RuntimeError("Remote SHA-256 does not match the local source file.")
+    record.integrity_status = "verified"
+    record.timestamp_expected = iso_value
+    actual_epoch = int(time_match.group(1))
+    record.timestamp_actual = str(actual_epoch)
+    if abs(actual_epoch - expected_epoch) > 2:
+        raise RuntimeError(f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds.")
+    record.timestamp_status = "verified"
 
-    # Scan is deferred and grouped at batch level; it is not a deletion prerequisite.
     record.media_scan_status = "queued"
     final_stat = item.path.stat()
     if (final_stat.st_size, final_stat.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
@@ -6825,9 +6881,17 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         )
         progress = Progress("ADB batch", len(batch))
         failed_record = None
-        for record in batch:
+        batch_operations = []
+        try:
+            destination_checks = _inspect_remote_batch(plan, batch)
+        except Exception as exc:
+            plan.stopped_reason = f"destination preflight failed: {exc}"
+            msg(f"ADB batch preflight failed: {exc}", "error")
+            write_android_reports(plan, "LIVE")
+            return
+        for batch_offset, record in enumerate(batch):
             try:
-                _transfer_one_android_file(plan, record)
+                _transfer_one_android_file(plan, record, destination_checks.get(batch_offset))
             except Exception as exc:
                 record.error = str(exc)
                 if record.transfer_status == "pending":
@@ -6844,22 +6908,24 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                     source_key = str(source_key_path.resolve()).casefold()
                 except OSError:
                     source_key = str(source_key_path).casefold()
-                get_state_store(plan.repair_plan.json_index.target_dir).record_operation(
+                batch_operations.append((
                     source_key, "android_transfer", record.transfer_status,
                     {"destination": record.remote_path, "integrity": record.integrity_status,
                      "timestamp": record.timestamp_status, "source_delete": record.source_delete_status,
                      "error": record.error[:500] if record.error else ""},
-                )
+                ))
             progress.step()
             if failed_record:
                 break
         _request_android_media_scans(
             plan, [r for r in batch if r.integrity_status == "verified" and r.timestamp_status == "verified"]
         )
+        if batch_operations:
+            get_state_store(plan.repair_plan.json_index.target_dir).record_operations(batch_operations)
         progress.done()
         plan.batches_completed += 1
-        write_android_reports(plan, "LIVE")
         if failed_record:
+            write_android_reports(plan, "LIVE")
             plan.stopped_reason = f"stopped after failure: {failed_record.item.name}"
             msg(f"ADB transfer stopped on {failed_record.item.name}: {failed_record.error}", "error")
             return

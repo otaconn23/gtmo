@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.2
+- Preflight Android destinations in 20-file ADB batches, collecting remote existence, size and hash information without one inspection round-trip per file.
+- Reuse the batch results when deciding which files need transfer.
+
 ## 5.6.1
 - Add progress feedback for root-folder discovery and media path-signature checks.
 - Improve dashboard label updates and metadata-match progress reporting.
