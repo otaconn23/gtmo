@@ -37,23 +37,24 @@ class PlatformDetectionTests(unittest.TestCase):
 
     def test_application_data_paths_follow_platform_conventions(self):
         home = Path("/home/tester")
+        normalize = lambda path: str(path).replace("\\", "/")
         self.assertEqual(
-            application_data_dir(target=PlatformTarget("macos", "arm64"), home=home),
-            home / "Library" / "Application Support" / "GTMO",
+            normalize(application_data_dir(target=PlatformTarget("macos", "arm64"), home=home)),
+            "/home/tester/Library/Application Support/GTMO",
         )
         self.assertEqual(
-            application_data_dir(
+            normalize(application_data_dir(
                 target=PlatformTarget("linux", "x86_64"),
                 env={"XDG_DATA_HOME": "/data"}, home=home,
-            ),
-            Path("/data/GTMO"),
+            )),
+            "/data/GTMO",
         )
         self.assertEqual(
-            application_data_dir(
+            normalize(application_data_dir(
                 target=PlatformTarget("windows", "x86_64"),
                 env={"LOCALAPPDATA": "C:/Users/test/AppData/Local"}, home=home,
-            ),
-            Path("C:/Users/test/AppData/Local/GTMO"),
+            )),
+            "C:/Users/test/AppData/Local/GTMO",
         )
 
     def test_executable_name_only_adds_windows_suffix(self):
@@ -146,8 +147,9 @@ class ComponentManagerTests(unittest.TestCase):
             artifact = self._artifact("a" * 64, source_url="http://dl.google.com/tool.zip")
             with self.assertRaises(ComponentInstallError):
                 manager.install(artifact)
+            unsafe_artifact = self._artifact("a" * 64, include_paths=("../outside",))
             with self.assertRaises(ComponentInstallError):
-                self._artifact("a" * 64, include_paths=("../outside",))
+                unsafe_artifact.validate()
 
     def test_rejects_digest_mismatch_without_installing(self):
         with tempfile.TemporaryDirectory() as temp:
