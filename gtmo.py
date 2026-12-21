@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.11"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.12"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -6408,36 +6408,113 @@ def _adb_connection_lost(result: subprocess.CompletedProcess) -> bool:
     return result.returncode != 0 and any(marker in detail for marker in markers)
 
 
+def _adb_server_listener_pids() -> list[int]:
+    """Find Windows processes listening on ADB's default server port (5037)."""
+    if os.name != "nt":
+        return []
+    flags = subprocess.CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=8, creationflags=flags,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pids = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper().startswith("TCP"):
+            local, state, pid_text = parts[1], parts[3].upper(), parts[4]
+            if local.rsplit(":", 1)[-1] == "5037" and state == "LISTENING" and pid_text.isdigit():
+                pids.add(int(pid_text))
+    return sorted(pids)
+
+
+def _clear_stuck_adb_server() -> str:
+    """Stop only processes holding ADB's server port when a normal restart fails."""
+    if os.name != "nt":
+        return ""
+    pids = _adb_server_listener_pids()
+    if not pids:
+        return "No process was identified listening on TCP port 5037."
+    messages = []
+    for pid in pids:
+        try:
+            stopped = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            messages.append(f"Stopped port-5037 process {pid}." if stopped.returncode == 0
+                            else f"Could not stop port-5037 process {pid}: {(stopped.stderr or stopped.stdout).strip()}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            messages.append(f"Could not stop port-5037 process {pid}: {exc}")
+    return " ".join(messages)
+
+
 def _restart_adb_server(adb_path: Path, serial: str) -> tuple[bool, str]:
-    """Restart the host ADB server and wait for the same authorized device."""
+    """Recover a wedged ADB server, then wait for the same authorized device."""
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     base = [str(adb_path)]
-    try:
-        subprocess.run(base + ["kill-server"], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=20, creationflags=flags)
-        start = subprocess.run(base + ["start-server"], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=30, creationflags=flags)
-        if start.returncode != 0:
-            return False, (start.stderr or start.stdout or "ADB server did not restart.").strip()
-        last_state = "device not listed"
-        for delay in (0, 1, 2, 3, 4, 5, 7):
-            if delay:
-                time.sleep(delay)
-            devices = subprocess.run(base + ["devices", "-l"], capture_output=True, text=True,
-                                     encoding="utf-8", errors="replace", timeout=20, creationflags=flags)
-            if devices.returncode != 0:
-                last_state = (devices.stderr or devices.stdout or "device enumeration failed").strip()
-                continue
-            for line in devices.stdout.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and parts[0] == serial:
-                    if parts[1] == "device":
-                        return True, ""
-                    last_state = f"device state is {parts[1]}"
-                    break
-        return False, f"ADB server restarted, but {serial} did not return as ready ({last_state})."
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"Could not restart ADB server: {exc}"
+    last_state = "ADB server did not become ready"
+    cleanup_detail = ""
+
+    # First use ADB's own shutdown. If its daemon is wedged or port 5037 is
+    # occupied, clear the listener and make one clean second startup attempt.
+    for startup_attempt in range(2):
+        try:
+            try:
+                subprocess.run(
+                    base + ["kill-server"], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=8, creationflags=flags,
+                )
+            except subprocess.TimeoutExpired:
+                last_state = "adb kill-server timed out"
+
+            if startup_attempt:
+                cleanup_detail = _clear_stuck_adb_server()
+                time.sleep(1)
+
+            try:
+                start = subprocess.run(
+                    base + ["start-server"], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=20, creationflags=flags,
+                )
+                if start.returncode != 0:
+                    last_state = (start.stderr or start.stdout or "ADB start-server failed").strip()
+                else:
+                    last_state = "waiting for the selected device"
+            except subprocess.TimeoutExpired:
+                last_state = "adb start-server timed out"
+
+            # ADB may report a startup error while a previously running server
+            # is still usable, so test the device before deciding to fail.
+            for delay in (0, 1, 2, 3, 5, 8):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    devices = subprocess.run(
+                        base + ["devices", "-l"], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=6, creationflags=flags,
+                    )
+                except subprocess.TimeoutExpired:
+                    last_state = "adb devices -l timed out while checking server readiness"
+                    continue
+                if devices.returncode != 0:
+                    last_state = (devices.stderr or devices.stdout or "device enumeration failed").strip()
+                    continue
+                for line in devices.stdout.splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[0] == serial:
+                        if parts[1] == "device":
+                            return True, ""
+                        last_state = f"device state is {parts[1]}"
+                        break
+        except OSError as exc:
+            last_state = str(exc)
+
+    extra = f" {cleanup_detail}" if cleanup_detail else ""
+    return False, f"ADB recovery failed: {last_state}.{extra} The phone must remain connected and authorized."
 
 
 def adb_run(adb_path: Path, serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:

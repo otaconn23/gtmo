@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.6.12
+- Detect and clear a hung Windows ADB-server listener on port 5037 before retrying server startup and device discovery.
+
 ## 5.6.11
 - Keep the current filename visible during actual transfers, but suppress the current-file detail line during remote verification.
 
