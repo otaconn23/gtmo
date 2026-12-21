@@ -232,10 +232,15 @@ class OfficialComponentProvider:
             if not companion_files:
                 raise ComponentInstallError("The ExifTool release is missing its required exiftool_files companion directory.")
             include_paths = (source_executable, companion + "/")
-            required_files = ("exiftool.exe", *companion_files)
-            renames = ((source_executable, "exiftool.exe"),)
-            executable = "exiftool.exe"
+            exe_name = str(PurePosixPath(parent, "exiftool.exe")) if parent != "." else "exiftool.exe"
+            required_files = (exe_name, *companion_files)
+            renames = ((source_executable, exe_name),)
+            executable = exe_name
         else:
+            if not shutil.which("perl"):
+                raise ComponentInstallError(
+                    "ExifTool's official Unix package requires Perl. GTMO could not find a compatible Perl runtime."
+                )
             with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
                 names = [member.name.rstrip("/") for member in archive.getmembers() if member.isfile()]
             executables = [name for name in names if PurePosixPath(name).name == "exiftool"]

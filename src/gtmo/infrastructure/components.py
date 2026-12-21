@@ -313,11 +313,11 @@ class ComponentManager:
                     name = member.filename.rstrip("/")
                     if not name:
                         continue
+                    if member.is_dir() or not _is_selected(name, artifact):
+                        continue
                     mode = member.external_attr >> 16
                     if stat.S_ISLNK(mode):
                         raise ComponentInstallError(f"Symbolic links are not permitted in component archives: {name}")
-                    if member.is_dir() or not _is_selected(name, artifact):
-                        continue
                     if name in seen:
                         raise ComponentInstallError(f"Archive contains duplicate selected file path: {name}")
                     seen.add(name)
@@ -335,10 +335,10 @@ class ComponentManager:
                     name = member.name.rstrip("/")
                     if not name:
                         continue
-                    if member.issym() or member.islnk() or member.isdev():
-                        raise ComponentInstallError(f"Links and special files are not permitted in component archives: {name}")
-                    if not member.isfile() or not _is_selected(name, artifact):
+                    if not _is_selected(name, artifact):
                         continue
+                    if member.issym() or member.islnk() or member.isdev() or not member.isfile():
+                        raise ComponentInstallError(f"Links and special files are not permitted in selected component files: {name}")
                     if name in seen:
                         raise ComponentInstallError(f"Archive contains duplicate selected file path: {name}")
                     seen.add(name)
@@ -360,7 +360,7 @@ class ComponentManager:
             opener = urllib.request.build_opener(_ApprovedRedirectHandler(allowed_hosts))
             with opener.open(request, timeout=self.timeout_seconds) as response:
                 final = urlparse(response.geturl())
-                if final.scheme.lower() != "https" or (final.hostname or "").lower().rstrip(".") not in allowed_hosts:
+                if final.scheme.lower() != "https" or not _host_allowed((final.hostname or "").lower().rstrip("."), allowed_hosts):
                     raise ComponentInstallError("Official download redirected outside the approved HTTPS hosts")
                 declared = response.headers.get("Content-Length")
                 if declared and int(declared) > limit:

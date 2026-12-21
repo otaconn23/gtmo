@@ -242,5 +242,30 @@ class ComponentManagerTests(unittest.TestCase):
 
 
 
+    def test_selective_install_ignores_unselected_archive_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive_path = base / "release.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("platform-tools/adb", b"adb-binary")
+                info = zipfile.ZipInfo("unused/link")
+                info.create_system = 3
+                info.external_attr = (0o120777 << 16)
+                archive.writestr(info, "target")
+            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            manager = ComponentManager(
+                base / "managed", allowed_hosts=("dl.google.com",),
+                downloader=lambda url, destination, limit, hosts: destination.write_bytes(archive_path.read_bytes()),
+            )
+            artifact = self._artifact(
+                digest,
+                executable="platform-tools/adb",
+                include_paths=("platform-tools/adb",),
+                required_files=("platform-tools/adb",),
+            )
+            installed = manager.install(artifact)
+            self.assertTrue(installed.executable_path.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
