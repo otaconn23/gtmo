@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.1"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -212,6 +212,11 @@ class LiveDashboard:
     def message(self, text: str, kind: str) -> None:
         if kind == "stage":
             self.stage = text
+            self.label = text
+            self.current = 0
+            self.total = 0
+            if self.rich_ok:
+                self.progress.update(self.task_id, description=text, total=1, completed=0)
             if " RUN — " in text:
                 self.path = text.split(" RUN — ", 1)[1]
         if kind in ("success", "warning", "error"):
@@ -4049,8 +4054,13 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
     album_filter = config.album_filter.strip().casefold() if config.album_filter else None
     seen_paths = set()
     source_ids = get_state_store(config.target_dir).load_source_identity_by_output_path()
-    for root in scan_roots:
+    directory_count = 0
+    for root_index, root in enumerate(scan_roots, 1):
+        msg(f"Scanning folder {root_index}/{len(scan_roots)}: {root.name}", "stage")
         for dp, dirs, files in walk(root):
+            directory_count += 1
+            if directory_count == 1 or directory_count % 25 == 0:
+                msg(f"Scanning {root.name} · {directory_count:,} folders · {len(items):,} media found", "stage")
             dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json") and
                        (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
             for filename in files:
@@ -4991,11 +5001,17 @@ def validate_run_plan(plan: RunPlan) -> None:
         raise RuntimeError(f"An inventoried source disappeared or became inaccessible after preview: {exc}") from exc
 
 
-def _path_signatures(paths: list[Path]) -> dict[str, tuple[int, int]]:
+def _path_signatures(paths: list[Path], label: str = "Check files") -> dict[str, tuple[int, int]]:
     signatures = {}
+    progress = Progress(label, len(paths))
     for path in paths:
-        st = path.stat()
-        signatures[str(path.resolve()).casefold()] = (st.st_size, st.st_mtime_ns)
+        try:
+            st = path.stat()
+            signatures[str(path.resolve()).casefold()] = (st.st_size, st.st_mtime_ns)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot inspect file signature for {path}: {exc}") from exc
+        progress.step()
+    progress.done()
     return signatures
 
 
@@ -5162,6 +5178,7 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
     record_counts = Counter((record.name.casefold(), _album_key(record.album)) for record in records)
     name_counts = Counter(record.name.casefold() for record in records)
     accounts = []
+    progress = Progress("Match Google Photos records", len(records))
     for record in records:
         name, album = record.name.casefold(), _album_key(record.album)
         exact = [idx for idx in by_name_album.get((name, album), []) if idx in available]
@@ -5199,6 +5216,7 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
                 "duplicate_removed" if item.path is None else "missing_after_processing"
             )
             accounts.append(MetadataAccount(record, item, kind, status))
+            progress.step()
             continue
 
         possible = [idx for idx in exact if idx in available]
@@ -5208,6 +5226,8 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
                 for idx in by_alias_album.get((alias, album), []) if idx in available
             ))
         accounts.append(MetadataAccount(record, None, "", "ambiguous" if possible else "missing_from_output"))
+        progress.step()
+    progress.done()
     return accounts
 
 
@@ -6201,6 +6221,7 @@ def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
     state, config = ctx.state, ctx.config
     items = state["items"]
     json_paths = [path for paths in state["json_index"].by_dir.values() for path in paths]
+    msg("Prepare transfer snapshot", "stage")
     ctx.state["plan"] = RepairPlan(
         items=items,
         metadata_records=state["metadata_records"],
@@ -6209,9 +6230,9 @@ def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
         embedded_dates=state["embedded_dates"],
         metadata_files=state["metadata_files"],
         archives=state["archives"],
-        media_signatures=_path_signatures([item.path for item in items if item.path]),
-        metadata_signatures=_path_signatures(state["metadata_files"]),
-        json_signatures=_path_signatures(json_paths),
+        media_signatures=_path_signatures([item.path for item in items if item.path], "Check media files"),
+        metadata_signatures=_path_signatures(state["metadata_files"], "Check metadata files"),
+        json_signatures=_path_signatures(json_paths, "Check JSON sidecars"),
         archive_signatures=archive_signatures(state["archives"]),
         metadata_csv_duplicate_copies=state["duplicate_csv_copies"],
         metadata_csv_in_archives=state["archive_csv_count"],
@@ -6685,8 +6706,9 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     config, state, stats = ctx.config, ctx.state, ctx.stats
     metadata_root = state.get("android_metadata_root", config.target_dir)
     source_roots = list(dict.fromkeys(path.resolve() for path in (state.get("android_source_roots") or [config.target_dir])))
-    msg("Load Android inventory", "stage")
+    msg("Read metadata.csv", "stage")
     records, metadata_files = load_metadata_records(config)
+    msg("Find ZIP archives", "stage")
     archives = discover_archives(config.target_dir)
     records, duplicate_copies = deduplicate_identical_metadata_inventories(records)
     normalize_album = _album_key
@@ -6706,6 +6728,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     items, json_count = discover_media(config, source_roots)
     if not items:
         raise RuntimeError("No supported media files were found in the selected Android album folder(s).")
+    msg("Match media to Google Photos", "stage")
     accounts = account_metadata_rows(records, items, config.target_dir)
     matched_paths = {row.item.norm_orig_path for row in accounts if row.item and row.status == "present"}
     additional = sum(1 for item in items if is_final_output_file(item, config.target_dir) and item.norm_orig_path not in matched_paths)
@@ -6719,6 +6742,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
         "items": items, "json_count": json_count, "scan_roots": source_roots,
         "json_index": JSONIndex(config.target_dir, source_roots),
         "android_additional_count": additional,
+        "android_accounts": accounts,
         "embedded_dates": {}, "embedded_date_fields": {},
     })
     stats.additional_media = additional
@@ -6738,6 +6762,7 @@ def _block_android_build_plan(ctx: PipelineContext) -> None:
     cutoff: Optional[date] = state["android_cutoff"]
     destination = state["android_destination"]
     records = []
+    progress = Progress("Build Android transfer list", len(repair_plan.items))
     for item in repair_plan.items:
         if cutoff and not item.capture_dt:
             selection = "excluded_unknown_date"
@@ -6750,7 +6775,11 @@ def _block_android_build_plan(ctx: PipelineContext) -> None:
             item=item, remote_path=remote, selection_status=selection,
             device_serial=state["android_device"],
         ))
-    accounts = account_metadata_rows(repair_plan.metadata_records, repair_plan.items, config.target_dir)
+        progress.step()
+    progress.done()
+    accounts = state.get("android_accounts") or account_metadata_rows(
+        repair_plan.metadata_records, repair_plan.items, config.target_dir
+    )
     transfer_plan = AndroidTransferPlan(
         repair_plan=repair_plan,
         adb_path=state["adb_path"],

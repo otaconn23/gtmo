@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.1
+- Add progress feedback for root-folder discovery and media path-signature checks.
+- Improve dashboard label updates and metadata-match progress reporting.
+
 ## 5.6.0
 - Add ADB connection-loss detection, server restart/reconnect attempts and remote file inspection/verification.
 - Batch Android media-scan requests and keep elapsed-time display updating during long operations.
