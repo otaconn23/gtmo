@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.6.9
+- Include the batch number and verified/removal counts in the single-line batch completion update.
+
 ## 5.6.8
 - Keep recent activity compact by updating the latest batch result instead of accumulating repeated completion messages.
 

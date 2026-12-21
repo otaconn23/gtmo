@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.8"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.9"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -7103,7 +7103,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         completed_ids = {id(record) for record in batch}
         pending = [record for record in pending if id(record) not in completed_ids]
         msg(
-            f"Batch complete. Verified and removed "
+            f"Batch ({plan.batches_completed}) complete. Verified and removed "
             f"{sum(1 for r in batch if r.source_delete_status == 'deleted_after_verification'):,} "
             f"local file(s). {len(pending):,} eligible files remain.", "success"
         )
