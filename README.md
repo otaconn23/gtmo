@@ -45,7 +45,7 @@ Launch the desktop application with the bundled `GTMO` executable. For developme
 
 ```bash
 python -m pip install -r requirements-desktop.txt
-python desktop_launcher.py
+python src/desktop_launcher.py
 ```
 
 The GUI uses the same engine workflow functions as the CLI. GTMO manages ExifTool and Android Platform-Tools from official publisher metadata, verifies each downloaded archive, installs only required files into the per-user application-data directory and reuses cached versions offline. Google Platform-Tools downloads require a one-time licence acknowledgement.
