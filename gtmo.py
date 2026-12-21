@@ -23,7 +23,7 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - Reversible JSON sidecar archiving to ./json
 - Per-ZIP validated manifest caching and logical multi-part progress
 - Per-entry resumable extraction with .partial files and size/CRC verification
-- Cached SHA-256/CRC fingerprints for fast existing-file checks between runs
+- Fast size-first reuse for existing media; content hashes are reserved for extraction and small immutable sidecars
 - Incrementally checkpointed SQLite worklist generation
 - Directory-indexed JSON sidecar matching and safer staging retention
 - One root-level SQLite state database with legacy migration
@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shlex
+import stat as stat_module
 import shutil
 import subprocess
 import sys
@@ -82,7 +83,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.2"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.3"
 SUB = "Validates, reuses and repairs prior work; resumes interrupted Takeout processing and ADB transfers."
 
 MNF_JSON = "manifest_export.json"
@@ -119,6 +120,9 @@ MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
 
 DASHBOARD = None
 PLAIN_MODE = "--plain" in sys.argv
+
+# One recursive target-folder snapshot is shared by startup recovery inspection and extraction.
+_FINAL_OUTPUT_INDEX_CACHE: dict[str, "FinalOutputIndex"] = {}
 
 
 def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
@@ -2846,15 +2850,12 @@ def _archive_key(archive: Path) -> str:
 
 
 def _same_cached_file(record: dict, path: Path, stat_record: dict) -> bool:
-    """Match unchanged files by path+stat, or by stable file identity after a move."""
+    """Match unchanged files by normalized path+stat without resolving the path again."""
     signature_keys = ("observed_size", "mtime_ns", "ctime_ns", "st_dev", "st_ino")
     if any(record.get(key) != stat_record.get(key) for key in signature_keys):
         return False
-    try:
-        current_key = str(path.resolve()).casefold()
-        cached_key = str(Path(record.get("output_path", "")).resolve()).casefold()
-    except OSError:
-        return False
+    current_key = os.path.normcase(os.path.abspath(str(path))).casefold()
+    cached_key = os.path.normcase(os.path.abspath(str(record.get("output_path", "")))).casefold()
     if current_key == cached_key:
         return True
     # Windows exposes the file index through st_ino; an in-place move/rename on
@@ -2875,115 +2876,143 @@ def _verify_existing_member(
     path: Path,
     *,
     allow_fingerprint: bool = True,
+    stat_record: Optional[dict] = None,
 ) -> str:
-    """Return verified, needs_structural_validation, invalid, missing, or inconclusive.
+    """Fast first-pass check of existing output files.
 
-    A matching saved fingerprint is validated using cheap stat calls. Legacy files
-    without a fingerprint are read once to compute SHA-256 and CRC32 in the same
-    pass. The fingerprint is then reused on later runs while file identity/stat
-    information remains unchanged.
+    For media, the common legacy case is handled using only filename/album
+    matching plus the manifest's expected uncompressed size and a small stat
+    signature. It deliberately does NOT read every image/video to calculate
+    SHA-256/CRC. A content hash is produced during extraction itself, or on
+    exceptional paths where a changed file must be investigated.
+
+    Small immutable JSON sidecars receive an exact CRC check when no reusable
+    record exists. Media with a different size is sent to batched ExifTool
+    structural validation; it is not immediately re-extracted because embedded
+    date writes can legitimately change size and CRC.
     """
-    if not path.is_file():
-        return "missing"
     key = _fingerprint_cache_key(archive, member)
     archive_key, member_name = key
-    try:
-        stat_record = _path_stat_record(path)
-    except OSError:
-        return "inconclusive"
-
-    cached = cache.get(key)
-    expected_crc = f"{member.CRC:08X}"
-    if Path(member.filename).suffix.casefold() not in MEDIA_EXTS and stat_record["observed_size"] != member.file_size:
+    if stat_record is None:
+        try:
+            stat_record = _path_stat_record(path)
+        except OSError:
+            return "missing"
+    if int(stat_record.get("observed_size", 0)) <= 0:
         return "invalid"
+
+    ext = Path(member.filename).suffix.casefold()
+    is_media = ext in MEDIA_EXTS
+    is_json = ext == ".json"
+    expected_crc = f"{member.CRC:08X}"
+    observed_size = stat_record["observed_size"]
+    cached = cache.get(key)
+
     if (cached and cached.get("expected_size") == member.file_size
             and str(cached.get("expected_crc32", "")).upper() == expected_crc
             and _same_cached_file(cached, path, stat_record)):
-        # The fingerprint proves this exact file was previously checked. A media
-        # CRC mismatch can be legitimate after GTMO embeds corrected date tags.
         cached_status = cached.get("validation_status")
-        if cached_status in ("zip_crc_verified", "metadata_structurally_verified"):
+        if cached_status in (
+            "zip_crc_verified", "metadata_structurally_verified", "size_match_fast",
+            "size_mismatch_preserved"
+        ):
+            # Reuse the saved stat signature; no file-content read is required.
             if str(cached.get("output_path", "")).casefold() != str(path).casefold():
                 cached["output_path"] = str(path)
                 pending_saves.append(dict(cached))
             return "verified"
         if cached_status in ("needs_structural_validation", "validation_inconclusive"):
-            if str(cached.get("output_path", "")).casefold() != str(path).casefold():
-                cached["output_path"] = str(path)
-                pending_saves.append(dict(cached))
             return cached_status
 
-    if not allow_fingerprint:
-        return "inconclusive"
+    # Legacy, already-flattened media: size match is the fast acceptance test.
+    # Save a stat-only signature now; do not read GBs of existing media to hash it.
+    if is_media:
+        status = "size_match_fast" if observed_size == int(member.file_size) else "needs_structural_validation"
+        record = {
+            "archive_key": archive_key, "member_name": member_name,
+            "output_path": str(path), **stat_record,
+            # Empty content hashes are intentional: this is a stat signature,
+            # not a SHA/CRC fingerprint. It is enough to detect future changes.
+            "sha256": "", "actual_crc32": "",
+            "expected_size": int(member.file_size),
+            "expected_crc32": expected_crc,
+            "validation_status": status,
+        }
+        cache[key] = record
+        pending_saves.append(dict(record))
+        return "verified" if status == "size_match_fast" else status
+
+    # JSON sidecars are small and immutable. Size match screens them cheaply;
+    # calculate CRC only for sidecars so equal-length corruption is detectable.
+    if is_json:
+        if observed_size != int(member.file_size):
+            return "invalid"
+        try:
+            measured = _fingerprint_file(path, chunk_size=256 * 1024)
+        except (OSError, ValueError):
+            return "inconclusive"
+        if measured["actual_crc32"] != expected_crc:
+            return "invalid"
+        record = {
+            "archive_key": archive_key, "member_name": member_name,
+            "output_path": str(path), **measured,
+            "expected_size": int(member.file_size),
+            "expected_crc32": expected_crc,
+            "validation_status": "zip_crc_verified",
+        }
+        cache[key] = record
+        pending_saves.append(dict(record))
+        return "verified"
+
+    # Other immutable non-media entries are not retained after flattening in
+    # normal runs; if encountered, keep the stricter exact comparison.
+    if observed_size != int(member.file_size):
+        return "invalid"
     try:
         measured = _fingerprint_file(path)
     except (OSError, ValueError):
         return "inconclusive"
-
-    actual_crc = measured["actual_crc32"]
-    if measured["observed_size"] == member.file_size and actual_crc == expected_crc:
-        status = "zip_crc_verified"
-        result = "verified"
-    elif Path(member.filename).suffix.casefold() in MEDIA_EXTS:
-        # Date-tag writes can legitimately change a media file's CRC and sometimes
-        # its size. ExifTool structural validation determines whether it is reusable.
-        status = "needs_structural_validation"
-        result = status
-    else:
-        # JSON sidecars and other immutable sidecars must remain byte-identical.
-        status = "invalid"
-        result = "invalid"
-
+    if measured["actual_crc32"] != expected_crc:
+        return "invalid"
     record = {
-        "archive_key": archive_key,
-        "member_name": member_name,
-        "output_path": str(path),
-        **measured,
+        "archive_key": archive_key, "member_name": member_name,
+        "output_path": str(path), **measured,
         "expected_size": int(member.file_size),
         "expected_crc32": expected_crc,
-        "validation_status": status,
+        "validation_status": "zip_crc_verified",
     }
     cache[key] = record
     pending_saves.append(dict(record))
-    return result
+    return "verified"
 
 
 def _set_fingerprint_validation(
     cache: dict[tuple[str, str], dict], pending_saves: list[dict],
     archive: Path, member: zipfile.ZipInfo, path: Path, status: str,
 ) -> None:
-    """Promote a fingerprint after structural validation, without rereading bytes."""
-    key = _fingerprint_cache_key(archive, member)
-    record = cache.get(key)
-    if record is None:
-        # This should only happen for a newly restored file. Fingerprint it once.
-        try:
-            measured = _fingerprint_file(path)
-        except OSError:
-            return
-        record = {
-            "archive_key": key[0], "member_name": key[1], "output_path": str(path),
-            **measured, "expected_size": int(member.file_size),
-            "expected_crc32": f"{member.CRC:08X}",
-        }
-        cache[key] = record
-    else:
-        try:
-            stat_record = _path_stat_record(path)
-        except OSError:
-            return
-        # A replacement/copy changes the file identity. Recompute rather than
-        # associate an old fingerprint with new bytes.
-        if not _same_cached_file(record, path, stat_record):
-            try:
-                measured = _fingerprint_file(path)
-            except OSError:
-                return
-            record.update(measured)
-    record["output_path"] = str(path)
-    record["validation_status"] = status
-    pending_saves.append(dict(record))
+    """Persist the current stat signature after a successful structural check.
 
+    Existing media is not read again merely to manufacture a SHA fingerprint.
+    The original ZIP supplies the expected size/CRC; this stat signature lets
+    later runs recognize an unchanged already-processed file instantly.
+    """
+    key = _fingerprint_cache_key(archive, member)
+    try:
+        stat_record = _path_stat_record(path)
+    except OSError:
+        return
+    record = cache.get(key) or {}
+    record.update({
+        "archive_key": key[0], "member_name": key[1], "output_path": str(path),
+        **stat_record,
+        "sha256": record.get("sha256", ""),
+        "actual_crc32": record.get("actual_crc32", ""),
+        "expected_size": int(member.file_size),
+        "expected_crc32": f"{member.CRC:08X}",
+        "validation_status": status,
+    })
+    cache[key] = record
+    pending_saves.append(dict(record))
 
 def _make_extraction_fingerprint(
     archive: Path, member: zipfile.ZipInfo, path: Path, sha256: str, crc32: int,
@@ -3003,78 +3032,192 @@ def _stage_tag(archive: Path) -> str:
     return f"_stage_{readable}_{digest}"
 
 
-class FinalOutputIndex:
-    """Recursive index of existing media outputs and archived JSON sidecars.
+def _member_album_keys(rel: Path) -> list[str]:
+    """Return every meaningful directory component in a ZIP member path.
 
-    Earlier releases looked only one directory below target_dir. That missed a
-    common layout such as target/Quota (2)/Album Name/photo.jpg, causing GTMO to
-    extract files that had already been flattened. This index walks the target
-    once, excludes transient/system trees, and indexes a media file under each
-    meaningful ancestor folder so the album name can be found regardless of an
-    extra enclosing Takeout/Quota folder.
+    Takeout exports are seen under several wrappers (for example
+    Quota (2)/Takeout/Google Photos/Album, Takeout/Google Photos/Album,
+    or already-flattened Album). Keeping all meaningful components lets the
+    output index find the same album at any nesting depth.
     """
+    parts = [part.casefold() for part in rel.parts[:-1] if part and part != "."]
+    while parts and (parts[0] == "google photos" or parts[0] == "takeout" or parts[0].startswith("takeout-")):
+        parts.pop(0)
+    ignored = {"json", "gtmo_reports", "bin", "manifest_cache", "__pycache__",
+               ".git", ".venv", "venv", "duplicates"}
+    return list(dict.fromkeys(
+        part for part in parts
+        if part not in ignored and not part.startswith("_stage_")
+    ))
 
+
+class FinalOutputIndex:
+    """One recursive snapshot of the target tree, including every layout level.
+
+    The scan records file sizes/stat signatures once. ZIP-entry matching then
+    uses in-memory dictionaries; it does not walk the folder tree or call
+    Path.is_file()/stat() for every ZIP member.
+    """
     _PRUNED_COMPONENTS = {
         "json", "gtmo_reports", "bin", "manifest_cache", "__pycache__",
+        ".git", ".venv", "venv",
     }
     _NON_ALBUM_COMPONENTS = _PRUNED_COMPONENTS | {"duplicates"}
 
     def __init__(self, target_dir: Path):
         self.target_dir = target_dir.resolve()
         self.media: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
+        self.media_global: dict[tuple[str, str], list[Path]] = defaultdict(list)
+        self.media_stat: dict[str, dict] = {}
+        self.file_stat: dict[str, dict] = {}
+        self.by_relative_path: dict[str, Path] = {}
         self.json: dict[str, list[Path]] = defaultdict(list)
+        self.album_counts: Counter[str] = Counter()
+        self.stage_dirs: list[Path] = []
+        self.stage_files: dict[str, dict[str, Path]] = defaultdict(dict)
+        self.takeout_media_paths: set[str] = set()
+        self.takeout_dirs: list[Path] = []
+        self.metadata_files: list[Path] = []
+        self.archived_json_count = 0
+        self.scan_errors: list[str] = []
 
-        def prune_dirs(names: list[str]) -> None:
-            names[:] = [name for name in names if
-                        name.casefold() not in self._PRUNED_COMPONENTS
-                        and not name.casefold().startswith(("_stage_", "gtmo_"))]
+        def path_key(path: Path) -> str:
+            return os.path.normcase(os.path.abspath(str(path))).casefold()
 
+        def add_stat(path: Path, st) -> dict:
+            record = {
+                "observed_size": int(st.st_size),
+                "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+                "ctime_ns": int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000))),
+                "st_dev": int(getattr(st, "st_dev", 0) or 0),
+                "st_ino": int(getattr(st, "st_ino", 0) or 0),
+            }
+            self.file_stat[path_key(path)] = record
+            try:
+                rel = path.relative_to(self.target_dir).as_posix().casefold()
+                self.by_relative_path[rel] = path
+            except ValueError:
+                pass
+            return record
+
+        def register_json(path: Path, st=None, archived: bool = False) -> None:
+            try:
+                if st is None:
+                    st = path.stat()
+                add_stat(path, st)
+                self.json[path.stem.casefold()].append(path)
+                if archived:
+                    self.archived_json_count += 1
+            except OSError as exc:
+                self.scan_errors.append(f"{path}: {exc}")
+
+        # One walk discovers media, adjacent sidecars, metadata, Takeout and
+        # staging folders at every nesting level. Stage folders are recorded
+        # and then pruned from the final-output index; extraction indexes them
+        # separately through their existing roots.
         try:
             for base, dirs, files in walk(self.target_dir):
-                prune_dirs(dirs)
-                try:
-                    rel = base.resolve().relative_to(self.target_dir)
-                except (OSError, ValueError):
-                    continue
-                components = [part for part in rel.parts if part and part != "."]
-                # Do not treat the target root itself as an album directory.
+                rel_base = base.relative_to(self.target_dir) if base != self.target_dir else Path()
+                components = [part for part in rel_base.parts if part and part != "."]
+                for dirname in list(dirs):
+                    child = base / dirname
+                    low = dirname.casefold()
+                    if low.startswith("_stage_"):
+                        self.stage_dirs.append(child)
+                    elif low == "takeout" or low.startswith("takeout-"):
+                        self.takeout_dirs.append(child)
+                # Traverse stage folders once too, but index their contents separately
+                # so interrupted staged entries can be found by a dictionary lookup.
+                dirs[:] = [name for name in dirs if name.casefold() not in self._PRUNED_COMPONENTS]
+
+                stage_positions = [i for i, part in enumerate(components) if part.casefold().startswith("_stage_")]
+                stage_root = None
+                stage_rel_parts: list[str] = []
+                if stage_positions:
+                    stage_pos = stage_positions[0]
+                    stage_root = self.target_dir.joinpath(*components[:stage_pos + 1])
+                    stage_rel_parts = components[stage_pos + 1:]
+
                 album_keys = [part.casefold() for part in components
                               if part.casefold() not in self._NON_ALBUM_COMPONENTS
-                              and not part.casefold().startswith(("_stage_", "takeout"))]
+                              and not part.casefold().startswith("takeout")
+                              and not part.casefold().startswith("_stage_")
+                              and part.casefold() != "google photos"]
+                direct_media = 0
                 for filename in files:
                     path = base / filename
                     ext = path.suffix.casefold()
-                    if ext not in MEDIA_EXTS or not path.is_file():
+                    if path.name.casefold() == METADATA_CSV_NAME or (
+                        path.name.casefold().startswith("metadata") and ext == ".csv"
+                    ):
+                        self.metadata_files.append(path)
+                    is_media = ext in MEDIA_EXTS
+                    is_json = ext == ".json"
+                    is_partial = filename.casefold().endswith(".partial")
+                    if not (is_media or is_json or (stage_root is not None and is_partial)):
                         continue
+                    try:
+                        st = path.stat()
+                    except OSError as exc:
+                        self.scan_errors.append(f"{path}: {exc}")
+                        continue
+                    if not stat_module.S_ISREG(st.st_mode):
+                        continue
+                    stat_record = add_stat(path, st)
+                    if stage_root is not None:
+                        rel_parts = [*stage_rel_parts, filename]
+                        stage_key = path_key(stage_root)
+                        stage_rel_key = Path(*rel_parts).as_posix().casefold()
+                        self.stage_files[stage_key][stage_rel_key] = path
+                        continue
+                    if is_json:
+                        self.json[path.stem.casefold()].append(path)
+                        continue
+                    if not is_media:
+                        continue
+                    direct_media += 1
+                    path_key_value = path_key(path)
+                    self.media_stat[path_key_value] = stat_record
+                    if any(part.casefold() == "takeout" or part.casefold().startswith("takeout-")
+                           for part in (*components, path.name)):
+                        self.takeout_media_paths.add(path_key_value)
                     stem = path.stem.casefold()
-                    if album_keys:
-                        # Index under every ancestor. The archive-derived album
-                        # key will select the matching ancestor, not the wrapper.
-                        for album_key in album_keys:
-                            self.media[(album_key, ext)][stem].append(path)
-                    else:
-                        self.media[("unsorted", ext)][stem].append(path)
-        except OSError:
-            # A partial index is still useful; per-entry checks will extract any
-            # item that cannot be found, and the final audit reports uncertainty.
-            pass
+                    self.media_global[(ext, stem)].append(path)
+                    keys = album_keys or ["unsorted"]
+                    for album_key in keys:
+                        self.media[(album_key, ext)][stem].append(path)
+                if direct_media and components:
+                    if base.name.casefold() not in self._NON_ALBUM_COMPONENTS:
+                        self.album_counts[base.name] += direct_media
+        except OSError as exc:
+            self.scan_errors.append(str(exc))
 
+        # Archived sidecars in /json are intentionally indexed separately.
         json_root = self.target_dir / "json"
         if json_root.is_dir():
             try:
                 for base, dirs, files in walk(json_root):
                     dirs[:] = [name for name in dirs if not name.casefold().startswith("_stage_")]
                     for filename in files:
-                        path = base / filename
-                        if path.is_file() and path.suffix.casefold() == ".json":
-                            self.json[path.stem.casefold()].append(path)
-            except OSError:
-                pass
+                        if filename.casefold().endswith(".json"):
+                            register_json(base / filename, archived=True)
+            except OSError as exc:
+                self.scan_errors.append(str(exc))
 
         self._media_variants = {
             key: self._with_numbered_variants(stems) for key, stems in self.media.items()
         }
+        global_by_ext: dict[str, dict[str, list[Path]]] = defaultdict(dict)
+        for (ext, stem), paths in self.media_global.items():
+            global_by_ext[ext][stem] = paths
+        self._media_global_variants = {
+            ext: self._with_numbered_variants(stems)
+            for ext, stems in global_by_ext.items()
+        }
         self._json_variants = self._with_numbered_variants(self.json)
+        self.stage_dirs = sorted(set(self.stage_dirs), key=lambda p: str(p).casefold())
+        self.takeout_dirs = sorted(set(self.takeout_dirs), key=lambda p: str(p).casefold())
+        self.metadata_files = sorted(set(self.metadata_files), key=lambda p: str(p).casefold())
 
     @staticmethod
     def _with_numbered_variants(stems: dict[str, list[Path]]) -> dict[str, list[Path]]:
@@ -3086,104 +3229,98 @@ class FinalOutputIndex:
                 result[match.group(1)].extend(paths)
         return {key: list(dict.fromkeys(paths)) for key, paths in result.items()}
 
-    def find_media(self, album: Optional[str], ext: str, stem: str) -> list[Path]:
-        return list(self._media_variants.get(
-            ((album or "Unsorted").casefold(), ext.casefold()), {}
-        ).get(stem.casefold(), []))
+    def stat_for(self, path: Path) -> Optional[dict]:
+        key = os.path.normcase(os.path.abspath(str(path))).casefold()
+        return self.file_stat.get(key)
+
+    def find_relative(self, rel: Path) -> Optional[Path]:
+        return self.by_relative_path.get(rel.as_posix().casefold())
+
+    def find_stage_file(self, stage_root: Path, rel: Path) -> Optional[Path]:
+        key = os.path.normcase(os.path.abspath(str(stage_root))).casefold()
+        return self.stage_files.get(key, {}).get(rel.as_posix().casefold())
+
+    def is_original_takeout_media(self, path: Path) -> bool:
+        key = os.path.normcase(os.path.abspath(str(path))).casefold()
+        return key in self.takeout_media_paths
+
+    def find_media(self, album_keys: list[str], ext: str, stem: str, expected_size: Optional[int] = None) -> list[Path]:
+        found: list[Path] = []
+        seen: set[str] = set()
+        # Prefer the deepest (most specific) album component. Outer wrappers
+        # such as "Quota (2)" or "Google Photos" are less specific and should
+        # never win over the actual album folder when names collide.
+        for album in reversed(album_keys):
+            matches = self._media_variants.get((album.casefold(), ext.casefold()), {}).get(stem.casefold(), [])
+            album_matches: list[Path] = []
+            for path in matches:
+                key = os.path.normcase(os.path.abspath(str(path))).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    album_matches.append(path)
+            if album_matches:
+                if expected_size is not None:
+                    exact_size = [path for path in album_matches
+                                  if (self.stat_for(path) or {}).get("observed_size") == expected_size]
+                    if exact_size:
+                        return exact_size
+                return album_matches
+        if found:
+            return found
+        # A global fallback is safe only when a unique candidate can be identified.
+        global_matches = self._media_global_variants.get(ext.casefold(), {}).get(stem.casefold(), [])
+        global_matches = list(dict.fromkeys(global_matches))
+        if len(global_matches) == 1:
+            return global_matches
+        if expected_size is not None:
+            size_matches = [path for path in global_matches
+                            if (self.stat_for(path) or {}).get("observed_size") == expected_size]
+            if len(size_matches) == 1:
+                return size_matches
+        return []
 
     def find_json(self, stem: str) -> list[Path]:
         return list(self._json_variants.get(stem.casefold(), []))
+
+def _get_final_output_index(target_dir: Path, *, refresh: bool = False) -> FinalOutputIndex:
+    key = os.path.normcase(os.path.abspath(str(target_dir))).casefold()
+    if refresh or key not in _FINAL_OUTPUT_INDEX_CACHE:
+        _FINAL_OUTPUT_INDEX_CACHE[key] = FinalOutputIndex(target_dir)
+    return _FINAL_OUTPUT_INDEX_CACHE[key]
 
 
 def _matching_final_candidates(
     target_dir: Path, stage_hint: Path, rel: Path, member: zipfile.ZipInfo,
     final_index: Optional[FinalOutputIndex] = None,
 ) -> list[Path]:
-    """Find existing outputs using a shared index rather than rescanning album folders per ZIP entry."""
+    """Resolve an existing file from any nesting level using the one target index."""
+    if final_index is None:
+        direct = target_dir / rel
+        return [direct] if direct.is_file() else []
+
     candidates: list[Path] = []
-    direct = target_dir / rel
-    if direct.is_file():
+    direct = final_index.find_relative(rel)
+    if direct is not None:
         candidates.append(direct)
-    if final_index is not None:
-        ext = rel.suffix.casefold()
-        if ext in MEDIA_EXTS:
-            # Files without an explicit Google Photos album are flattened into
-            # the deterministic "Unsorted" output folder.
-            album = detect_album(target_dir, stage_hint / rel) or "Unsorted"
-            candidates.extend(final_index.find_media(album, ext, rel.stem))
-        elif ext == ".json":
-            candidates.extend(final_index.find_json(rel.stem))
-    else:
-        # Compatibility fallback for isolated callers.
-        ext = rel.suffix.casefold()
-        if ext in MEDIA_EXTS:
-            album = detect_album(target_dir, stage_hint / rel)
-            roots = [target_dir / album] if album else [target_dir]
-            for root in roots:
-                for search_root in (root, root / "Duplicates"):
-                    try:
-                        for child in search_root.iterdir():
-                            if child.is_file() and child.suffix.casefold() == ext:
-                                if child.stem.casefold() == rel.stem.casefold() or re.fullmatch(re.escape(rel.stem.casefold()) + r"_\d+", child.stem.casefold()):
-                                    candidates.append(child)
-                    except OSError:
-                        pass
-        elif ext == ".json":
-            json_root = target_dir / "json"
-            try:
-                for child in json_root.iterdir():
-                    if child.is_file() and child.suffix.casefold() == ".json":
-                        if child.stem.casefold() == rel.stem.casefold() or re.fullmatch(re.escape(rel.stem.casefold()) + r"_\d+", child.stem.casefold()):
-                            candidates.append(child)
-            except OSError:
-                pass
-    unique = {}
+
+    ext = rel.suffix.casefold()
+    if ext in MEDIA_EXTS:
+        album_keys = _member_album_keys(rel)
+        candidates.extend(final_index.find_media(album_keys, ext, rel.stem, member.file_size))
+    elif ext == ".json":
+        candidates.extend(final_index.find_json(rel.stem))
+
+    unique: dict[str, Path] = {}
     for candidate in candidates:
-        try:
-            unique[str(candidate.resolve()).casefold()] = candidate
-        except OSError:
-            continue
+        key = os.path.normcase(os.path.abspath(str(candidate))).casefold()
+        unique[key] = candidate
     return list(unique.values())
 
-
 def inspect_target_structure(target_dir: Path) -> dict:
-    """Use on-disk artifacts as independent evidence when no checkpoint exists or one is stale."""
+    """Infer the existing pipeline stage from one shared recursive target snapshot."""
     archives = discover_archives(target_dir)
     groups = group_takeout_archives(archives)
-    stage_dirs = sorted((p for p in target_dir.iterdir() if p.is_dir() and p.name.casefold().startswith("_stage_")),
-                        key=lambda p: p.name.casefold())
-    takeout_dirs = sorted((p for p in target_dir.iterdir() if p.is_dir() and
-                           (p.name.casefold() == "takeout" or p.name.casefold().startswith("takeout-"))),
-                          key=lambda p: p.name.casefold())
-    ignored = {"json", REPORT_DIR_NAME.casefold(), "duplicates", "bin", "manifest_cache"}
-    albums_by_name = Counter()
-    try:
-        for base, dirs, files in walk(target_dir):
-            dirs[:] = [name for name in dirs if name.casefold() not in ignored
-                       and not name.casefold().startswith(("_stage_", "takeout", "gtmo_"))]
-            if base.resolve() == target_dir.resolve():
-                continue
-            count = sum(1 for filename in files
-                        if Path(filename).suffix.casefold() in MEDIA_EXTS)
-            if count and base.name.casefold() not in ignored:
-                albums_by_name[base.name] += count
-    except OSError:
-        pass
-    albums = list(albums_by_name.items())
-    metadata_files = []
-    try:
-        metadata_files = [p for p in target_dir.iterdir()
-                          if p.is_file() and (p.name.casefold() == METADATA_CSV_NAME or
-                                             (p.name.casefold().startswith("metadata") and p.suffix.casefold() == ".csv"))]
-    except OSError:
-        metadata_files = []
-    json_root = target_dir / "json"
-    archived_json = 0
-    if json_root.is_dir():
-        try:
-            archived_json = sum(1 for p in json_root.rglob("*.json") if p.is_file())
-        except OSError:
-            pass
+    index = _get_final_output_index(target_dir)
     report_dir = target_dir / REPORT_DIR_NAME  # legacy-only location
     store = get_state_store(target_dir)
     checkpoint = store.get_json("recovery_checkpoint")
@@ -3195,14 +3332,16 @@ def inspect_target_structure(target_dir: Path) -> dict:
             except (OSError, ValueError):
                 checkpoint = {"invalid": True}
     return {
-        "archives": archives, "groups": groups, "stage_dirs": stage_dirs,
-        "takeout_dirs": takeout_dirs, "albums": sorted(albums, key=lambda x: x[0].casefold()),
-        "metadata_files": sorted(set(metadata_files)), "archived_json": archived_json,
+        "archives": archives, "groups": groups, "stage_dirs": index.stage_dirs,
+        "takeout_dirs": index.takeout_dirs,
+        "albums": sorted(index.album_counts.items(), key=lambda x: x[0].casefold()),
+        "metadata_files": index.metadata_files, "archived_json": index.archived_json_count,
         "report_dir_exists": report_dir.is_dir(), "state_db_exists": store.path.is_file(),
         "audit_exists": (target_dir / AUDIT_FILE_NAME).is_file(),
         "summary_exists": (target_dir / SUMMARY_FILE_NAME).is_file(),
         "manifest_cache_count": store.count_rows("manifest_cache"),
-        "checkpoint": checkpoint,
+        "checkpoint": checkpoint, "scan_errors": index.scan_errors,
+        "final_output_index": index,
     }
 
 
@@ -3364,13 +3503,15 @@ def extract_archives(
     config: Config, sevenzip: Optional[SevenZip], archives: list[Path],
     recovery: Optional[RecoveryCheckpoint] = None,
 ) -> list[Path]:
-    """Resume ZIP extraction entry-by-entry using persistent staging and CRC verification.
+    """Quickly reconcile ZIP inventory against every existing target layout.
 
-    Existing files are first checked against persisted fingerprints and cheap filesystem
-    signatures. Legacy files without fingerprints are read once to calculate SHA-256 and
-    CRC32 together. Future runs reuse that fingerprint unless the file changes. Media
-    whose CRC changed after GTMO metadata writes is structurally validated once and then
-    cached; missing or invalid entries alone are extracted.
+    The target tree is indexed once. Each archive central directory is loaded once.
+    Existing media are screened by archive member name, the most-specific
+    matching album path and expected uncompressed size. A single recursive
+    filesystem snapshot supplies all existing paths and stat data. No full
+    SHA/CRC read is performed for matching-size legacy media. Flattened media
+    with a different size is preserved for the date/metadata workflow; only
+    missing files are extracted to .partial and verified during that stream.
     """
     staging_dirs: list[Path] = []
     store = get_state_store(config.target_dir)
@@ -3378,434 +3519,22 @@ def extract_archives(
     archive_groups = group_takeout_archives(archives)
     group_by_archive = {path.name: group["group"] for group in archive_groups for path in group["archives"]}
 
-    # Reuse staging folders from interrupted v5.1 runs as well as the stable v5.2 folder.
-    stage_map: dict[str, list[Path]] = {}
-    stable_map: dict[str, Path] = {}
-    for archive in archives:
-        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:48].strip("._-") or "archive"
-        prefix = f"_stage_{tag}_"
-        old = sorted((p for p in config.target_dir.glob(prefix + "*") if p.is_dir()),
-                     key=lambda p: p.name.casefold())
-        stable = config.target_dir / _stage_tag(archive)
-        roots = list(dict.fromkeys([*old, stable]))
-        stage_map[archive.name] = roots
-        stable_map[archive.name] = stable
+    # One recursive scan identifies all possible existing layouts, including
+    # nested Takeout folders, wrapper folders such as "Quota (2)", album folders,
+    # archived JSON, and staging directories at any depth.
+    final_output_index = _get_final_output_index(config.target_dir)
+    has_prior_layout = bool(final_output_index.media or final_output_index.stage_dirs
+                            or final_output_index.takeout_dirs)
 
-    total_members = 0
+    # Read each ZIP central directory once and keep its ZipInfo records for both
+    # the quick reconciliation pass and targeted extraction lookups.
+    archive_members: dict[Path, list[zipfile.ZipInfo]] = {}
+    total_relevant = 0
     for archive in archives:
         try:
             with zipfile.ZipFile(archive, "r") as zf:
-                total_members += sum(1 for member in zf.infolist() if not member.is_dir())
-        except (OSError, zipfile.BadZipFile) as exc:
-            raise RuntimeError(f"Cannot read Takeout archive {archive.name}: {exc}") from exc
-
-    structure = inspect_target_structure(config.target_dir)
-    has_prior_layout = bool(structure["stage_dirs"] or structure["albums"] or structure["takeout_dirs"])
-    final_output_index = FinalOutputIndex(config.target_dir)
-    # Load all member fingerprints once. Subsequent checks use filesystem stat data
-    # and do not reread file bodies when the file identity is unchanged.
-    fingerprint_cache = store.load_extraction_fingerprints()
-    pending_fingerprint_saves: list[dict] = []
-    pb = Progress("Checking existing files first", total_members)
-    total_verified = total_extracted = total_final_present = total_repaired = 0
-    # Media already processed by GTMO may have a changed CRC because date tags were
-    # written in-place. Keep those paths for a separate structural validation pass.
-    post_metadata_candidates: dict[tuple[str, str], tuple[Path, zipfile.ZipInfo, Path]] = {}
-    invalid_json_candidates: dict[tuple[str, str], tuple[Path, zipfile.ZipInfo, Path]] = {}
-    pending_extractions: list[tuple[Path, str, Path]] = []
-
-    try:
-        for archive in archives:
-            verified = extracted = final_present = repaired = 0
-            roots = stage_map[archive.name]
-            stable = stable_map[archive.name]
-            # Include all pre-existing staging roots in discovery, but only write new data
-            # into the deterministic v5.2 stage directory.
-            for root in roots:
-                if root.is_dir() and root not in staging_dirs:
-                    staging_dirs.append(root)
-
-            pending_db_entries: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
-
-            def queue_extraction_entry(member_name: str, member_size: int, member_crc: int,
-                                       status: str, output_path: Optional[Path]) -> None:
-                pending_db_entries.append((archive, member_name, member_size, member_crc, status, output_path))
-                if len(pending_db_entries) >= 25:
-                    store.record_extraction_entries(pending_db_entries)
-                    pending_db_entries.clear()
-                if len(pending_fingerprint_saves) >= 25:
-                    store.save_extraction_fingerprints(pending_fingerprint_saves)
-                    pending_fingerprint_saves.clear()
-
-            with zipfile.ZipFile(archive, "r") as zf:
                 members = [member for member in zf.infolist() if not member.is_dir()]
-                if recovery:
-                    recovery.archive_progress(
-                        archive, group=group_by_archive.get(archive.name, archive.stem),
-                        status="in_progress", expected_entries=len(members),
-                        verified_entries=0, extracted_entries=0, existing_outputs=0,
-                    )
-
-                for index, member in enumerate(members, 1):
-                    pb.step()
-                    rel = safe_member_path(member.filename)
-                    if rel is None:
-                        msg(f"Skipping unsafe ZIP path: {archive.name} :: {member.filename}", "warning")
-                        continue
-                    if album_filter:
-                        stage_hint = stable / rel
-                        parts = rel.parts
-                        i = 0
-                        while i < len(parts) and (
-                            parts[i].casefold() in ("takeout", "google photos")
-                            or parts[i].casefold().startswith("takeout-")
-                        ):
-                            i += 1
-                        if i >= len(parts) or parts[i].strip().casefold() != album_filter:
-                            continue
-
-                    # First recover from any old/new staging root. A .partial file is
-                    # never considered complete and is always replaced on restart.
-                    staged_match = False
-                    staged_match_path: Optional[Path] = None
-                    for root in roots:
-                        dest = root / rel
-                        partial = dest.with_name(dest.name + ".partial")
-                        if partial.exists():
-                            try:
-                                partial.unlink()
-                                repaired += 1
-                            except OSError as exc:
-                                raise RuntimeError(f"Cannot remove interrupted partial file {partial}: {exc}") from exc
-                        if dest.is_file():
-                            result = _verify_existing_member(
-                                store, fingerprint_cache, pending_fingerprint_saves,
-                                archive, member, dest,
-                            )
-                            if result == "verified":
-                                staged_match = True
-                                staged_match_path = dest
-                                verified += 1
-                                break
-                            if result in ("needs_structural_validation", "validation_inconclusive"):
-                                post_metadata_candidates[(archive.name.casefold(), member.filename.casefold())] = (
-                                    archive, member, dest
-                                )
-                                staged_match = True
-                                staged_match_path = dest
-                                final_present += 1
-                                break
-                            try:
-                                dest.unlink()
-                                repaired += 1
-                            except OSError as exc:
-                                raise RuntimeError(f"Cannot replace incomplete staged file {dest}: {exc}") from exc
-                    if staged_match:
-                        queue_extraction_entry(member.filename, member.file_size, member.CRC,
-                                                "verified_in_staging" if staged_match_path else "pending_structural_validation",
-                                                staged_match_path)
-                        if recovery and index % 25 == 0:
-                            recovery.archive_progress(
-                                archive, group=group_by_archive.get(archive.name, archive.stem),
-                                status="in_progress", expected_entries=len(members),
-                                verified_entries=verified, extracted_entries=extracted,
-                                existing_outputs=final_present, repaired_entries=repaired,
-                                current_member=member.filename,
-                            )
-                        continue
-
-                    if rel.name.casefold() == METADATA_CSV_NAME:
-                        # The authoritative Google Photos metadata.csv is downloaded separately
-                        # into the selected target root; archive members are never used for it.
-                        continue
-                    ext = rel.suffix.casefold()
-                    relevant = ext in MEDIA_EXTS or ext == ".json"
-                    # If earlier processing already flattened the album tree and no staged
-                    # copy remains, unrelated Takeout documents are no longer pipeline inputs.
-                    # Media and JSON sidecars remain individually accounted for; metadata.csv is external.
-                    if has_prior_layout and not relevant:
-                        continue
-
-                    # If the expected file is already in its final extracted/flattened
-                    # location, don't re-extract it. A changed CRC is expected after date
-                    # metadata has been written, so preserve and send it through later checks.
-                    final_candidates = _matching_final_candidates(config.target_dir, stable, rel, member, final_output_index)
-                    if final_candidates:
-                        exact = None
-                        candidate = None
-                        candidate_result = "missing"
-                        for possible in final_candidates:
-                            if not _is_nonempty_file(possible):
-                                continue
-                            result = _verify_existing_member(
-                                store, fingerprint_cache, pending_fingerprint_saves,
-                                archive, member, possible,
-                            )
-                            if result == "verified":
-                                exact = possible
-                                break
-                            if candidate is None:
-                                candidate = possible
-                                candidate_result = result
-                        if exact:
-                            queue_extraction_entry(member.filename, member.file_size, member.CRC,
-                                                    "present_in_final_output_fingerprint_verified", exact)
-                            final_present += 1
-                            verified += 1
-                            continue
-
-                        if candidate is not None and ext in MEDIA_EXTS and candidate_result in (
-                            "needs_structural_validation", "validation_inconclusive"
-                        ):
-                            post_metadata_candidates[(archive.name.casefold(), member.filename.casefold())] = (
-                                archive, member, candidate
-                            )
-                            queue_extraction_entry(member.filename, member.file_size, member.CRC,
-                                                    "pending_final_structural_verification", candidate)
-                            final_present += 1
-                            continue
-
-                        if candidate is not None and ext == ".json":
-                            # JSON sidecars are immutable: any size/CRC mismatch is repaired.
-                            invalid_json_candidates[(archive.name.casefold(), member.filename.casefold())] = (
-                                archive, member, candidate
-                            )
-                            queue_extraction_entry(member.filename, member.file_size, member.CRC,
-                                                    "pending_json_crc_restore", candidate)
-                            final_present += 1
-                            continue
-                        # An empty/invalid final candidate falls through to a fresh,
-                        # CRC-verified extraction into the persistent staging directory.
-
-                    # Verification is a separate first pass. Queue only genuinely
-                    # missing/invalid entries; extract them after all existing outputs
-                    # have been checked and prior metadata-modified media validated.
-                    stable.mkdir(parents=True, exist_ok=True)
-                    dest = stable / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if any(parent.is_symlink() for parent in (dest, *dest.parents) if parent != stable.parent):
-                        raise RuntimeError(f"Symlink encountered in staging path: {dest}")
-                    pending_extractions.append((archive, member.filename, dest))
-                    queue_extraction_entry(member.filename, member.file_size, member.CRC,
-                                            "pending_extraction_after_verification", dest)
-
-                    if recovery and (index % 25 == 0 or index == len(members)):
-                        recovery.archive_progress(
-                            archive, group=group_by_archive.get(archive.name, archive.stem),
-                            status="in_progress", expected_entries=len(members),
-                            verified_entries=verified, extracted_entries=extracted,
-                            existing_outputs=final_present, repaired_entries=repaired,
-                            current_member=member.filename,
-                        )
-
-            if pending_db_entries:
-                store.record_extraction_entries(pending_db_entries)
-                pending_db_entries.clear()
-            if pending_fingerprint_saves:
-                store.save_extraction_fingerprints(pending_fingerprint_saves)
-                pending_fingerprint_saves.clear()
-
-            total_verified += verified
-            total_final_present += final_present
-            total_repaired += repaired
-            if stable.is_dir() and stable not in staging_dirs:
-                staging_dirs.append(stable)
-            if recovery:
-                recovery.archive_progress(
-                    archive, group=group_by_archive.get(archive.name, archive.stem),
-                    status="existing_files_checked", expected_entries=len(members),
-                    verified_entries=verified, extracted_entries=extracted,
-                    existing_outputs=final_present, repaired_entries=repaired,
-                    stage_dirs=[str(p) for p in roots if p.is_dir()],
-                )
-            msg(
-                f"{archive.name}: {verified:,} verified, {final_present:,} already in output, "
-                f"{len([p for p in pending_extractions if p[0] == archive]):,} pending extraction(s), "
-                f"{repaired:,} incomplete staging file(s) repaired.",
-                "success",
-            )
-    except Exception as exc:
-        if pending_db_entries:
-            try:
-                store.record_extraction_entries(pending_db_entries)
-                pending_db_entries.clear()
-            except Exception:
-                pass
-        if pending_fingerprint_saves:
-            try:
-                store.save_extraction_fingerprints(pending_fingerprint_saves)
-                pending_fingerprint_saves.clear()
-            except Exception:
-                pass
-        if recovery:
-            recovery.archive_progress(archive, status="interrupted_or_failed", error=str(exc)[:1200])
-        pb.done()
-        raise RuntimeError(f"Resumable extraction stopped safely: {exc}") from exc
-
-    # End-to-end verification pass: re-open the ZIPs and confirm every media/JSON
-    # entry is represented by a CRC-verified staging file or a valid final output.
-    # A changed media CRC is expected after GTMO writes metadata; those files are
-    # structurally checked with ExifTool rather than blindly re-extracted.
-    validation: dict[str, Optional[bool]] = {}
-    if post_metadata_candidates:
-        msg(f"Structurally validating {len(post_metadata_candidates):,} existing media output(s) whose CRC changed after prior processing", "stage")
-        candidate_paths = [item[2] for item in post_metadata_candidates.values()]
-        validation = _exiftool_validate_media(config, candidate_paths)
-        for archive_path, member, candidate in post_metadata_candidates.values():
-            key = ExifToolImpl._path_key(candidate)
-            outcome = validation.get(key)
-            if outcome is True:
-                _set_fingerprint_validation(
-                    fingerprint_cache, pending_fingerprint_saves, archive_path, member,
-                    candidate, "metadata_structurally_verified",
-                )
-                store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
-                                              "preserved_metadata_modified_structurally_verified", candidate)
-                total_verified += 1
-            elif outcome is False:
-                msg(f"Existing output failed structural validation; restoring from ZIP: {candidate}", "warning")
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    info = zf.getinfo(member.filename)
-                    size, crc, sha256 = _extract_zip_member_atomic(zf, info, candidate)
-                fingerprint_record = _make_extraction_fingerprint(archive_path, member, candidate, sha256, crc)
-                fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = fingerprint_record
-                pending_fingerprint_saves.append(dict(fingerprint_record))
-                store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
-                                              "restored_after_structural_validation_failure", candidate)
-                total_repaired += 1
-                total_verified += 1
-            else:
-                # Cache the measured bytes even when ExifTool is inconclusive. The next
-                # run can retry structural validation without rereading the file body.
-                _set_fingerprint_validation(
-                    fingerprint_cache, pending_fingerprint_saves, archive_path, member,
-                    candidate, "validation_inconclusive",
-                )
-                store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
-                                              "preserved_but_structural_validation_inconclusive", candidate)
-                msg(f"Could not independently validate existing output; preserved without overwriting: {candidate}", "warning")
-
-    # Restore altered JSON sidecars from the ZIP (they should not be metadata-mutated).
-    for archive_path, member, candidate in invalid_json_candidates.values():
-        msg(f"Archived JSON sidecar differs from ZIP; restoring exact sidecar: {candidate.name}", "warning")
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            info = zf.getinfo(member.filename)
-            size, crc, sha256 = _extract_zip_member_atomic(zf, info, candidate)
-        fingerprint_record = _make_extraction_fingerprint(archive_path, member, candidate, sha256, crc)
-        fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = fingerprint_record
-        pending_fingerprint_saves.append(dict(fingerprint_record))
-        store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
-                                      "restored_json_crc_verified", candidate)
-        total_repaired += 1
-        total_verified += 1
-
-    # Second phase: only after the initial existing-file checks are complete do we
-    # extract the missing/invalid entries. Extraction calculates SHA-256 and CRC32
-    # while writing the .partial file, so no second full read is needed to seed the cache.
-    if pending_extractions:
-        msg(f"Extracting {len(pending_extractions):,} missing or damaged archive entries", "stage")
-        extraction_pb = Progress("Extracting missing files", len(pending_extractions))
-        by_archive: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
-        for archive_path, member_name, dest_path in pending_extractions:
-            by_archive[archive_path].append((member_name, dest_path))
-
-        for archive_path, entries in by_archive.items():
-            extraction_db_batch: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
-            fingerprint_batch: list[dict] = []
-            try:
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    for member_name, dest_path in entries:
-                        member = zf.getinfo(member_name)
-                        dest_path.parent.mkdir(parents=True, exist_ok=True)
-                        size, crc, sha256 = _extract_zip_member_atomic(zf, member, dest_path)
-                        fingerprint_record = _make_extraction_fingerprint(
-                            archive_path, member, dest_path, sha256, crc
-                        )
-                        fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = fingerprint_record
-                        fingerprint_batch.append(dict(fingerprint_record))
-                        extraction_db_batch.append((
-                            archive_path, member.filename, member.file_size, member.CRC,
-                            "extracted_and_crc_verified", dest_path,
-                        ))
-                        extraction_pb.step()
-                        total_extracted += 1
-                        if len(fingerprint_batch) >= 25:
-                            store.save_extraction_fingerprints(fingerprint_batch)
-                            fingerprint_batch.clear()
-                        if len(extraction_db_batch) >= 25:
-                            store.record_extraction_entries(extraction_db_batch)
-                            extraction_db_batch.clear()
-                if fingerprint_batch:
-                    store.save_extraction_fingerprints(fingerprint_batch)
-                if extraction_db_batch:
-                    store.record_extraction_entries(extraction_db_batch)
-                if recovery:
-                    recovery.archive_progress(
-                        archive_path, group=group_by_archive.get(archive_path.name, archive_path.stem),
-                        status="verified", expected_entries=None, extracted_entries=len(entries),
-                    )
-                msg(f"{archive_path.name}: extracted {len(entries):,} missing/damaged entrie(s).", "success")
-            except Exception as exc:
-                if fingerprint_batch:
-                    try:
-                        store.save_extraction_fingerprints(fingerprint_batch)
-                    except Exception:
-                        pass
-                if extraction_db_batch:
-                    try:
-                        store.record_extraction_entries(extraction_db_batch)
-                    except Exception:
-                        pass
-                if recovery:
-                    recovery.archive_progress(
-                        archive_path, status="interrupted_or_failed_during_extract", error=str(exc)[:1200]
-                    )
-                extraction_pb.done()
-                raise RuntimeError(f"Extraction of missing entries stopped safely: {exc}") from exc
-        extraction_pb.done()
-    else:
-        msg("Existing extraction outputs are complete; no archive entries need extraction.", "success")
-        if recovery:
-            for archive_path in archives:
-                recovery.archive_progress(
-                    archive_path, group=group_by_archive.get(archive_path.name, archive_path.stem),
-                    status="verified", reused_fingerprints=True,
-                )
-
-    # Final presence audit catches files that disappeared during the run or were
-    # missed by an earlier directory-index snapshot. Missing entries are restored
-    # to staging using the same .partial + size/CRC atomic extraction path.
-    msg("Final extraction completeness audit (cached fingerprints)", "stage")
-    final_index = final_output_index
-    audit_missing = audit_restored = audit_verified = audit_unverified = 0
-    audit_total = 0
-    audit_expected = 0
-    for archive_path in archives:
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            for member in zf.infolist():
-                if member.is_dir():
-                    continue
-                rel = safe_member_path(member.filename)
-                if rel is None or rel.name.casefold() == METADATA_CSV_NAME:
-                    continue
-                ext = rel.suffix.casefold()
-                if ext not in MEDIA_EXTS and ext != ".json":
-                    continue
-                if album_filter and ext in MEDIA_EXTS:
-                    parts = rel.parts
-                    i = 0
-                    while i < len(parts) and (parts[i].casefold() in ("takeout", "google photos")
-                                               or parts[i].casefold().startswith("takeout-")):
-                        i += 1
-                    if i >= len(parts) or parts[i].strip().casefold() != album_filter:
-                        continue
-                audit_expected += 1
-    audit_pb = Progress("Final media / JSON extraction verification", audit_expected)
-    for archive_path in archives:
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            members = [member for member in zf.infolist() if not member.is_dir()]
-            stable = stable_map[archive_path.name]
-            roots = stage_map[archive_path.name]
+            archive_members[archive] = members
             for member in members:
                 rel = safe_member_path(member.filename)
                 if rel is None or rel.name.casefold() == METADATA_CSV_NAME:
@@ -3813,144 +3542,391 @@ def extract_archives(
                 ext = rel.suffix.casefold()
                 if ext not in MEDIA_EXTS and ext != ".json":
                     continue
-                if album_filter and ext in MEDIA_EXTS:
-                    parts = rel.parts
-                    i = 0
-                    while i < len(parts) and (parts[i].casefold() in ("takeout", "google photos")
-                                               or parts[i].casefold().startswith("takeout-")):
-                        i += 1
-                    if i >= len(parts) or parts[i].strip().casefold() != album_filter:
-                        continue
-                audit_total += 1
-                audit_pb.step()
-                stage_ok = False
-                stage_unverified_candidate = None
+                if album_filter and ext in MEDIA_EXTS and album_filter not in _member_album_keys(rel):
+                    continue
+                total_relevant += 1
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise RuntimeError(f"Cannot read Takeout archive {archive.name}: {exc}") from exc
+
+    # Discover old v5.1 staging folders and current persistent stage folders at
+    # every nesting level. Nonexistent staging roots are removed from the per-file path.
+    stage_map: dict[str, list[Path]] = {}
+    stable_map: dict[str, Path] = {}
+    for archive in archives:
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:48].strip("._-") or "archive"
+        prefix = f"_stage_{tag}_".casefold()
+        old = [p for p in final_output_index.stage_dirs if p.name.casefold().startswith(prefix)]
+        try:
+            old.extend(p for p in config.target_dir.glob(prefix + "*") if p.is_dir())
+        except OSError:
+            pass
+        stable = config.target_dir / _stage_tag(archive)
+        roots = list(dict.fromkeys([p for p in old if p.is_dir()] + ([stable] if stable.is_dir() else [])))
+        stage_map[archive.name] = roots
+        stable_map[archive.name] = stable
+        for root in roots:
+            if root not in staging_dirs:
+                staging_dirs.append(root)
+
+    fingerprint_cache = store.load_extraction_fingerprints()
+    pending_fingerprint_saves: list[dict] = []
+    pending_db_entries: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
+    pb = Progress("Quick-checking existing media / JSON by name and size", total_relevant)
+
+    # Counters distinguish files accepted by fast size/stat checks from files
+    # requiring structural validation, extraction, or preservation as unknown.
+    total_reused = 0
+    total_structural_candidates = 0
+    total_extracted = 0
+    total_extracted_relevant = 0
+    total_repaired = 0
+    total_unverified = 0
+    post_metadata_candidates: dict[tuple[str, str], tuple[Path, zipfile.ZipInfo, Path]] = {}
+    invalid_json_candidates: dict[tuple[str, str], tuple[Path, zipfile.ZipInfo, Path]] = {}
+    pending_extractions: list[tuple[Path, str, Path]] = []
+
+    def save_batches(force: bool = False) -> None:
+        if force or len(pending_db_entries) >= 250:
+            if pending_db_entries:
+                store.record_extraction_entries(pending_db_entries)
+                pending_db_entries.clear()
+        if force or len(pending_fingerprint_saves) >= 250:
+            if pending_fingerprint_saves:
+                store.save_extraction_fingerprints(pending_fingerprint_saves)
+                pending_fingerprint_saves.clear()
+
+    try:
+        for archive in archives:
+            roots = stage_map[archive.name]
+            stable = stable_map[archive.name]
+            archive_reused = archive_structural = archive_pending = archive_repaired = 0
+
+            def queue_entry(member: zipfile.ZipInfo, status: str, output_path: Optional[Path]) -> None:
+                pending_db_entries.append((archive, member.filename, member.file_size, member.CRC, status, output_path))
+                save_batches()
+
+            members = archive_members[archive]
+            if recovery:
+                recovery.archive_progress(
+                    archive, group=group_by_archive.get(archive.name, archive.stem),
+                    status="in_progress", expected_entries=len(members),
+                    verified_entries=0, extracted_entries=0, existing_outputs=0,
+                )
+
+            for index, member in enumerate(members, 1):
+                rel = safe_member_path(member.filename)
+                if rel is None or rel.name.casefold() == METADATA_CSV_NAME:
+                    continue
+                ext = rel.suffix.casefold()
+                relevant = ext in MEDIA_EXTS or ext == ".json"
+                if album_filter and ext in MEDIA_EXTS and album_filter not in _member_album_keys(rel):
+                    continue
+                if relevant:
+                    pb.step()
+
+                # On an already processed target, non-media archive documents are
+                # not inputs to date processing and should not trigger re-extraction.
+                if has_prior_layout and not relevant:
+                    continue
+
+                staged_match_path: Optional[Path] = None
+                staged_status = ""
                 for root in roots:
-                    staged = root / rel
-                    if staged.is_file():
-                        stage_status = _verify_existing_member(
-                            store, fingerprint_cache, pending_fingerprint_saves,
-                            archive_path, member, staged,
-                        )
-                        if stage_status == "verified":
-                            stage_ok = True
-                            break
-                        if _is_nonempty_file(staged):
-                            stage_unverified_candidate = staged
-                if stage_ok:
-                    audit_verified += 1
-                    continue
-                if stage_unverified_candidate is not None:
-                    audit_unverified += 1
-                    msg(
-                        f"Final audit could not independently validate this staged file; preserving it: {stage_unverified_candidate}",
-                        "warning",
-                    )
-                    continue
-                candidates = _matching_final_candidates(config.target_dir, stable, rel, member, final_index)
-                exact_final = None
-                for path in candidates:
-                    if not path.is_file():
+                    staged = final_output_index.find_stage_file(root, rel)
+                    partial = final_output_index.find_stage_file(root, rel.with_name(rel.name + ".partial"))
+                    if partial is not None:
+                        try:
+                            partial.unlink()
+                            total_repaired += 1
+                            archive_repaired += 1
+                        except OSError as exc:
+                            raise RuntimeError(f"Cannot remove interrupted partial file {partial}: {exc}") from exc
+                    if staged is None:
                         continue
-                    candidate_status = _verify_existing_member(
+                    staged_stat = final_output_index.stat_for(staged)
+                    if staged_stat is None:
+                        continue
+                    result = _verify_existing_member(
                         store, fingerprint_cache, pending_fingerprint_saves,
-                        archive_path, member, path,
+                        archive, member, staged, stat_record=staged_stat,
                     )
-                    if candidate_status == "verified":
-                        exact_final = path
+                    if result == "verified":
+                        staged_match_path = staged
+                        staged_status = result
                         break
-                if exact_final:
-                    audit_verified += 1
+                    # A staging file is still an untouched ZIP extraction. Its size
+                    # must match exactly; otherwise discard and re-extract that entry.
+                    if result in ("needs_structural_validation", "validation_inconclusive") and ext in MEDIA_EXTS:
+                        result = "invalid"
+                    # Invalid immutable sidecars and incomplete staging files are
+                    # safe to remove; only the affected member is re-extracted.
+                    if ext == ".json" or result in ("invalid", "missing"):
+                        try:
+                            staged.unlink()
+                            total_repaired += 1
+                            archive_repaired += 1
+                        except OSError as exc:
+                            raise RuntimeError(f"Cannot replace invalid staged file {staged}: {exc}") from exc
+
+                if staged_match_path is not None:
+                    if staged_status == "verified":
+                        total_reused += 1
+                        archive_reused += 1
+                        queue_entry(member, "present_in_staging_size_or_crc_verified", staged_match_path)
+                    else:
+                        total_structural_candidates += 1
+                        archive_structural += 1
+                        queue_entry(member, "pending_staging_structural_validation", staged_match_path)
                     continue
-                # A final media file whose CRC changed during a prior metadata write
-                # is accounted for by the structural-validation result above.
-                structurally_ok = False
-                if ext in MEDIA_EXTS:
-                    for path in candidates:
-                        if validation.get(ExifToolImpl._path_key(path)) is True:
-                            structurally_ok = True
-                            break
-                        # Newly restored outputs are exact CRC copies; checked above
-                        # using exact_final on this pass.
-                if structurally_ok:
-                    audit_verified += 1
+
+                candidates = _matching_final_candidates(
+                    config.target_dir, stable, rel, member, final_output_index
+                )
+                candidates.sort(key=final_output_index.is_original_takeout_media)
+                chosen: Optional[Path] = None
+                chosen_status = ""
+                for candidate in candidates:
+                    stat_record = final_output_index.stat_for(candidate)
+                    if stat_record is None:
+                        continue
+                    result = _verify_existing_member(
+                        store, fingerprint_cache, pending_fingerprint_saves,
+                        archive, member, candidate, stat_record=stat_record,
+                    )
+                    if result == "verified":
+                        chosen, chosen_status = candidate, result
+                        break
+                    if result in ("needs_structural_validation", "validation_inconclusive") and ext in MEDIA_EXTS:
+                        if final_output_index.is_original_takeout_media(candidate):
+                            # Original unprocessed Takeout extraction must match ZIP size.
+                            continue
+                        # A flattened file may have changed size when GTMO wrote its
+                        # embedded dates. Preserve it and let the normal date stage
+                        # verify/repair metadata; do not run a second full validation crawl.
+                        _set_fingerprint_validation(
+                            fingerprint_cache, pending_fingerprint_saves, archive, member,
+                            candidate, "size_mismatch_preserved",
+                        )
+                        chosen, chosen_status = candidate, "size_mismatch_preserved"
+                        break
+                    if ext == ".json" and result == "invalid":
+                        invalid_json_candidates[(archive.name.casefold(), member.filename.casefold())] = (
+                            archive, member, candidate
+                        )
+                        chosen, chosen_status = candidate, "pending_json_crc_restore"
+                        break
+
+                if chosen is not None and chosen_status in ("verified", "size_mismatch_preserved"):
+                    total_reused += 1
+                    archive_reused += 1
+                    status_label = ("present_size_mismatch_deferred_to_date_stage"
+                                    if chosen_status == "size_mismatch_preserved"
+                                    else "present_in_existing_target_size_or_crc_verified")
+                    queue_entry(member, status_label, chosen)
                     continue
-                # Anything genuinely absent is restored to persistent staging.
-                # An inconclusive non-empty final candidate is preserved, but flagged.
-                nonempty_candidate = next((path for path in candidates if _is_nonempty_file(path)), None)
-                if nonempty_candidate is not None:
-                    audit_unverified += 1
-                    msg(f"Final audit could not independently verify this existing file; preserving it without overwriting: {nonempty_candidate}", "warning")
+                if chosen is not None and chosen_status in ("needs_structural_validation", "validation_inconclusive"):
+                    post_metadata_candidates[(archive.name.casefold(), member.filename.casefold())] = (
+                        archive, member, chosen
+                    )
+                    total_structural_candidates += 1
+                    archive_structural += 1
+                    queue_entry(member, "pending_final_structural_validation", chosen)
                     continue
-                audit_missing += 1
-                stable.mkdir(parents=True, exist_ok=True)
+                if chosen is not None and chosen_status == "pending_json_crc_restore":
+                    queue_entry(member, "pending_json_crc_restore", chosen)
+                    continue
+
+                # No matching existing file at any recognized folder depth.
+                # Do not create thousands of empty paths during the check pass;
+                # only create the persistent stage directory when extraction begins.
                 dest = stable / rel
-                size, crc, sha256 = _extract_zip_member_atomic(zf, member, dest)
-                fingerprint_record = _make_extraction_fingerprint(archive_path, member, dest, sha256, crc)
-                fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = fingerprint_record
-                pending_fingerprint_saves.append(dict(fingerprint_record))
+                pending_extractions.append((archive, member.filename, dest))
+                archive_pending += 1
+                queue_entry(member, "pending_extraction_after_fast_check", dest)
+
+                if recovery and (index % 250 == 0 or index == len(members)):
+                    recovery.archive_progress(
+                        archive, group=group_by_archive.get(archive.name, archive.stem),
+                        status="in_progress", expected_entries=len(members),
+                        verified_entries=archive_reused, extracted_entries=0,
+                        existing_outputs=archive_reused + archive_structural,
+                        repaired_entries=archive_repaired, current_member=member.filename,
+                    )
+
+            if recovery:
+                recovery.archive_progress(
+                    archive, group=group_by_archive.get(archive.name, archive.stem),
+                    status="existing_files_checked", expected_entries=len(members),
+                    verified_entries=archive_reused, extracted_entries=0,
+                    existing_outputs=archive_reused + archive_structural,
+                    repaired_entries=archive_repaired,
+                    stage_dirs=[str(path) for path in roots],
+                )
+            msg(
+                f"{archive.name}: {archive_reused:,} existing files matched quickly, "
+                f"{archive_structural:,} need structural checks, {archive_pending:,} missing entries, "
+                f"{archive_repaired:,} interrupted/invalid staging files repaired.",
+                "success",
+            )
+            save_batches(force=True)
+
+    except Exception as exc:
+        try:
+            save_batches(force=True)
+        except Exception:
+            pass
+        if recovery:
+            try:
+                recovery.archive_progress(archive, status="interrupted_or_failed", error=str(exc)[:1200])
+            except Exception:
+                pass
+        pb.done()
+        raise RuntimeError(f"Quick existing-file verification stopped safely: {exc}") from exc
+
+    # Verify only the exceptional media whose size differs from the ZIP entry.
+    # Matching-size existing media do not go through ExifTool or a full-content hash.
+    structural_results: dict[str, Optional[bool]] = {}
+    if post_metadata_candidates:
+        msg(f"Checking {len(post_metadata_candidates):,} size-mismatched existing media file(s) with ExifTool", "stage")
+        structural_results = _exiftool_validate_media(
+            config, [item[2] for item in post_metadata_candidates.values()]
+        )
+        for archive_path, member, candidate in post_metadata_candidates.values():
+            outcome = structural_results.get(ExifToolImpl._path_key(candidate))
+            if outcome is True:
+                _set_fingerprint_validation(
+                    fingerprint_cache, pending_fingerprint_saves, archive_path, member,
+                    candidate, "metadata_structurally_verified",
+                )
                 store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
-                                              "restored_by_final_completeness_audit", dest)
-                audit_restored += 1
-                audit_verified += 1
+                                              "preserved_metadata_modified_structurally_verified", candidate)
+                total_reused += 1
+            elif outcome is False:
+                msg(f"Existing media failed structural validation; restoring this entry from its ZIP: {candidate.name}", "warning")
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    info = zf.getinfo(member.filename)
+                    candidate.parent.mkdir(parents=True, exist_ok=True)
+                    size, crc, sha256 = _extract_zip_member_atomic(zf, info, candidate)
+                record = _make_extraction_fingerprint(archive_path, member, candidate, sha256, crc)
+                fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = record
+                pending_fingerprint_saves.append(dict(record))
+                store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
+                                              "restored_after_structural_validation_failure", candidate)
+                total_repaired += 1
+                total_reused += 1
+            else:
+                total_unverified += 1
+                store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
+                                              "preserved_but_structural_validation_inconclusive", candidate)
+                msg(f"Could not independently validate {candidate.name}; preserved original and flagged it.", "warning")
 
-    audit_pb.done()
+    # JSON sidecars are immutable. Only mismatched sidecars are reread/restored.
+    for (archive_key, member_key), (archive_path, member, candidate) in invalid_json_candidates.items():
+        msg(f"Restoring mismatched JSON sidecar: {candidate.name}", "warning")
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            info = zf.getinfo(member.filename)
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            size, crc, sha256 = _extract_zip_member_atomic(zf, info, candidate)
+        record = _make_extraction_fingerprint(archive_path, member, candidate, sha256, crc)
+        fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = record
+        pending_fingerprint_saves.append(dict(record))
+        store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
+                                      "restored_json_crc_verified", candidate)
+        total_repaired += 1
+        total_reused += 1
+
+    # Extract only missing/invalid entries. The extraction stream computes SHA-256
+    # and CRC32 while writing the .partial file, so no reread is needed afterward.
+    if pending_extractions:
+        msg(f"Extracting {len(pending_extractions):,} genuinely missing archive entries", "stage")
+        extraction_pb = Progress("Extracting missing files", len(pending_extractions))
+        by_archive: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
+        for archive_path, member_name, dest_path in pending_extractions:
+            by_archive[archive_path].append((member_name, dest_path))
+
+        for archive_path, entries in by_archive.items():
+            stage_root = stable_map[archive_path.name]
+            if stage_root not in staging_dirs:
+                staging_dirs.append(stage_root)
+            db_batch: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
+            fingerprint_batch: list[dict] = []
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for member_name, dest_path in entries:
+                        member = zf.getinfo(member_name)
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        size, crc, sha256 = _extract_zip_member_atomic(zf, member, dest_path)
+                        record = _make_extraction_fingerprint(archive_path, member, dest_path, sha256, crc)
+                        fingerprint_cache[_fingerprint_cache_key(archive_path, member)] = record
+                        fingerprint_batch.append(dict(record))
+                        db_batch.append((archive_path, member.filename, member.file_size, member.CRC,
+                                         "extracted_and_crc_verified", dest_path))
+                        extraction_pb.step()
+                        total_extracted += 1
+                        if Path(member.filename).suffix.casefold() in MEDIA_EXTS | {".json"}:
+                            total_extracted_relevant += 1
+                        if len(db_batch) >= 250:
+                            store.record_extraction_entries(db_batch)
+                            db_batch.clear()
+                        if len(fingerprint_batch) >= 250:
+                            store.save_extraction_fingerprints(fingerprint_batch)
+                            fingerprint_batch.clear()
+                if db_batch:
+                    store.record_extraction_entries(db_batch)
+                if fingerprint_batch:
+                    store.save_extraction_fingerprints(fingerprint_batch)
+                if recovery:
+                    recovery.archive_progress(
+                        archive_path, group=group_by_archive.get(archive_path.name, archive_path.stem),
+                        status="verified", expected_entries=None, extracted_entries=len(entries),
+                    )
+                msg(f"{archive_path.name}: extracted and CRC-verified {len(entries):,} missing entry(s).", "success")
+            except Exception as exc:
+                if db_batch:
+                    try: store.record_extraction_entries(db_batch)
+                    except Exception: pass
+                if fingerprint_batch:
+                    try: store.save_extraction_fingerprints(fingerprint_batch)
+                    except Exception: pass
+                if recovery:
+                    recovery.archive_progress(archive_path, status="interrupted_or_failed_during_extract", error=str(exc)[:1200])
+                extraction_pb.done()
+                raise RuntimeError(f"Extraction of missing entries stopped safely: {exc}") from exc
+        extraction_pb.done()
+    else:
+        msg("All expected media and JSON files already exist; no extraction required.", "success")
+        if recovery:
+            for archive_path in archives:
+                recovery.archive_progress(
+                    archive_path, group=group_by_archive.get(archive_path.name, archive_path.stem),
+                    status="verified", reused_existing_files=True,
+                )
+
+    save_batches(force=True)
     if pending_fingerprint_saves:
         store.save_extraction_fingerprints(pending_fingerprint_saves)
         pending_fingerprint_saves.clear()
 
-    # Reuse the original directory index and cached fingerprints; do not hash the
-    # same output a second time during the completeness audit.
-    if audit_missing:
-        msg(f"Final audit repaired {audit_restored:,} missing media/JSON entry(s) from their ZIP parts.", "warning")
-    audit_ok = audit_verified == audit_total and audit_unverified == 0
-    msg(f"Final extraction audit: {audit_verified:,}/{audit_total:,} entries verified; "
-        f"{audit_unverified:,} present but not independently verified; "
-        f"{audit_restored:,} restored during final verification.", "success" if audit_ok else "warning")
-
-    if pending_fingerprint_saves:
-        store.save_extraction_fingerprints(pending_fingerprint_saves)
-        pending_fingerprint_saves.clear()
+    # The initial reconciliation pass already accounted for every relevant ZIP
+    # entry; extracted entries were CRC-checked during streaming, and all reused
+    # entries were matched by expected size or structurally checked when needed.
+    # Do not run a second full ZIP/member/filesystem pass here.
+    audit_expected = total_relevant
+    audit_accounted = total_reused + total_extracted_relevant + total_unverified
+    audit_ok = audit_accounted == audit_expected and total_unverified == 0
     pb.done()
+    # Extraction may have created or repaired files; invalidate the preflight
+    # snapshot so the next stage/run sees the actual post-extraction structure.
+    _FINAL_OUTPUT_INDEX_CACHE.pop(
+        os.path.normcase(os.path.abspath(str(config.target_dir))).casefold(), None
+    )
     msg(
-        f"Extraction check complete: {total_verified:,} archive entries fingerprint/CRC/structure-verified, "
-        f"{total_final_present:,} existing flattened outputs preserved, "
-        f"{total_extracted:,} entries newly extracted, {total_repaired:,} files repaired; "
-        f"final audit {audit_verified:,}/{audit_total:,} verified ({audit_unverified:,} unverified).",
-        "success",
+        f"Quick completeness check: {audit_accounted:,}/{audit_expected:,} media/JSON entries accounted for; "
+        f"{total_reused:,} reused, {total_extracted:,} extracted, {total_repaired:,} repaired, "
+        f"{total_unverified:,} preserved but unverified. No second full-file audit was run.",
+        "success" if audit_ok else "warning",
     )
     return staging_dirs
-
-
-def cleanup_staging(config: Config, staging_dirs: list[Path]) -> None:
-    """Remove only empty staging directories; preserve every residual file for recovery.
-
-    A staging tree can contain non-media Takeout files or media/sidecars that did not
-    reach their final destinations. Whole-tree deletion is unsafe because those files
-    may be the only remaining copies after extraction.
-    """
-    root = config.target_dir.resolve()
-    for stage in staging_dirs:
-        try:
-            resolved = stage.resolve()
-            if resolved.parent != root or not stage.name.startswith("_stage_") or not stage.is_dir():
-                continue
-            for current, dirs, files in walk(stage, topdown=False):
-                # Do not remove files. Only directories that are demonstrably empty.
-                try:
-                    if not any(current.iterdir()):
-                        current.rmdir()
-                except OSError:
-                    pass
-            if stage.exists():
-                try:
-                    remaining_files = sum(1 for path in stage.rglob("*") if path.is_file())
-                except OSError:
-                    remaining_files = -1
-                if remaining_files:
-                    msg(f"Preserving staging folder {stage.name}: {remaining_files if remaining_files >= 0 else 'some'} file(s) remain for recovery.", "warning")
-        except OSError as exc:
-            msg(f"Staging cleanup warning ({stage.name}): {exc}", "warning")
 
 
 # ----- Stage 4: Discover Media & Hash -----

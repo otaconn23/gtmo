@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.3
+- Improve final-output index lookup and derive album keys consistently from archive members.
+
 ## 5.3.2
 - Extract ZIP members atomically and validate cached outputs using file fingerprints and ExifTool media checks.
 
