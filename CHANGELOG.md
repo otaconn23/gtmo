@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.0.0
+- Add Android/ADB transfer with device selection, destination and cutoff planning, preview/live execution and transfer reporting.
+- Add remote destination checks, timestamp handling and Android media-scan requests.
+
 ## 4.8.0
 - Introduce reusable operation blocks and workflow recipes for Full Takeout and Date Repair.
 - Separate discovery, extraction, date resolution, metadata writing, verification and reporting into composable stages.

@@ -33,6 +33,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -41,8 +42,8 @@ import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 from typing import Callable, Optional, Protocol
 
 
@@ -69,8 +70,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.8.0"
-SUB = "Organizes Takeout exports, repairs capture dates, and accounts for every media file."
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.0"
+SUB = "Organizes Takeout media, repairs capture dates, and transfers verified files to Android via ADB."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
@@ -503,6 +504,10 @@ class RunPlan:
     metadata_records: list[MetadataRecord]
     metadata_csv_files: int
     metadata_csv_in_archives: int
+    metadata_files: list[Path] = field(default_factory=list)
+    metadata_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
+    folder_files: list[Path] = field(default_factory=list)
+    folder_signatures: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 @dataclass(frozen=True)
 class Config:
@@ -1206,13 +1211,16 @@ def write_manifest_files(config: Config, summary: ManifestSummary, entries: list
 
     with config.manifest_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
-            "src", "archive", "path", "name", "ext", "size", "modified", "crc", "album", "is_json"
+            "app_version", "src", "archive", "path", "name", "ext", "size", "modified", "crc", "album", "is_json"
         ])
         writer.writeheader()
         for e in entries:
             writer.writerow({
-                k: ("" if getattr(e, k) is None else getattr(e, k))
-                for k in ["src", "archive", "path", "name", "ext", "size", "modified", "crc", "album", "is_json"]
+                "app_version": VER,
+                **{
+                    k: ("" if getattr(e, k) is None else getattr(e, k))
+                    for k in ["src", "archive", "path", "name", "ext", "size", "modified", "crc", "album", "is_json"]
+                },
             })
 
     lines = [
@@ -1706,6 +1714,41 @@ class RepairPlan:
 
 
 @dataclass
+class AndroidTransferRecord:
+    """Per-file Android transfer outcome retained for the unified audit."""
+    item: MediaItem
+    remote_path: str
+    selection_status: str = "eligible"
+    transfer_status: str = "pending"
+    local_sha256: str = ""
+    remote_sha256: str = ""
+    integrity_status: str = "not_attempted"
+    timestamp_expected: str = ""
+    timestamp_actual: str = ""
+    timestamp_status: str = "not_attempted"
+    media_scan_status: str = "not_attempted"
+    source_delete_status: str = "not_attempted"
+    error: str = ""
+    device_serial: str = ""
+
+
+@dataclass
+class AndroidTransferPlan:
+    """Frozen selection and source inventory for one resumable ADB transfer run."""
+    repair_plan: RepairPlan
+    adb_path: Path
+    device_serial: str
+    destination: str
+    cutoff_date: Optional[date]
+    initial_batch_size: int
+    records: list[AndroidTransferRecord]
+    accounts: list[MetadataAccount]
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    batches_completed: int = 0
+    stopped_reason: str = ""
+
+
+@dataclass
 class PipelineContext:
     """State passed between reusable GTMO operation blocks."""
     config: Config
@@ -2173,11 +2216,37 @@ def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: st
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_preflight_summary(config: Config, stats: RunStats) -> Path:
+    """Write the single preview summary; the detailed audit is created after LIVE."""
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    path = config.report_dir / "GTMO_Summary.txt"
+    lines = [
+        f"{APP} {VER} — FULL TAKEOUT DRY PREVIEW",
+        f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Target: {config.target_dir}",
+        "",
+        f"Takeout ZIP archives: {stats.zips:,}",
+        f"Media entries inventoried: {stats.source_media:,}",
+        f"JSON sidecars inventoried: {stats.jsons:,}",
+        f"metadata.csv files outside ZIPs: {stats.metadata_csv_files:,}",
+        f"metadata.csv files inside ZIPs: {stats.metadata_csv_in_archives:,}",
+        f"metadata.csv media rows read: {stats.metadata_rows:,}",
+        f"Dates identified from metadata.csv: {stats.from_csv:,}",
+        f"Dates identified from filenames: {stats.from_fn:,}",
+        f"Additional date checks required during LIVE: {stats.unresolved:,}",
+        "",
+        "No media files have been changed.",
+        "The row-level GTMO_Audit.csv is generated after LIVE processing.",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def print_summary(config: Config, stats: RunStats, label: str) -> None:
     is_preview = label.startswith("DRY")
     say(f"\n{INDENT}{C}{B}Summary ({label}):{R}")
     if is_preview:
-        say(f"{INDENT}{D}Preflight lists ZIP contents without extracting them; metadata.csv files inside ZIPs are read during LIVE.{R}")
+        say(f"{INDENT}{D}Preflight reads metadata.csv inside ZIPs without extracting media; media extraction is reserved for LIVE.{R}")
         pbul([
             ("Target folder", str(config.target_dir)),
             ("Takeout ZIP archives", f"{stats.zips:,}"),
@@ -2225,8 +2294,7 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
         ("Filesystem modification-time failures", f"{stats.filesystem_modified_failed:,}"),
         ("Windows creation-time failures", f"{stats.filesystem_created_failed:,}"),
         ("JSON sidecars moved", f"{stats.cleaned_jsons:,}"),
-        ("Skip log", str(config.log_path) if config.log_mode != "none" else "disabled"),
-        ("Reports and accounting CSV", str(config.report_dir)),
+        ("Detailed audit and summary", str(config.report_dir)),
     ])
 
 
@@ -2244,10 +2312,16 @@ def archive_signatures(archives: list[Path]) -> dict[str, tuple[int, int]]:
 
 
 def validate_run_plan(plan: RunPlan) -> None:
-    """Refuse LIVE if the source ZIPs changed after the dry preview."""
-    current = archive_signatures(plan.archives)
-    if current != plan.archive_signatures:
+    """Refuse LIVE when any inventoried source changed after the dry preview."""
+    if archive_signatures(plan.archives) != plan.archive_signatures:
         raise RuntimeError("A Takeout ZIP changed after the preview. Run a new dry preview before LIVE.")
+    try:
+        if plan.metadata_files and _path_signatures(plan.metadata_files) != plan.metadata_signatures:
+            raise RuntimeError("A metadata.csv file changed after the preview. Run a new dry preview before LIVE.")
+        if plan.folder_files and _path_signatures(plan.folder_files) != plan.folder_signatures:
+            raise RuntimeError("An existing Takeout folder file changed after the preview. Run a new dry preview before LIVE.")
+    except OSError as exc:
+        raise RuntimeError(f"An inventoried source disappeared or became inaccessible after preview: {exc}") from exc
 
 
 def _path_signatures(paths: list[Path]) -> dict[str, tuple[int, int]]:
@@ -2437,7 +2511,7 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
             ("JSON sidecars moved into ./json", f"{json_moved:,}"),
             ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
         ])
-    pbul([("Repair reports", str(config.report_dir))])
+    pbul([("Detailed audit and summary", str(config.report_dir))])
 
 
 def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
@@ -2451,7 +2525,7 @@ def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
 
     if is_dry:
         plan = build_repair_plan(config, exiftool)
-        write_repair_report(config, plan, "PREVIEW")
+        write_metadata_accounting(config, plan.metadata_records, plan.items, RunStats(), "DATE REPAIR PREVIEW")
         msg("Repair preview ready; no media files have been changed", "success")
         return plan
 
@@ -2563,10 +2637,139 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
     return accounts
 
 
-def write_metadata_accounting(config: Config, records: list[MetadataRecord], items: list[MediaItem],
-                               stats: RunStats) -> Path:
-    """Compare final output against every dated media row in metadata.csv."""
+def write_unified_audit(
+    config: Config,
+    records: list[MetadataRecord],
+    items: list[MediaItem],
+    mode: str,
+    accounts: Optional[list[MetadataAccount]] = None,
+    android_records: Optional[list[AndroidTransferRecord]] = None,
+) -> Path:
+    """Write one row-level audit covering expected CSV rows and discovered media."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
+    accounts = accounts if accounts is not None else account_metadata_rows(records, items, config.target_dir)
+    android_by_path = {
+        record.item.norm_orig_path: record for record in (android_records or [])
+    }
+    matched_items: set[str] = set()
+    report_path = config.report_dir / "GTMO_Audit.csv"
+    fields = [
+        "app_version", "run_mode", "inventory_source", "metadata_file", "csv_row", "filename", "album",
+        "size_bytes", "expected_metadata_date", "resolved_capture_date", "date_source",
+        "csv_match_method", "csv_warning", "embedded_date_before", "embedded_write_status",
+        "embedded_verify_status", "embedded_date_after", "filesystem_modified_status",
+        "filesystem_created_status", "filesystem_error", "json_sidecar", "json_archived",
+        "source_path", "output_path", "source_inventory_status", "date_result",
+        "date_matches_csv", "adb_device", "android_destination", "transfer_eligible",
+        "transfer_status", "local_sha256", "remote_sha256", "integrity_status",
+        "timestamp_expected", "timestamp_actual", "timestamp_status", "media_scan_status",
+        "source_delete_status", "error_code", "error_detail",
+    ]
+
+    def make_row(item: Optional[MediaItem], *, source: str, record: Optional[MetadataRecord] = None,
+                 inventory_status: str = "", match_method: str = "", mode_override: str = mode) -> dict:
+        android = android_by_path.get(item.norm_orig_path) if item else None
+        expected = record.taken_dt if record else None
+        actual = item.capture_dt if item else None
+        exists = bool(item and item.path and item.path.is_file())
+        final_output = bool(item and is_final_output_file(item, config.target_dir))
+        status = inventory_status
+        if item and status == "present" and mode.upper() != "ANDROID TRANSFER":
+            if not final_output:
+                status = "missing_after_processing" if item.path else "duplicate_removed"
+        if mode.upper().startswith("ANDROID TRANSFER"):
+            date_result = "selection_only; embedded dates not modified"
+        elif expected is None:
+            date_result = "no_reference_date" if record else "not_benchmarked"
+        elif status != "present":
+            date_result = status or "not_present"
+        elif not actual:
+            date_result = "preview_date_unresolved" if "PREVIEW" in mode.upper() else "date_not_resolved"
+        elif abs((actual - expected).total_seconds()) > 2.0:
+            date_result = "preview_date_mismatch" if "PREVIEW" in mode.upper() else "date_mismatch"
+        elif "PREVIEW" in mode.upper():
+            date_result = "preview_date_matches_reference"
+        elif item and item.metadata_write_status in ("already_correct", "written") \
+                and item.metadata_verify_status in ("not_required", "verified") and item.synced_ok:
+            date_result = "correct"
+        else:
+            date_result = "date_not_successfully_applied"
+
+        before = None
+        if item and item.path:
+            before = getattr(item, "_embedded_date_before", None)
+        transfer_destination = android.remote_path if android else ""
+        return {
+            "app_version": VER,
+            "run_mode": mode_override,
+            "inventory_source": source,
+            "metadata_file": record.source_file if record else "",
+            "csv_row": record.row_number if record else "",
+            "filename": record.name if record else (item.name if item else ""),
+            "album": record.album if record else (item.album or "" if item else ""),
+            "size_bytes": record.size if record and record.size is not None else (item.size if item and item.size is not None else ""),
+            "expected_metadata_date": expected.isoformat(sep=" ") if expected else "",
+            "resolved_capture_date": actual.isoformat(sep=" ") if actual else "",
+            "date_source": item.date_source if item else "",
+            "csv_match_method": match_method or (item.csv_match if item else ""),
+            "csv_warning": item.csv_warning if item else "",
+            "embedded_date_before": before.isoformat(sep=" ") if before else "",
+            "embedded_write_status": item.metadata_write_status if item else "",
+            "embedded_verify_status": item.metadata_verify_status if item else "",
+            "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item and item.embedded_date_after else "",
+            "filesystem_modified_status": item.filesystem_modified_status if item else "",
+            "filesystem_created_status": item.filesystem_created_status if item else "",
+            "filesystem_error": item.filesystem_error if item else "",
+            "json_sidecar": str(item.sidecar_path) if item and item.sidecar_path else "",
+            "json_archived": "yes" if item and item.sidecar_archived else "no" if item else "",
+            "source_path": str(item.orig_path) if item else "",
+            "output_path": str(item.path) if item and final_output else "",
+            "source_inventory_status": status,
+            "date_result": date_result,
+            "date_matches_csv": "yes" if date_result in ("correct", "preview_date_matches_reference") else "no" if expected else "n/a",
+            "adb_device": android.device_serial if android else "",
+            "android_destination": transfer_destination,
+            "transfer_eligible": "yes" if android and android.selection_status == "eligible" else "no" if android else "",
+            "transfer_status": android.transfer_status if android else "",
+            "local_sha256": android.local_sha256 if android else "",
+            "remote_sha256": android.remote_sha256 if android else "",
+            "integrity_status": android.integrity_status if android else "",
+            "timestamp_expected": android.timestamp_expected if android else "",
+            "timestamp_actual": android.timestamp_actual if android else "",
+            "timestamp_status": android.timestamp_status if android else "",
+            "media_scan_status": android.media_scan_status if android else "",
+            "source_delete_status": android.source_delete_status if android else "",
+            "error_code": item.error_code if item else "",
+            "error_detail": " | ".join(part for part in (
+                item.error_detail if item else "", android.error if android else ""
+            ) if part),
+        }
+
+    with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for account in accounts:
+            item = account.item
+            if item:
+                matched_items.add(item.norm_orig_path)
+            writer.writerow(make_row(
+                item, source="metadata.csv", record=account.record,
+                inventory_status=account.status, match_method=account.match_kind,
+            ))
+        for item in items:
+            if item.norm_orig_path in matched_items:
+                continue
+            writer.writerow(make_row(
+                item, source="discovered_media", inventory_status="not_in_metadata_csv"
+            ))
+    return report_path
+
+
+def write_metadata_accounting(
+    config: Config, records: list[MetadataRecord], items: list[MediaItem],
+    stats: RunStats, label: str = "FULL PROCESSING",
+) -> Path:
+    """Reconcile the CSV inventory and write the consolidated audit + summary."""
     accounts = account_metadata_rows(records, items, config.target_dir)
     output_items = [it for it in items if is_final_output_file(it, config.target_dir)]
     dated_items = [
@@ -2588,14 +2791,10 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
     stats.csv_matched = sum(1 for row in accounts if row.status == "present")
     stats.csv_inventory_correct = stats.csv_matched
     stats.csv_inventory_discrepancy = stats.csv_inventory_expected - stats.csv_inventory_correct
-    stats.csv_missing = sum(1 for row in accounts if row.status in ("missing_from_output", "missing_after_processing", "duplicate_removed"))
+    stats.csv_missing = sum(1 for row in accounts if row.status in (
+        "missing_from_output", "missing_after_processing", "duplicate_removed"
+    ))
     stats.csv_ambiguous = sum(1 for row in accounts if row.status == "ambiguous")
-
-    # Only rows with a valid metadata.csv capture date belong in the expected
-    # denominator. A row counts as correct only when its output exists, the
-    # resolved date agrees with the CSV date (within the same 2-second
-    # tolerance used by the embedded-metadata comparison), and syncing/writing
-    # completed successfully.
     stats.csv_expected_dated = sum(1 for row in accounts if row.record.taken_dt is not None)
     stats.csv_without_reference_date = len(accounts) - stats.csv_expected_dated
 
@@ -2613,115 +2812,84 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
 
     stats.csv_correct = sum(1 for row in accounts if correct(row))
     stats.csv_dated = stats.csv_correct
-    stats.csv_missing_dated = sum(1 for row in accounts if row.record.taken_dt and row.status in
-                                  ("missing_from_output", "missing_after_processing", "duplicate_removed"))
-    stats.csv_ambiguous_dated = sum(1 for row in accounts if row.record.taken_dt and row.status == "ambiguous")
+    stats.csv_missing_dated = sum(
+        1 for row in accounts if row.record.taken_dt and row.status in
+        ("missing_from_output", "missing_after_processing", "duplicate_removed")
+    )
+    stats.csv_ambiguous_dated = sum(
+        1 for row in accounts if row.record.taken_dt and row.status == "ambiguous"
+    )
     stats.csv_discrepancy = stats.csv_expected_dated - stats.csv_correct
-    stats.csv_other_dated_failure = max(0, stats.csv_discrepancy - stats.csv_missing_dated - stats.csv_ambiguous_dated)
+    stats.csv_other_dated_failure = max(
+        0, stats.csv_discrepancy - stats.csv_missing_dated - stats.csv_ambiguous_dated
+    )
 
-    report_path = config.report_dir / "metadata_accounting.csv"
-    with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
-        fields = ["metadata_file", "csv_row", "filename", "album", "size_bytes",
-                  "expected_metadata_date", "output_capture_date", "date_matches_csv",
-                  "accounting_status", "match_method", "output_path", "date_source", "date_applied",
-                  "embedded_write_status", "embedded_verify_status", "embedded_date_after",
-                  "metadata_write_error", "metadata_verify_error", "filesystem_modified_status",
-                  "filesystem_created_status", "filesystem_error", "error_detail"]
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        for row in accounts:
-            item = row.item
-            output_path = str(item.path) if item and is_final_output_file(item, config.target_dir) else ""
-            is_correct = correct(row)
-            expected = row.record.taken_dt
-            actual = item.capture_dt if item else None
-            if expected is None:
-                result = "no_reference_date"
-            elif is_correct:
-                result = "correct"
-            elif row.status != "present":
-                result = row.status
-            elif not item or not item.capture_dt:
-                result = "date_not_resolved"
-            elif abs((item.capture_dt - expected).total_seconds()) > 2.0:
-                result = "date_mismatch"
-            else:
-                result = "date_not_successfully_applied"
-            writer.writerow({
-                "metadata_file": row.record.source_file,
-                "csv_row": row.record.row_number,
-                "filename": row.record.name,
-                "album": row.record.album,
-                "size_bytes": "" if row.record.size is None else row.record.size,
-                "expected_metadata_date": expected.isoformat(sep=" ") if expected else "",
-                "output_capture_date": actual.isoformat(sep=" ") if actual else "",
-                "date_matches_csv": "yes" if is_correct else "no" if expected else "n/a",
-                "accounting_status": result,
-                "match_method": row.match_kind,
-                "output_path": output_path,
-                "date_source": item.date_source if item else "",
-                "date_applied": "yes" if is_correct else "no" if expected else "n/a",
-                "embedded_write_status": item.metadata_write_status if item else "",
-                "embedded_verify_status": item.metadata_verify_status if item else "",
-                "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item and item.embedded_date_after else "",
-                "metadata_write_error": item.metadata_write_error if item else "",
-                "metadata_verify_error": item.metadata_verify_error if item else "",
-                "filesystem_modified_status": item.filesystem_modified_status if item else "",
-                "filesystem_created_status": item.filesystem_created_status if item else "",
-                "filesystem_error": item.filesystem_error if item else "",
-                "error_detail": item.error_detail if item else "",
-            })
-
+    audit_path = write_unified_audit(config, records, items, label, accounts=accounts)
     pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
     inventory_pct = (stats.csv_inventory_correct / stats.csv_inventory_expected * 100) if stats.csv_inventory_expected else 0.0
-    summary_path = config.report_dir / "run_summary.txt"
+    is_preview = "PREVIEW" in label.upper()
+    preview_matches = sum(
+        1 for row in accounts
+        if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
+        and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) <= 2.0
+    )
+    preview_unresolved = sum(
+        1 for row in accounts
+        if row.status == "present" and row.record.taken_dt and row.item and not row.item.capture_dt
+    )
+    preview_mismatches = sum(
+        1 for row in accounts
+        if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
+        and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) > 2.0
+    )
+    summary_path = config.report_dir / "GTMO_Summary.txt"
     lines = [
-        f"{APP} {VER} — Final Output & Metadata Accounting",
+        f"{APP} {VER} — {label}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Target: {config.target_dir}",
         "",
-        "GOOGLE PHOTOS INVENTORY COVERAGE — every retained media row",
-        f"Media inventory accounted for: {stats.csv_inventory_correct} / {stats.csv_inventory_expected} ({inventory_pct:.2f}%)",
-        f"Unaccounted inventory items: {stats.csv_inventory_discrepancy}",
+        "GOOGLE PHOTOS INVENTORY COVERAGE",
+        f"Media inventory accounted for: {stats.csv_inventory_correct:,} / {stats.csv_inventory_expected:,} ({inventory_pct:.2f}%)",
+        f"Unaccounted inventory items: {stats.csv_inventory_discrepancy:,}",
+        f"Rows matched to output: {stats.csv_matched:,}",
+        f"Rows missing from output: {stats.csv_missing:,}",
+        f"Ambiguous rows: {stats.csv_ambiguous:,}",
         "",
-        "GOOGLE PHOTOS DATE SUCCESS — metadata.csv is the benchmark",
-        f"Expected files with a valid date in metadata.csv: {stats.csv_expected_dated}",
-        f"Successfully output with the matching date: {stats.csv_correct}",
-        f"Discrepancy (expected minus successful): {stats.csv_discrepancy}",
-        f"Date success rate: {pct:.2f}%",
-        f"Rows without a valid reference date (excluded from benchmark): {stats.csv_without_reference_date}",
-        "",
-        "DISCREPANCY BREAKDOWN",
-        f"Expected dated rows missing from output / removed as duplicates: {stats.csv_missing_dated}",
-        f"Expected dated rows with ambiguous matches: {stats.csv_ambiguous_dated}",
-        f"Other expected-date failures (not applied or date mismatch): {stats.csv_other_dated_failure}",
-        "",
-        "OUTPUT FILE CHECK",
-        f"Media files present in output: {stats.output_media}",
-        f"Files with verified embedded dates and filesystem timestamps: {stats.dated_output}",
-        f"Files without an applied date: {stats.date_apply_failed}",
-        f"Embedded metadata written and verified: {stats.metadata_written}",
-        f"Already-correct embedded dates left untouched: {stats.metadata_unchanged}",
-        f"Embedded metadata write failures: {stats.metadata_write_failed}",
-        f"Embedded metadata verification failures: {stats.metadata_verify_failed}",
-        f"Filesystem modification timestamp failures: {stats.filesystem_modified_failed}",
-        f"Windows creation timestamp failures: {stats.filesystem_created_failed}",
-        "",
-        "GPTK metadata.csv INVENTORY",
-        f"Media rows in metadata.csv after exact-inventory deduplication: {stats.metadata_rows}",
-        f"Media inventory accounted for: {stats.csv_inventory_correct} / {stats.csv_inventory_expected} ({inventory_pct:.2f}%)",
-        f"Unaccounted inventory items: {stats.csv_inventory_discrepancy}",
-        f"Exact duplicate metadata.csv inventory copies ignored: {stats.metadata_csv_duplicate_copies}",
-        f"Rows matched to output files: {stats.csv_matched}",
-        f"Rows missing from output: {stats.csv_missing}",
-        f"Ambiguous filename/album/size matches: {stats.csv_ambiguous}",
-        f"Rows with an explicit accounting status: {stats.csv_matched + stats.csv_missing + stats.csv_ambiguous} / {stats.metadata_rows}",
-        "Exact duplicate whole-CSV inventories are counted once; partial overlaps and individual rows are never silently removed.",
-        "Media inventory coverage counts every retained metadata.csv media row, including rows without a reference date.",
-        "Rows without a CSV date are accounted for but excluded from the expected-date benchmark.",
-        "A successful row means the final output exists, its resolved date matches metadata.csv within 2 seconds, embedded metadata is already correct or was written and verified, and supported filesystem timestamps were verified.",
-        f"Row-by-row report: {report_path}",
     ]
+    if is_preview:
+        lines.extend([
+            "DATE RESOLUTION PREVIEW — NOT YET APPLIED",
+            f"Expected files with a valid CSV date: {stats.csv_expected_dated:,}",
+            f"Resolved dates matching metadata.csv: {preview_matches:,}",
+            f"Resolved dates differing from metadata.csv: {preview_mismatches:,}",
+            f"Dates not resolved yet: {preview_unresolved:,}",
+            f"Rows without a CSV date (excluded from date benchmark): {stats.csv_without_reference_date:,}",
+            "",
+            "No embedded metadata or filesystem timestamps were changed during this preview.",
+        ])
+    else:
+        lines.extend([
+            "GOOGLE PHOTOS DATE SUCCESS — metadata.csv benchmark",
+            f"Expected files with a valid CSV date: {stats.csv_expected_dated:,}",
+            f"Successfully output with the correct date: {stats.csv_correct:,}",
+            f"Discrepancy: {stats.csv_discrepancy:,}",
+            f"Date success rate: {pct:.2f}%",
+            f"Rows without a CSV date (excluded from date benchmark): {stats.csv_without_reference_date:,}",
+            "",
+            "PROCESSING RESULTS",
+            f"Media files present in output: {stats.output_media:,}",
+            f"Files with successfully applied dates: {stats.dated_output:,}",
+            f"Files without successfully applied dates: {stats.date_apply_failed:,}",
+            f"Embedded metadata written and verified: {stats.metadata_written:,}",
+            f"Already-correct embedded dates: {stats.metadata_unchanged:,}",
+            f"Embedded metadata write failures: {stats.metadata_write_failed:,}",
+            f"Embedded metadata verification failures: {stats.metadata_verify_failed:,}",
+            f"Filesystem modification-time failures: {stats.filesystem_modified_failed:,}",
+            f"Windows creation-time failures: {stats.filesystem_created_failed:,}",
+            f"JSON sidecars archived: {stats.cleaned_jsons:,}",
+            f"Items requiring attention: {stats.skipped:,}",
+        ])
+    lines.extend(["", f"Detailed row-level audit: {audit_path}"])
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary_path
 
@@ -2773,9 +2941,7 @@ def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
     msg("Building Takeout inventory", "stage")
     summary, manifest_rows = build_manifest(config, sevenzip)
-    write_manifest_files(config, summary, manifest_rows)
     list_rows = build_list_rows(manifest_rows, state["csv_map"], album_filter=config.album_filter)
-    write_list_csv(config, list_rows)
     stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
     stats.jsons = sum(1 for row in manifest_rows if row.is_json)
     stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
@@ -2783,11 +2949,22 @@ def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
     stats.unresolved = sum(1 for row in list_rows if not row.target_date)
     stats.needs_attn = sum(1 for row in list_rows if row.needs_attention)
     stats.skipped = 0
+    folder_files = [
+        config.target_dir / Path(entry.path)
+        for entry in manifest_rows
+        if entry.src == "folder" and (config.target_dir / Path(entry.path)).is_file()
+    ]
+    metadata_files = state["metadata_files"]
     ctx.state["plan"] = RunPlan(
         summary, manifest_rows, state["archives"], archive_signatures(state["archives"]),
-        list_rows, state["metadata_records"], len(state["metadata_files"]), state["archive_csv_count"],
+        list_rows, state["metadata_records"], len(metadata_files), state["archive_csv_count"],
+        metadata_files=metadata_files,
+        metadata_signatures=_path_signatures(metadata_files),
+        folder_files=folder_files,
+        folder_signatures=_path_signatures(folder_files),
     )
-    msg(f"Preview ready: {len(list_rows):,} media entries; manifest will be reused for LIVE", "success")
+    summary_path = write_preflight_summary(config, stats)
+    msg(f"Preview ready: {len(list_rows):,} media entries; plan retained for LIVE; summary: {summary_path}", "success")
 
 
 def _block_validate_full_plan(ctx: PipelineContext) -> None:
@@ -2880,6 +3057,8 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
         if not exiftool:
             msg("ExifTool is unavailable; embedded metadata will not be read or written", "warning")
     state["embedded_dates"] = embedded_dates
+    for item in items:
+        item._embedded_date_before = embedded_dates.get(item.norm_path)
 
 
 def _block_resolve_dates(ctx: PipelineContext) -> None:
@@ -2997,12 +3176,10 @@ def _block_validate_repair_plan(ctx: PipelineContext) -> None:
 def _block_write_full_reports(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     items = state["items"]
-    msg("Updating final work list and metadata.csv accounting", "stage")
-    update_list_csv(config, items, state["list_rows"])
+    msg("Writing consolidated audit and summary", "stage")
     stats.skipped = sum(1 for item in items if item.error_code != 0)
-    summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats)
-    write_log(config, stats, items, "LIVE")
-    msg(f"Final accounting report: {summary_path}", "success")
+    summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats, "FULL PROCESSING")
+    msg(f"Summary and row-level audit written to {config.report_dir}", "success")
     cleanup_staging(config, state.get("staging_dirs", []))
 
 
@@ -3010,14 +3187,521 @@ def _block_write_repair_reports(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     plan = state["plan"]
     stats.skipped = sum(1 for item in plan.items if item.error_code != 0)
-    write_repair_report(
-        config, plan, "LIVE", state.get("failed_paths", set()), stats.metadata_written,
-        stats.metadata_unchanged, stats.synced, stats.cleaned_jsons,
-    )
-    write_log(config, stats, plan.items, "DATE REPAIR")
+    summary_path = write_metadata_accounting(config, plan.metadata_records, plan.items, stats, "DATE REPAIR")
     print_repair_summary(config, plan, "LIVE", stats.metadata_written,
                          stats.metadata_unchanged, stats.synced, stats.cleaned_jsons)
-    msg(f"Date repair report: {config.report_dir / 'date_repair_summary.txt'}", "success")
+    msg(f"Consolidated summary and audit written to {config.report_dir}", "success")
+
+
+# ----- Android / ADB transfer workflow -----
+
+def adb_run(adb_path: Path, serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    """Run one ADB command against the explicitly selected Android device."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return subprocess.run(
+        [str(adb_path), "-s", serial, *map(str, args)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, creationflags=flags,
+    )
+
+
+def adb_shell(adb_path: Path, serial: str, command: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    """Run one safely quoted command in the selected Android shell."""
+    return adb_run(adb_path, serial, "shell", command, timeout=timeout)
+
+
+def find_adb() -> Optional[Path]:
+    """Find Android Debug Bridge from PATH, SDK environment variables, or common locations."""
+    candidates = ["adb.exe", "adb"]
+    env_roots = [os.environ.get("ANDROID_SDK_ROOT"), os.environ.get("ANDROID_HOME")]
+    if os.environ.get("LOCALAPPDATA"):
+        env_roots.append(str(Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk"))
+    env_roots.extend([
+        str(Path.home() / "AppData" / "Local" / "Android" / "Sdk"),
+        str(Path.home() / "Android" / "Sdk"),
+    ])
+    for root in env_roots:
+        if root:
+            base = Path(root).expanduser()
+            for filename in candidates:
+                path = base / "platform-tools" / filename
+                if path.is_file():
+                    return path.resolve()
+    return resolve_tool_path(candidates, "ANDROID_ADB_PATH", None, "adb")
+
+
+def adb_devices(adb_path: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return authorized devices and other listed devices (offline/unauthorized)."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        [str(adb_path), "devices", "-l"], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=20, creationflags=flags,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "ADB device enumeration failed.").strip())
+    ready, unavailable = [], []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2 or parts[0].lower() == "list":
+            continue
+        details = " ".join(parts[2:])
+        if parts[1] == "device":
+            ready.append((parts[0], details))
+        else:
+            unavailable.append((parts[0], parts[1] + (f" ({details})" if details else "")))
+    return ready, unavailable
+
+
+def verify_adb_device(adb_path: Path, serial: str) -> None:
+    """Require the shell tools used for content and timestamp verification."""
+    command = (
+        "command -v sha256sum >/dev/null 2>&1 && "
+        "command -v touch >/dev/null 2>&1 && "
+        "command -v stat >/dev/null 2>&1 && echo GTMO_ADB_READY"
+    )
+    proc = adb_shell(adb_path, serial, command, timeout=20)
+    if proc.returncode != 0 or "GTMO_ADB_READY" not in proc.stdout:
+        raise RuntimeError(
+            "The selected Android device does not expose the required shell tools "
+            "(sha256sum, touch and stat). No files were transferred."
+        )
+
+
+def sha256_file(path: Path) -> str:
+    """Calculate a streaming SHA-256 digest without loading the file into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def android_destination_path(source_dir: Path, source_file: Path, destination: str) -> str:
+    """Map a local file to DCIM while preserving its useful subfolder structure."""
+    try:
+        relative = source_file.relative_to(source_dir)
+    except ValueError as exc:
+        raise ValueError(f"Source file is outside the selected source folder: {source_file}") from exc
+    parts = list(relative.parts)
+    while parts and (parts[0].casefold() == "takeout" or parts[0].casefold().startswith("takeout-")):
+        parts.pop(0)
+    if parts and parts[0].casefold() == "google photos":
+        parts.pop(0)
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe Android destination path derived from: {source_file}")
+    return str(PurePosixPath(destination, *parts))
+
+
+def normalize_android_destination(raw: str) -> str:
+    """Validate an absolute Android path and normalize redundant separators."""
+    text = raw.strip().replace("\\", "/")
+    if not text.startswith("/"):
+        raise ValueError("Android destination must be an absolute path, such as /sdcard/DCIM.")
+    path = PurePosixPath(text)
+    if any(part == ".." for part in path.parts):
+        raise ValueError("Android destination cannot contain '..' path segments.")
+    normalized = str(path)
+    if normalized == "/":
+        raise ValueError("Android destination cannot be the device root.")
+    return normalized.rstrip("/")
+
+
+def _remote_file_exists(plan: AndroidTransferPlan, remote_path: str) -> bool:
+    quoted = shlex.quote(remote_path)
+    proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        f"if [ -f {quoted} ]; then printf EXISTS; else printf MISSING; fi",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Could not inspect the Android destination.").strip())
+    return "EXISTS" in proc.stdout
+
+
+def _remote_size(plan: AndroidTransferPlan, remote_path: str) -> int:
+    quoted = shlex.quote(remote_path)
+    proc = adb_shell(plan.adb_path, plan.device_serial, f"wc -c < {quoted}")
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Could not read remote file size.").strip())
+    match = re.search(r"\d+", proc.stdout)
+    if not match:
+        raise RuntimeError(f"Android returned an unreadable size for {remote_path}.")
+    return int(match.group(0))
+
+
+def _remote_sha256(plan: AndroidTransferPlan, remote_path: str) -> str:
+    quoted = shlex.quote(remote_path)
+    proc = adb_shell(plan.adb_path, plan.device_serial, f"sha256sum {quoted}", timeout=180)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "Android SHA-256 verification failed.").strip())
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", proc.stdout)
+    if not match:
+        raise RuntimeError(f"Android did not return a SHA-256 digest for {remote_path}.")
+    return match.group(1).lower()
+
+
+def _expected_remote_datetime(item: MediaItem) -> datetime:
+    """Use GTMO's resolved capture date, falling back to the source file mtime."""
+    if item.capture_dt:
+        timestamp = item.capture_dt.timestamp()
+    else:
+        if not item.path:
+            raise RuntimeError("Source path is unavailable for timestamp preservation.")
+        timestamp = item.path.stat().st_mtime
+    return datetime.fromtimestamp(timestamp).astimezone()
+
+
+def _set_and_verify_android_timestamp(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
+    """Set remote mtime using Android Toybox touch and verify it with stat."""
+    expected_dt = _expected_remote_datetime(record.item)
+    expected_epoch = int(expected_dt.timestamp())
+    iso_value = expected_dt.isoformat(timespec="seconds")
+    quoted_date = shlex.quote(iso_value)
+    quoted_path = shlex.quote(record.remote_path)
+    record.timestamp_expected = iso_value
+    set_proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        f"touch -m -d {quoted_date} {quoted_path}",
+    )
+    if set_proc.returncode != 0:
+        raise RuntimeError((set_proc.stderr or set_proc.stdout or "Android could not set the file modification time.").strip())
+    stat_proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        f"stat -c %Y {quoted_path}",
+    )
+    if stat_proc.returncode != 0:
+        raise RuntimeError((stat_proc.stderr or stat_proc.stdout or "Android timestamp read-back failed.").strip())
+    match = re.search(r"(?m)^\s*(\d{9,12})\s*$", stat_proc.stdout)
+    if not match:
+        raise RuntimeError(f"Android returned an unreadable timestamp for {record.remote_path}.")
+    actual_epoch = int(match.group(1))
+    record.timestamp_actual = str(actual_epoch)
+    if abs(actual_epoch - expected_epoch) > 2:
+        raise RuntimeError(
+            f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds."
+        )
+    record.timestamp_status = "verified"
+
+
+def _request_android_media_scan(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
+    """Request a best-effort file-level media scan on Android."""
+    from urllib.parse import quote
+    uri = "file://" + quote(record.remote_path, safe="/")
+    command = (
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+        f"-d {shlex.quote(uri)}"
+    )
+    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=30)
+    record.media_scan_status = "request_sent" if proc.returncode == 0 else "request_failed"
+
+
+def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
+    """Push one item, verify its content and timestamp, then remove the local source."""
+    item = record.item
+    if not item.path or not item.path.is_file():
+        raise RuntimeError("Local source file no longer exists.")
+    signature_key = str(item.path.resolve()).casefold()
+    expected_signature = plan.repair_plan.media_signatures.get(signature_key)
+    before = item.path.stat()
+    if expected_signature and (before.st_size, before.st_mtime_ns) != expected_signature:
+        raise RuntimeError("Local source changed after the preview; refusing to transfer it.")
+
+    record.local_sha256 = sha256_file(item.path)
+    after_hash = item.path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after_hash.st_size, after_hash.st_mtime_ns):
+        raise RuntimeError("Local source changed while its SHA-256 digest was being calculated.")
+
+    remote_dir = str(PurePosixPath(record.remote_path).parent)
+    mkdir_proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        f"mkdir -p {shlex.quote(remote_dir)}",
+    )
+    if mkdir_proc.returncode != 0:
+        raise RuntimeError((mkdir_proc.stderr or mkdir_proc.stdout or f"Could not create {remote_dir}.").strip())
+
+    existed = _remote_file_exists(plan, record.remote_path)
+    if existed:
+        remote_size = _remote_size(plan, record.remote_path)
+        if remote_size != before.st_size:
+            record.transfer_status = "destination_collision"
+            raise RuntimeError(
+                f"A different file already exists at {record.remote_path} (size {remote_size:,}; "
+                f"source {before.st_size:,}). It was not overwritten."
+            )
+        existing_hash = _remote_sha256(plan, record.remote_path)
+        if existing_hash != record.local_sha256:
+            record.transfer_status = "destination_collision"
+            raise RuntimeError(
+                f"A different file already exists at {record.remote_path}. It was not overwritten."
+            )
+        record.transfer_status = "already_present"
+        record.remote_sha256 = existing_hash
+        record.integrity_status = "verified"
+    else:
+        push_proc = adb_run(
+            plan.adb_path, plan.device_serial,
+            "push", str(item.path), record.remote_path, timeout=900,
+        )
+        if push_proc.returncode != 0:
+            record.transfer_status = "failed"
+            detail = (push_proc.stderr or push_proc.stdout or "adb push failed.").strip()
+            raise RuntimeError(detail[-1200:])
+        record.transfer_status = "pushed"
+        remote_size = _remote_size(plan, record.remote_path)
+        if remote_size != before.st_size:
+            record.integrity_status = "failed"
+            raise RuntimeError(
+                f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}."
+            )
+        record.remote_sha256 = _remote_sha256(plan, record.remote_path)
+        if record.remote_sha256 != record.local_sha256:
+            record.integrity_status = "failed"
+            raise RuntimeError("Remote SHA-256 does not match the local source file.")
+        record.integrity_status = "verified"
+
+    _set_and_verify_android_timestamp(plan, record)
+    if record.integrity_status != "verified" or record.timestamp_status != "verified":
+        raise RuntimeError("Remote integrity and timestamp verification did not both succeed.")
+
+    # Indexing is best-effort and does not override the content/timestamp safety checks.
+    _request_android_media_scan(plan, record)
+
+    # Recheck the source before deletion so a changed file is never removed after a stale push.
+    final_stat = item.path.stat()
+    if (final_stat.st_size, final_stat.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        raise RuntimeError("Local source changed after transfer; source retained for safety.")
+    item.path.unlink()
+    record.source_delete_status = "deleted_after_verification"
+
+
+def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
+    """Persist Android transfer outcomes in the same two standard GTMO report files."""
+    source_dir = plan.repair_plan.json_index.target_dir
+    config = Config(target_dir=source_dir)
+    audit_path = write_unified_audit(
+        config, plan.repair_plan.metadata_records, plan.repair_plan.items,
+        "ANDROID TRANSFER", accounts=plan.accounts, android_records=plan.records,
+    )
+    eligible = [record for record in plan.records if record.selection_status == "eligible"]
+    excluded_date = sum(1 for record in plan.records if record.selection_status == "excluded_after_cutoff")
+    excluded_unknown = sum(1 for record in plan.records if record.selection_status == "excluded_unknown_date")
+    pushed = sum(1 for record in eligible if record.transfer_status == "pushed")
+    already = sum(1 for record in eligible if record.transfer_status == "already_present")
+    integrity_ok = sum(1 for record in eligible if record.integrity_status == "verified")
+    timestamp_ok = sum(1 for record in eligible if record.timestamp_status == "verified")
+    deleted = sum(1 for record in eligible if record.source_delete_status == "deleted_after_verification")
+    retained = sum(1 for record in eligible if record.source_delete_status != "deleted_after_verification")
+    failed = sum(1 for record in eligible if record.error or record.transfer_status in ("failed", "destination_collision"))
+    unknown_dates = sum(1 for record in plan.records if not record.item.capture_dt)
+    summary_path = source_dir / REPORT_DIR_NAME / "GTMO_Summary.txt"
+    cutoff_text = plan.cutoff_date.isoformat() if plan.cutoff_date else "No date limit"
+    lines = [
+        f"{APP} {VER} — ANDROID TRANSFER {mode}",
+        f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Source: {source_dir}",
+        f"ADB: {plan.adb_path}",
+        f"Android device: {plan.device_serial}",
+        f"Android destination: {plan.destination}",
+        f"Transfer files dated before: {cutoff_text}",
+        f"Initial batch size: {plan.initial_batch_size}",
+        "",
+        "SELECTION",
+        f"Media files scanned: {len(plan.records):,}",
+        f"Eligible for transfer: {len(eligible):,}",
+        f"Excluded because date is on/after cutoff: {excluded_date:,}",
+        f"Excluded because capture date is unknown: {excluded_unknown:,}",
+        f"Files with unknown capture dates: {unknown_dates:,}",
+        "",
+        "TRANSFER RESULTS",
+        f"Files pushed: {pushed:,}",
+        f"Identical files already present and verified: {already:,}",
+        f"Content integrity verified: {integrity_ok:,}",
+        f"Android timestamps verified: {timestamp_ok:,}",
+        f"Local source files deleted after verification: {deleted:,}",
+        f"Local source files retained: {retained:,}",
+        f"Transfer failures/collisions: {failed:,}",
+        f"Batches completed: {plan.batches_completed:,}",
+        f"Run state: {plan.stopped_reason or mode}",
+        "",
+        f"Detailed row-level audit: {audit_path}",
+        "Media scan requests are best-effort; Android may index shared-storage media asynchronously.",
+    ]
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return audit_path, summary_path
+
+
+def _block_android_load_inventory(ctx: PipelineContext) -> None:
+    """Load source media and allow the selected GTMO target to supply its metadata.csv."""
+    config, state = ctx.config, ctx.state
+    metadata_root: Path = state.get("android_metadata_root", config.target_dir)
+    msg("Loading Android source and Google Photos metadata inventory", "stage")
+    extra_roots = [metadata_root] if metadata_root.resolve() != config.target_dir.resolve() else None
+    records, metadata_files = load_metadata_records(config, extra_roots=extra_roots)
+    if metadata_root.resolve() != config.target_dir.resolve():
+        source_album = re.sub(r"\s*\(\d+\)\s*$", "", config.target_dir.name).strip().casefold()
+        album_records = [
+            record for record in records
+            if re.sub(r"\s*\(\d+\)\s*$", "", record.album or "").strip().casefold() == source_album
+        ]
+        if album_records:
+            records = album_records
+    archive_roots = [config.target_dir]
+    if metadata_root.resolve() != config.target_dir.resolve():
+        archive_roots.append(metadata_root)
+    archives, seen_archives = [], set()
+    for root in archive_roots:
+        for archive in discover_archives(root):
+            key = str(archive.resolve()).casefold()
+            if key not in seen_archives:
+                seen_archives.add(key)
+                archives.append(archive)
+    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    records.extend(archived_records)
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    csv_map, dated_rows = index_metadata_records(records)
+    msg("Discovering media files and JSON sidecars in the selected source", "stage")
+    items, json_count = discover_media(config, [config.target_dir])
+    if not items:
+        raise RuntimeError("No supported media files were found in the selected Android source folder.")
+    state.update({
+        "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
+        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
+        "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
+        "json_count": json_count, "json_index": JSONIndex(config.target_dir, [config.target_dir]),
+    })
+
+
+def _block_android_build_plan(ctx: PipelineContext) -> None:
+    state, config = ctx.state, ctx.config
+    repair_plan: RepairPlan = state["plan"]
+    cutoff: Optional[date] = state["android_cutoff"]
+    destination = state["android_destination"]
+    records = []
+    for item in repair_plan.items:
+        if cutoff and not item.capture_dt:
+            selection = "excluded_unknown_date"
+        elif cutoff and item.capture_dt and item.capture_dt.date() >= cutoff:
+            selection = "excluded_after_cutoff"
+        else:
+            selection = "eligible"
+        remote = android_destination_path(config.target_dir, item.path or item.orig_path, destination)
+        records.append(AndroidTransferRecord(
+            item=item, remote_path=remote, selection_status=selection,
+            device_serial=state["android_device"],
+        ))
+    accounts = account_metadata_rows(repair_plan.metadata_records, repair_plan.items, config.target_dir)
+    transfer_plan = AndroidTransferPlan(
+        repair_plan=repair_plan,
+        adb_path=state["adb_path"],
+        device_serial=state["android_device"],
+        destination=destination,
+        cutoff_date=cutoff,
+        initial_batch_size=state["android_batch_size"],
+        records=records,
+        accounts=accounts,
+    )
+    state["android_plan"] = transfer_plan
+    ctx.state["android_candidates"] = [r for r in records if r.selection_status == "eligible"]
+
+
+def _block_android_write_preview(ctx: PipelineContext) -> None:
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    write_android_reports(plan, "PREVIEW")
+    candidates = sum(1 for record in plan.records if record.selection_status == "eligible")
+    excluded = len(plan.records) - candidates
+    msg(f"Android preview ready: {candidates:,} eligible; {excluded:,} excluded", "success")
+
+
+def _block_android_transfer_batches(ctx: PipelineContext) -> None:
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    pending = [record for record in plan.records if record.selection_status == "eligible"]
+    pending = [record for record in pending if record.source_delete_status != "deleted_after_verification"]
+    batch_size = plan.initial_batch_size
+    if not pending:
+        plan.stopped_reason = "no eligible files remaining"
+        write_android_reports(plan, "LIVE")
+        msg("No eligible Android transfer files remain.", "success")
+        return
+
+    while pending:
+        batch = pending[:batch_size]
+        msg(
+            f"Starting Android batch of {len(batch):,} files "
+            f"({len(pending):,} eligible files remaining)", "stage"
+        )
+        progress = Progress("ADB transfer batch", len(batch))
+        failed_record = None
+        for record in batch:
+            try:
+                _transfer_one_android_file(plan, record)
+            except Exception as exc:
+                record.error = str(exc)
+                if record.transfer_status == "pending":
+                    record.transfer_status = "failed"
+                if record.integrity_status == "not_attempted":
+                    record.integrity_status = "not_verified"
+                if record.timestamp_status == "not_attempted":
+                    record.timestamp_status = "not_verified"
+                record.source_delete_status = "retained"
+                failed_record = record
+                progress.step()
+                break
+            progress.step()
+        progress.done()
+        plan.batches_completed += 1
+        write_android_reports(plan, "LIVE")
+        if failed_record:
+            plan.stopped_reason = f"stopped after failure: {failed_record.item.name}"
+            msg(f"ADB transfer stopped on {failed_record.item.name}: {failed_record.error}", "error")
+            return
+
+        completed_ids = {id(record) for record in batch}
+        pending = [record for record in pending if id(record) not in completed_ids]
+        msg(
+            f"Batch complete. Verified and removed {sum(1 for r in batch if r.source_delete_status == 'deleted_after_verification'):,} local file(s). "
+            f"{len(pending):,} eligible files remain.", "success"
+        )
+        if not pending:
+            plan.stopped_reason = "all eligible files transferred and verified"
+            break
+
+        while True:
+            try:
+                choice = input(
+                    f"  {C}?{R} Press ENTER for the next 100 files, enter a custom number, "
+                    "or type 'q' to pause: "
+                ).strip().lower()
+            except KeyboardInterrupt:
+                choice = "q"
+            if choice == "":
+                batch_size = 100
+                break
+            if choice == "q":
+                plan.stopped_reason = "paused by user; remaining source files are intact"
+                msg("Transfer paused. Run GTMO again and select Android transfer to resume with remaining source files.", "warning")
+                return
+            if choice.isdigit() and int(choice) > 0:
+                batch_size = int(choice)
+                break
+            msg("Enter a positive number, press ENTER for 100, or type 'q' to pause.", "warning")
+    write_android_reports(plan, "LIVE")
+
+
+def _block_android_write_reports(ctx: PipelineContext) -> None:
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    write_android_reports(plan, "LIVE")
+    msg(f"Android transfer audit and summary updated in {plan.repair_plan.json_index.target_dir / REPORT_DIR_NAME}", "success")
+
+
+ANDROID_PREVIEW_WORKFLOW = WorkflowRecipe(
+    "Android transfer preview",
+    ("android_load_inventory", "read_embedded_dates", "resolve_dates", "snapshot_repair_plan",
+     "android_build_plan", "android_write_preview"),
+)
+ANDROID_LIVE_WORKFLOW = WorkflowRecipe(
+    "Android ADB transfer",
+    ("validate_repair_plan", "android_transfer_batches", "android_write_reports"),
+)
 
 
 OPERATION_BLOCKS = {
@@ -3039,6 +3723,11 @@ OPERATION_BLOCKS = {
         OperationBlock("validate_repair_plan", _block_validate_repair_plan),
         OperationBlock("write_full_reports", _block_write_full_reports),
         OperationBlock("write_repair_reports", _block_write_repair_reports),
+        OperationBlock("android_load_inventory", _block_android_load_inventory),
+        OperationBlock("android_build_plan", _block_android_build_plan),
+        OperationBlock("android_write_preview", _block_android_write_preview),
+        OperationBlock("android_transfer_batches", _block_android_transfer_batches),
+        OperationBlock("android_write_reports", _block_android_write_reports),
     )
 }
 
@@ -3106,6 +3795,174 @@ def run_with_ui(config: Config, stats: RunStats, is_dry: bool,
             return run_pass(config, stats, is_dry, plan)
         finally:
             DASHBOARD = None
+
+def _run_android_recipe(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
+    """Execute an Android recipe with the same optional live terminal dashboard as GTMO."""
+    global DASHBOARD
+    if PLAIN_MODE:
+        return execute_workflow(context, recipe)
+    ui = LiveDashboard()
+    with ui:
+        if ui.rich_ok:
+            DASHBOARD = ui
+        else:
+            msg("Rich is unavailable; using standard terminal progress.", "warning")
+        try:
+            return execute_workflow(context, recipe)
+        finally:
+            DASHBOARD = None
+
+
+def run_android_preview(
+    config: Config, adb_path: Path, device_serial: str, destination: str,
+    cutoff: Optional[date], batch_size: int, metadata_root: Optional[Path] = None,
+) -> AndroidTransferPlan:
+    """Build the Android transfer preview through reusable GTMO inventory/date blocks."""
+    context = PipelineContext(config=config, mode="ANDROID PREVIEW")
+    context.state.update({
+        "adb_path": adb_path,
+        "android_device": device_serial,
+        "android_destination": destination,
+        "android_cutoff": cutoff,
+        "android_batch_size": batch_size,
+        "android_metadata_root": metadata_root or config.target_dir,
+    })
+    _run_android_recipe(context, ANDROID_PREVIEW_WORKFLOW)
+    return context.state["android_plan"]
+
+
+def run_android_live(plan: AndroidTransferPlan) -> AndroidTransferPlan:
+    """Validate the previewed source inventory, then execute the ADB-only transfer recipe."""
+    config = Config(target_dir=plan.repair_plan.json_index.target_dir)
+    context = PipelineContext(config=config, mode="ANDROID LIVE")
+    context.state.update({
+        "plan": plan.repair_plan,
+        "android_plan": plan,
+    })
+    _run_android_recipe(context, ANDROID_LIVE_WORKFLOW)
+    return plan
+
+
+def prompt_android_source(default_source: Path) -> Path:
+    """Choose an existing local folder to scan for Android transfer."""
+    shown = str(default_source).replace(str(Path.home()), "$HOME")
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Android source folder [{D}Enter = {shown}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default_source.resolve()
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = default_source / path
+        path = path.resolve()
+        if path.is_dir():
+            return path
+        msg(f"Source folder not found or not a directory: {path}", "warning")
+
+
+def prompt_android_destination(default: str = "/sdcard/DCIM") -> str:
+    """Choose and validate the Android-side destination directory."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Android destination [{D}{default}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        try:
+            return normalize_android_destination(raw or default)
+        except ValueError as exc:
+            msg(str(exc), "warning")
+
+
+def prompt_android_cutoff() -> Optional[date]:
+    """Optional inclusive-format date input; blank deliberately means no filter."""
+    while True:
+        try:
+            raw = input(
+                f"  {C}?{R} Transfer files dated before (YYYY-MM-DD) "
+                f"[{D}Enter = no date limit{R}]: "
+            ).strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return None
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m-%d").date()
+            if parsed.isoformat() != raw:
+                raise ValueError
+            return parsed
+        except ValueError:
+            msg("Enter a valid date in YYYY-MM-DD format, or press ENTER for no date limit.", "warning")
+
+
+def prompt_positive_int(label: str, default: int) -> int:
+    """Read a positive integer, accepting the displayed default on Enter."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        msg("Enter a positive whole number.", "warning")
+
+
+def choose_adb_device(adb_path: Path) -> str:
+    """Select one authorized device; never guess between multiple devices."""
+    ready, unavailable = adb_devices(adb_path)
+    if not ready:
+        if unavailable:
+            say(f"\n  {Y}ADB devices found but not ready:{R}")
+            for serial, state in unavailable:
+                say(f"    {serial}: {state}")
+        raise RuntimeError(
+            "No authorized Android device is connected. Connect the phone, enable USB debugging, "
+            "accept its authorization prompt, and try again."
+        )
+    if len(ready) == 1:
+        serial, details = ready[0]
+        msg(f"Selected Android device: {serial} {details}".strip(), "success")
+        return serial
+    say(f"\n  {C}{B}Authorized Android devices{R}")
+    for index, (serial, details) in enumerate(ready, 1):
+        say(f"    [{index}] {serial} {details}".rstrip())
+    choice = prompt_int("device number", 1, "/".join(str(i) for i in range(1, len(ready) + 1)))
+    serial = ready[choice - 1][0]
+    msg(f"Selected Android device: {serial}", "success")
+    return serial
+
+
+def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> None:
+    """Print a compact selection or transfer summary to the terminal."""
+    eligible = [record for record in plan.records if record.selection_status == "eligible"]
+    pbul([
+        ("Source folder", str(plan.repair_plan.json_index.target_dir)),
+        ("Android device", plan.device_serial),
+        ("Android destination", plan.destination),
+        ("Date cutoff", plan.cutoff_date.isoformat() if plan.cutoff_date else "No limit"),
+        ("Media files scanned", f"{len(plan.records):,}"),
+        ("Eligible for transfer", f"{len(eligible):,}"),
+        ("Excluded by cutoff", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_after_cutoff'):,}"),
+        ("Unknown date excluded", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_unknown_date'):,}"),
+        ("Batch size", f"{plan.initial_batch_size:,}"),
+        ("Audit and summary", str(plan.repair_plan.json_index.target_dir / REPORT_DIR_NAME)),
+    ])
+    if mode == "LIVE":
+        pbul([
+            ("Pushed", f"{sum(1 for r in eligible if r.transfer_status == 'pushed'):,}"),
+            ("Already present", f"{sum(1 for r in eligible if r.transfer_status == 'already_present'):,}"),
+            ("Verified and deleted locally", f"{sum(1 for r in eligible if r.source_delete_status == 'deleted_after_verification'):,}"),
+            ("Retained locally", f"{sum(1 for r in eligible if r.source_delete_status != 'deleted_after_verification'):,}"),
+        ])
+
+
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3183,6 +4040,18 @@ def prompt_path(label: str, default_path: Optional[Path], tool_type: Optional[st
         say("\nCancelled.")
         sys.exit(0)
     chosen = Path(raw).expanduser().resolve() if raw else default_path
+    if tool_type == "adb":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("adb.exe", "adb"):
+                if (chosen / fn).is_file():
+                    return (chosen / fn).resolve()
+        found = find_adb()
+        if found:
+            return found
+        msg("ADB was not found. Install Android SDK Platform-Tools or provide the adb executable path.", "error")
+        return None
     if tool_type == "exiftool":
         if chosen and chosen.is_file():
             return chosen
@@ -3406,27 +4275,44 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
 
 
 def move_legacy_reports(config: Config) -> int:
-    """Move known reports from older releases into the new reports folder."""
-    names = {MNF_JSON, MNF_CSV, MNF_TXT, LIST_CSV, DEFAULT_LOG_NAME, "run_summary.txt", "metadata_accounting.csv"}
-    candidates = [p for p in config.target_dir.iterdir() if p.is_file() and
-                  (p.name.casefold() in {name.casefold() for name in names} or
-                   p.name.casefold().startswith("reconcile_report") and p.suffix.casefold() == ".txt")]
+    """Move legacy v4.x report files out of the active 5.0 report area."""
+    legacy_names = {
+        MNF_JSON, MNF_CSV, MNF_TXT, LIST_CSV, DEFAULT_LOG_NAME,
+        "run_summary.txt", "metadata_accounting.csv", "date_repair_report.csv",
+        "date_repair_summary.txt", "reconcile_report.txt",
+    }
+    candidates = [
+        path for path in config.target_dir.iterdir()
+        if path.is_file() and (
+            path.name.casefold() in {name.casefold() for name in legacy_names}
+            or path.name.casefold().startswith("reconcile_report") and path.suffix.casefold() == ".txt"
+        )
+    ]
+    legacy_dir = config.report_dir / "legacy_v4"
+    if config.report_dir.exists():
+        candidates.extend(
+            path for path in config.report_dir.iterdir()
+            if path.is_file() and (
+                path.name.casefold() in {name.casefold() for name in legacy_names}
+                or path.name.casefold().startswith("reconcile_report")
+            )
+        )
     if not candidates:
         return 0
-    config.report_dir.mkdir(parents=True, exist_ok=True)
+    legacy_dir.mkdir(parents=True, exist_ok=True)
     moved = 0
     for source in candidates:
         try:
-            destination = unique_dest(config.report_dir, source.name)
+            destination = unique_dest(legacy_dir, source.name)
             shutil.move(str(source), str(destination))
             moved += 1
         except OSError as exc:
-            msg(f"Could not move old report {source.name}: {exc}", "warning")
+            msg(f"Could not archive legacy report {source.name}: {exc}", "warning")
     return moved
 
 
 def main() -> None:
-    """Interactive workflow: one preview, followed by explicit LIVE approval."""
+    """Interactive GTMO workflows, including verified ADB-only Android transfer."""
     enable_vt()
     say(f"\n  {C}{B}{APP} {VER}{R}")
     say(f"  {D}{SUB}{R}\n")
@@ -3434,18 +4320,79 @@ def main() -> None:
     target_dir = prompt_target(Path(__file__).resolve().parent)
     moved_reports = move_legacy_reports(Config(target_dir=target_dir))
     if moved_reports:
-        msg(f"Moved {moved_reports:,} previous report file(s) into {REPORT_DIR_NAME}", "success")
+        msg(f"Archived {moved_reports:,} legacy report file(s) under {REPORT_DIR_NAME}/legacy_v4", "success")
+
     say(f"\n  {C}{B}Choose a workflow{R}")
     say("    [1] Process all media — preview, then confirm LIVE (default)")
     say("    [2] Process one album — preview, then confirm LIVE")
     say(f"    [3] {G}Repair dates on remaining files — no re-extraction or flattening{R}")
-    say("    [4] Tools & reports")
-    mode = prompt_int("choice", 1, "1/2/3/4")
+    say(f"    [4] {C}Transfer media to Android — ADB only{R}")
+    say("    [5] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3/4/5")
 
     if mode == 4:
+        say(f"\n  {C}{B}Android transfer (ADB){R}")
+        source_dir = prompt_android_source(target_dir)
+        adb_path = prompt_path("ADB executable (required)", find_adb(), tool_type="adb")
+        if not adb_path:
+            msg("Android transfer cancelled: ADB is required for this workflow.", "error")
+            return
+        try:
+            device_serial = choose_adb_device(adb_path)
+            verify_adb_device(adb_path, device_serial)
+        except Exception as exc:
+            msg(f"Android preflight failed: {exc}", "error")
+            return
+
+        destination = prompt_android_destination("/sdcard/DCIM")
+        cutoff = prompt_android_cutoff()
+        batch_size = prompt_positive_int("Files per batch", 100)
+        exiftool_path = prompt_path(
+            "ExifTool (optional; reads embedded dates when other sources have none)",
+            find_exiftool(), tool_type="exiftool",
+        )
+        cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
+        try:
+            plan = run_android_preview(
+                cfg, adb_path, device_serial, destination, cutoff, batch_size,
+                metadata_root=target_dir,
+            )
+        except Exception as exc:
+            msg(f"Android transfer preview stopped: {exc}", "error")
+            return
+
+        say(f"\n  {C}{B}ANDROID TRANSFER PREVIEW{R}")
+        print_android_summary(plan, "PREVIEW")
+        if not any(record.selection_status == "eligible" for record in plan.records):
+            msg("No files meet the selected transfer criteria. Nothing was transferred.", "warning")
+            return
+        if not prompt_bool(
+            "Proceed with LIVE ADB transfer? Local files are deleted only after remote SHA-256 and timestamp verification",
+            default=False,
+        ):
+            msg("Android transfer not approved. No media files were transferred or deleted.", "success")
+            return
+        try:
+            run_android_live(plan)
+        except Exception as exc:
+            plan.stopped_reason = f"stopped safely: {exc}"
+            write_android_reports(plan, "STOPPED")
+            msg(f"Android transfer stopped safely: {exc}", "error")
+            return
+        say(f"\n  {C}{B}ANDROID TRANSFER RESULTS{R}")
+        print_android_summary(plan, "LIVE")
+        if plan.stopped_reason.startswith("stopped after failure"):
+            msg(plan.stopped_reason, "error")
+        elif plan.stopped_reason.startswith("paused by user"):
+            msg(plan.stopped_reason, "warning")
+        else:
+            msg(plan.stopped_reason or "Android transfer finished.", "success")
+        return
+
+    if mode == 5:
         say(f"\n  {C}{B}Tools & reports{R}")
         say("    [1] Verify metadata.csv")
-        say("    [2] Generate manifest")
+        say("    [2] Generate full manifest (optional export)")
         say("    [3] Reconcile albums (CSV vs manifest)")
         tool_mode = prompt_int("choice", 1, "1/2/3")
         if tool_mode == 1:
@@ -3473,7 +4420,7 @@ def main() -> None:
             msg("Building Takeout manifest", "stage")
             summary, entries = build_manifest(cfg, sevenzip)
             write_manifest_files(cfg, summary, entries)
-            msg(f"Manifest written to {cfg.report_dir}", "success")
+            msg(f"Optional manifest export written to {cfg.report_dir}", "success")
             return
         if tool_mode == 3:
             album = input(f"  {C}?{R} Reconcile specific album [Enter for all]: ").strip() or None
@@ -3487,12 +4434,13 @@ def main() -> None:
         if not exiftool_path:
             msg("Date repair requires ExifTool to write and verify embedded metadata. Nothing was changed.", "error")
             return
-        log_mode, log_path = prompt_log(Config(target_dir=target_dir).default_log)
         video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
         move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
-        cfg = Config(target_dir=target_dir, exiftool_path=exiftool_path,
-                     write_video_metadata=video_meta, log_mode=log_mode,
-                     log_path=log_path, move_json=move_json)
+        cfg = Config(
+            target_dir=target_dir, exiftool_path=exiftool_path,
+            write_video_metadata=video_meta, move_json=move_json,
+            log_mode="none",
+        )
         exiftool = ExifToolImpl(exiftool_path, chunk_size=cfg.chunk_size)
         try:
             plan = run_repair_with_ui(cfg, exiftool, is_dry=True)
@@ -3501,7 +4449,7 @@ def main() -> None:
             msg(f"Date repair preview stopped: {exc}", "error")
             return
         if not prompt_bool("Proceed with LIVE date repair? Only existing media dates will be changed", default=False):
-            msg("Date repair not approved. Media files were not changed; preview reports were saved.", "success")
+            msg("Date repair not approved. Media files were not changed; preview audit was saved.", "success")
             return
         try:
             run_repair_with_ui(cfg, exiftool, is_dry=False, plan=plan)
@@ -3524,8 +4472,6 @@ def main() -> None:
 
     exiftool_path = prompt_path("ExifTool (recommended)", find_exiftool(), tool_type="exiftool")
     sevenzip_path = prompt_path("7-Zip (optional; Python fallback available)", find_7zip(), tool_type="7z")
-    log_mode, log_path = prompt_log(Config(target_dir=target_dir).default_log)
-
     say(f"\n  {C}{B}Duplicate handling{R}")
     say("    [1] Keep and rename collisions (default)")
     say("    [2] Move duplicates into each album's Duplicates folder")
@@ -3540,16 +4486,19 @@ def main() -> None:
     cfg = Config(
         target_dir=target_dir, exiftool_path=exiftool_path, sevenzip_path=sevenzip_path,
         duplicate_mode=duplicate_mode, write_video_metadata=video_meta,
-        log_mode=log_mode, log_path=log_path, album_filter=album_filter,
-        move_json=move_json,
+        log_mode="none", album_filter=album_filter, move_json=move_json,
     )
 
     preview_stats = RunStats()
-    plan = run_with_ui(cfg, preview_stats, is_dry=True)
+    try:
+        plan = run_with_ui(cfg, preview_stats, is_dry=True)
+    except Exception as exc:
+        msg(f"Dry preview stopped: {exc}", "error")
+        return
     print_summary(cfg, preview_stats, "DRY PREVIEW")
 
     if not prompt_bool("Proceed with LIVE processing? This will extract/move media and apply dates", default=False):
-        msg("Live run not approved. Media files were not changed; preview reports were saved.", "success")
+        msg("Live run not approved. Media files were not changed; preview summary was saved.", "success")
         return
 
     live_stats = RunStats()
