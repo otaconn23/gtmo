@@ -6864,7 +6864,7 @@ def _verify_android_transfer_batch(
                 f"t=$(stat -c %Y {path_q} 2>/dev/null); "
                 f"if [ \"$t\" != {expected_epoch} ]; then "
                 f"touch -m -d {date_q} {path_q} 2>/dev/null && t=$(stat -c %Y {path_q} 2>/dev/null) || t=''; "
-                f"fi; h=$(sha256sum {path_q} 2>/dev/null); h=${h%% *}; "
+                f"fi; h=$(sha256sum {path_q} 2>/dev/null); h=${{h%% *}}; "
                 f"printf 'GTMO_RESULT_{index}=%s,%s,%s\\n' \"$s\" \"$t\" \"$h\"; "
                 f"else printf 'GTMO_SIZE_ERROR_{index}=%s\\n' \"$s\"; fi; "
                 f"else printf 'GTMO_MISSING_{index}\\n'; fi"
