@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.5
+- Resolve album identity from directory components to improve matching of flattened media.
+
 ## 5.3.3
 - Improve final-output index lookup and derive album keys consistently from archive members.
 

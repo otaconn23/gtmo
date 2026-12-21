@@ -83,7 +83,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.3"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.5"
 SUB = "Validates, reuses and repairs prior work; resumes interrupted Takeout processing and ADB transfers."
 
 MNF_JSON = "manifest_export.json"
@@ -1726,31 +1726,78 @@ class ExifToolImpl:
 # UTILITY FUNCTIONS
 # ═══════════════════════════════════════════════════════════════════════════
 
-def detect_album(target_dir: Path, file_path: Path) -> Optional[str]:
-    """Derive album folder name from path relative to target.
+def _album_from_directory_components(components: tuple[str, ...] | list[str]) -> Optional[str]:
+    """Infer the actual Takeout album folder, ignoring extraction wrappers.
 
-    Nothing is hardcoded — album names come from the actual Takeout archive
-    folder structure. We strip _stage_*, takeout*, and "Google Photos"
-    prefixes, then use the first remaining path segment as the album.
+    Handles layouts such as:
+      _stage_x/Takeout/Google Photos/Album/file.jpg
+      Quota/Takeout/Google Photos/Album/file.jpg
+      Quota/Album/file.jpg                 (legacy flattened output)
+      Album/file.jpg                       (normal flattened output)
+
+    The same helper is used for archive members, staging paths and existing
+    output paths so the recovery lookup follows the *same* album convention
+    as flatten_items instead of comparing unrelated path components.
     """
-    try:
-        rel = file_path.resolve().relative_to(target_dir.resolve())
-    except ValueError:
-        return None
-    parts = [p for p in rel.parts if p and p != "."]
+    parts = [str(part).strip() for part in components if str(part).strip() not in ("", ".")]
     if not parts:
         return None
-    if parts[0].lower().startswith("_stage_"):
-        parts = parts[1:]
-    if parts and (parts[0].lower() == "takeout" or parts[0].lower().startswith("takeout-")):
-        parts = parts[1:]
-    if parts and parts[0].lower() == "google photos":
-        parts = parts[1:]
-    if len(parts) >= 2:
-        if len(parts) >= 3 and parts[-2].lower() == "duplicates":
-            return parts[-3]
-        return parts[0]
-    return None
+
+    # A stage folder is an implementation wrapper, wherever it occurs.
+    for index, part in enumerate(parts):
+        if part.casefold().startswith("_stage_"):
+            parts = parts[index + 1:]
+            break
+    if not parts:
+        return None
+
+    # The strongest Takeout anchor is Google Photos. The first directory
+    # beneath it is the album name, regardless of any outer Quota/Takeout path.
+    google_index = next((i for i, part in enumerate(parts)
+                         if part.casefold() == "google photos"), None)
+    if google_index is not None:
+        return parts[google_index + 1] if google_index + 1 < len(parts) else None
+
+    # Some exports omit the Google Photos wrapper but retain Takeout.
+    takeout_index = next((i for i, part in enumerate(parts)
+                          if part.casefold() == "takeout" or part.casefold().startswith("takeout-")), None)
+    if takeout_index is not None:
+        remainder = parts[takeout_index + 1:]
+        if remainder and remainder[0].casefold() == "google photos":
+            remainder = remainder[1:]
+        return remainder[0] if remainder else None
+
+    # Older runs sometimes placed the extracted Takeout payload under a folder
+    # called Quota (or Quota (2)); ignore it only when it is clearly a wrapper
+    # with another directory beneath it. A sole folder named Quota can itself
+    # legitimately be an album.
+    while len(parts) > 1:
+        first = re.sub(r"\s*\(\d+\)$", "", parts[0], flags=re.I).casefold()
+        if first == "quota" or first == "google photos" or first == "takeout" or first.startswith("takeout-"):
+            parts.pop(0)
+        else:
+            break
+    return parts[0] if parts else None
+
+
+def detect_album(target_dir: Path, file_path: Path) -> Optional[str]:
+    """Derive album using the same canonical mapping for staged and final paths."""
+    try:
+        rel = file_path.resolve().relative_to(target_dir.resolve())
+    except (ValueError, OSError):
+        try:
+            rel = file_path.absolute().relative_to(target_dir.absolute())
+        except ValueError:
+            return None
+    parts = list(rel.parts)
+    # JSONIndex also calls detect_album with a directory, while the media
+    # discovery and archive paths pass files. Avoid dropping a real directory
+    # component when the supplied path already exists as a directory.
+    if file_path.is_dir():
+        directories = parts
+    else:
+        directories = parts[:-1]
+    return _album_from_directory_components(directories)
 
 
 def unique_dest(dest_dir: Path, filename: str) -> Path:
@@ -3033,22 +3080,9 @@ def _stage_tag(archive: Path) -> str:
 
 
 def _member_album_keys(rel: Path) -> list[str]:
-    """Return every meaningful directory component in a ZIP member path.
-
-    Takeout exports are seen under several wrappers (for example
-    Quota (2)/Takeout/Google Photos/Album, Takeout/Google Photos/Album,
-    or already-flattened Album). Keeping all meaningful components lets the
-    output index find the same album at any nesting depth.
-    """
-    parts = [part.casefold() for part in rel.parts[:-1] if part and part != "."]
-    while parts and (parts[0] == "google photos" or parts[0] == "takeout" or parts[0].startswith("takeout-")):
-        parts.pop(0)
-    ignored = {"json", "gtmo_reports", "bin", "manifest_cache", "__pycache__",
-               ".git", ".venv", "venv", "duplicates"}
-    return list(dict.fromkeys(
-        part for part in parts
-        if part not in ignored and not part.startswith("_stage_")
-    ))
+    """Return the canonical album for a ZIP member, not every wrapper folder."""
+    album = _album_from_directory_components(list(rel.parts[:-1]))
+    return [album.casefold()] if album else []
 
 
 class FinalOutputIndex:
@@ -3068,9 +3102,13 @@ class FinalOutputIndex:
         self.target_dir = target_dir.resolve()
         self.media: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
         self.media_global: dict[tuple[str, str], list[Path]] = defaultdict(list)
+        self.media_by_filename: dict[str, list[Path]] = defaultdict(list)
         self.media_stat: dict[str, dict] = {}
         self.file_stat: dict[str, dict] = {}
         self.by_relative_path: dict[str, Path] = {}
+        # Suffix index maps archive-relative tails such as "Album A/photo.jpg"
+        # to existing files regardless of outer wrappers (Quota, Takeout, etc.).
+        self.by_path_suffix: dict[tuple[str, ...], list[Path]] = defaultdict(list)
         self.json: dict[str, list[Path]] = defaultdict(list)
         self.album_counts: Counter[str] = Counter()
         self.stage_dirs: list[Path] = []
@@ -3138,11 +3176,8 @@ class FinalOutputIndex:
                     stage_root = self.target_dir.joinpath(*components[:stage_pos + 1])
                     stage_rel_parts = components[stage_pos + 1:]
 
-                album_keys = [part.casefold() for part in components
-                              if part.casefold() not in self._NON_ALBUM_COMPONENTS
-                              and not part.casefold().startswith("takeout")
-                              and not part.casefold().startswith("_stage_")
-                              and part.casefold() != "google photos"]
+                canonical_album = _album_from_directory_components(components)
+                album_keys = [canonical_album.casefold()] if canonical_album else ["unsorted"]
                 direct_media = 0
                 for filename in files:
                     path = base / filename
@@ -3183,6 +3218,14 @@ class FinalOutputIndex:
                         self.takeout_media_paths.add(path_key_value)
                     stem = path.stem.casefold()
                     self.media_global[(ext, stem)].append(path)
+                    self.media_by_filename[path.name.casefold()].append(path)
+                    try:
+                        relative_parts = tuple(part.casefold() for part in path.relative_to(self.target_dir).parts)
+                        # Two or more components are useful: album/file, wrapper/album/file, etc.
+                        for suffix_length in range(2, min(len(relative_parts), 8) + 1):
+                            self.by_path_suffix[relative_parts[-suffix_length:]].append(path)
+                    except ValueError:
+                        pass
                     keys = album_keys or ["unsorted"]
                     for album_key in keys:
                         self.media[(album_key, ext)][stem].append(path)
@@ -3279,6 +3322,45 @@ class FinalOutputIndex:
                 return size_matches
         return []
 
+    def find_relative_suffix(self, rel: Path, expected_size: Optional[int] = None) -> list[Path]:
+        """Find extracted/flattened files by the longest matching path tail.
+
+        This bridges the three on-disk layouts used across GTMO runs:
+        archive-relative extraction, nested staging/extraction wrappers, and
+        flattened target/<album>/<filename> output. Outer folders do not need
+        to match for the album + filename suffix to identify the same file.
+        """
+        parts = tuple(part.casefold() for part in rel.parts)
+        for start in range(max(0, len(parts) - 7), len(parts) - 1):
+            key = parts[start:]
+            if len(key) < 2:
+                continue
+            matches = list(dict.fromkeys(self.by_path_suffix.get(key, [])))
+            if not matches:
+                continue
+            if len(matches) == 1:
+                return matches
+            if expected_size is not None:
+                size_matches = [path for path in matches
+                                if (self.stat_for(path) or {}).get("observed_size") == expected_size]
+                if len(size_matches) == 1:
+                    return size_matches
+            # Keep searching shorter tails; a less-specific suffix may resolve
+            # the candidate by size or uniqueness.
+        return []
+
+    def find_media_by_filename(self, filename: str, expected_size: Optional[int] = None) -> list[Path]:
+        """Last-resort lookup across every indexed album using the exact basename."""
+        matches = list(dict.fromkeys(self.media_by_filename.get(Path(filename).name.casefold(), [])))
+        if len(matches) <= 1:
+            return matches
+        if expected_size is not None:
+            size_matches = [path for path in matches
+                            if (self.stat_for(path) or {}).get("observed_size") == expected_size]
+            if len(size_matches) == 1:
+                return size_matches
+        return []
+
     def find_json(self, stem: str) -> list[Path]:
         return list(self._json_variants.get(stem.casefold(), []))
 
@@ -3293,7 +3375,18 @@ def _matching_final_candidates(
     target_dir: Path, stage_hint: Path, rel: Path, member: zipfile.ZipInfo,
     final_index: Optional[FinalOutputIndex] = None,
 ) -> list[Path]:
-    """Resolve an existing file from any nesting level using the one target index."""
+    """Locate an archive entry across extracted and flattened target layouts.
+
+    Search order is deliberately aligned with the file's lifecycle:
+      1. Exact archive-relative path in the target.
+      2. Same relative path beneath any wrapper, using suffix matching.
+      3. Canonical flattened album + filename (same album rule as flatten_items).
+      4. Unique filename anywhere in the indexed target.
+
+    Staging directories are checked separately by extract_archives() before
+    this function is called. This function therefore handles both old raw
+    extraction trees and final flattened album folders without re-walking disk.
+    """
     if final_index is None:
         direct = target_dir / rel
         return [direct] if direct.is_file() else []
@@ -3305,8 +3398,18 @@ def _matching_final_candidates(
 
     ext = rel.suffix.casefold()
     if ext in MEDIA_EXTS:
-        album_keys = _member_album_keys(rel)
+        # First find the same archive path underneath outer wrappers such as
+        # Quota/Quota (2), then match the canonical flattened album folder.
+        candidates.extend(final_index.find_relative_suffix(rel, member.file_size))
+
+        expected_album = detect_album(target_dir, stage_hint / rel)
+        album_keys = [expected_album.casefold()] if expected_album else _member_album_keys(rel)
         candidates.extend(final_index.find_media(album_keys, ext, rel.stem, member.file_size))
+
+        # Google Photos media filenames are normally unique. Accept a global
+        # exact-basename match only if unique (or uniquely disambiguated by size).
+        if not candidates:
+            candidates.extend(final_index.find_media_by_filename(rel.name, member.file_size))
     elif ext == ".json":
         candidates.extend(final_index.find_json(rel.stem))
 
@@ -3629,6 +3732,76 @@ def extract_archives(
                 if has_prior_layout and not relevant:
                     continue
 
+                # FIRST inspect the target's final/raw extracted tree. This is
+                # deliberately ahead of staging: a previous run may already
+                # have flattened the media into target/<album>/<filename>, and
+                # that completed output is more advanced than an older staging
+                # copy. Never let a valid staging copy hide a valid flattened one.
+                candidates = _matching_final_candidates(
+                    config.target_dir, stable, rel, member, final_output_index
+                )
+                candidates.sort(key=final_output_index.is_original_takeout_media)
+                chosen: Optional[Path] = None
+                chosen_status = ""
+                pending_json_candidate: Optional[Path] = None
+                for candidate in candidates:
+                    stat_record = final_output_index.stat_for(candidate)
+                    if stat_record is None:
+                        continue
+                    result = _verify_existing_member(
+                        store, fingerprint_cache, pending_fingerprint_saves,
+                        archive, member, candidate, stat_record=stat_record,
+                    )
+                    if result == "verified":
+                        chosen, chosen_status = candidate, "verified"
+                        break
+                    if result in ("needs_structural_validation", "validation_inconclusive") and ext in MEDIA_EXTS:
+                        # Size changes are expected after embedded date writes.
+                        # Verify these rare candidates with ExifTool after the
+                        # quick inventory pass rather than re-extracting them.
+                        _set_fingerprint_validation(
+                            fingerprint_cache, pending_fingerprint_saves, archive, member,
+                            candidate, "size_mismatch_preserved",
+                        )
+                        chosen, chosen_status = candidate, "size_mismatch_preserved"
+                        break
+                    if ext == ".json" and result == "invalid":
+                        pending_json_candidate = candidate
+
+                if chosen is not None and chosen_status in ("verified", "size_mismatch_preserved"):
+                    # The final/raw output already exists. Any same-member stage
+                    # copy and interrupted .partial are redundant; remove them so
+                    # media discovery cannot process both copies and flatten a
+                    # duplicate such as filename_1.jpg.
+                    for root in roots:
+                        for redundant in (
+                            final_output_index.find_stage_file(root, rel),
+                            final_output_index.find_stage_file(root, rel.with_name(rel.name + ".partial")),
+                        ):
+                            if redundant is not None and redundant.exists():
+                                try:
+                                    redundant.unlink()
+                                    total_repaired += 1
+                                    archive_repaired += 1
+                                except OSError as exc:
+                                    raise RuntimeError(
+                                        f"Cannot remove redundant staging copy {redundant}: {exc}"
+                                    ) from exc
+                    total_reused += 1
+                    archive_reused += 1
+                    if chosen_status == "size_mismatch_preserved":
+                        total_structural_candidates += 1
+                        archive_structural += 1
+                        post_metadata_candidates[(archive.name.casefold(), member.filename.casefold())] = (
+                            archive, member, chosen
+                        )
+                        queue_entry(member, "pending_final_structural_validation", chosen)
+                    else:
+                        queue_entry(member, "present_in_existing_target_size_or_crc_verified", chosen)
+                    continue
+
+                # No acceptable final/raw output was found. Now inspect every
+                # known staging root for the exact archive-relative path.
                 staged_match_path: Optional[Path] = None
                 staged_status = ""
                 for root in roots:
@@ -3654,13 +3827,10 @@ def extract_archives(
                         staged_match_path = staged
                         staged_status = result
                         break
-                    # A staging file is still an untouched ZIP extraction. Its size
-                    # must match exactly; otherwise discard and re-extract that entry.
-                    if result in ("needs_structural_validation", "validation_inconclusive") and ext in MEDIA_EXTS:
-                        result = "invalid"
-                    # Invalid immutable sidecars and incomplete staging files are
-                    # safe to remove; only the affected member is re-extracted.
-                    if ext == ".json" or result in ("invalid", "missing"):
+                    # Staging is still an untouched archive extraction; its
+                    # original size/CRC must match exactly. Unlike flattened
+                    # output, a size-mismatched stage file is safe to replace.
+                    if ext == ".json" or result in ("invalid", "missing", "needs_structural_validation", "validation_inconclusive"):
                         try:
                             staged.unlink()
                             total_repaired += 1
@@ -3669,71 +3839,16 @@ def extract_archives(
                             raise RuntimeError(f"Cannot replace invalid staged file {staged}: {exc}") from exc
 
                 if staged_match_path is not None:
-                    if staged_status == "verified":
-                        total_reused += 1
-                        archive_reused += 1
-                        queue_entry(member, "present_in_staging_size_or_crc_verified", staged_match_path)
-                    else:
-                        total_structural_candidates += 1
-                        archive_structural += 1
-                        queue_entry(member, "pending_staging_structural_validation", staged_match_path)
-                    continue
-
-                candidates = _matching_final_candidates(
-                    config.target_dir, stable, rel, member, final_output_index
-                )
-                candidates.sort(key=final_output_index.is_original_takeout_media)
-                chosen: Optional[Path] = None
-                chosen_status = ""
-                for candidate in candidates:
-                    stat_record = final_output_index.stat_for(candidate)
-                    if stat_record is None:
-                        continue
-                    result = _verify_existing_member(
-                        store, fingerprint_cache, pending_fingerprint_saves,
-                        archive, member, candidate, stat_record=stat_record,
-                    )
-                    if result == "verified":
-                        chosen, chosen_status = candidate, result
-                        break
-                    if result in ("needs_structural_validation", "validation_inconclusive") and ext in MEDIA_EXTS:
-                        if final_output_index.is_original_takeout_media(candidate):
-                            # Original unprocessed Takeout extraction must match ZIP size.
-                            continue
-                        # A flattened file may have changed size when GTMO wrote its
-                        # embedded dates. Preserve it and let the normal date stage
-                        # verify/repair metadata; do not run a second full validation crawl.
-                        _set_fingerprint_validation(
-                            fingerprint_cache, pending_fingerprint_saves, archive, member,
-                            candidate, "size_mismatch_preserved",
-                        )
-                        chosen, chosen_status = candidate, "size_mismatch_preserved"
-                        break
-                    if ext == ".json" and result == "invalid":
-                        invalid_json_candidates[(archive.name.casefold(), member.filename.casefold())] = (
-                            archive, member, candidate
-                        )
-                        chosen, chosen_status = candidate, "pending_json_crc_restore"
-                        break
-
-                if chosen is not None and chosen_status in ("verified", "size_mismatch_preserved"):
                     total_reused += 1
                     archive_reused += 1
-                    status_label = ("present_size_mismatch_deferred_to_date_stage"
-                                    if chosen_status == "size_mismatch_preserved"
-                                    else "present_in_existing_target_size_or_crc_verified")
-                    queue_entry(member, status_label, chosen)
+                    queue_entry(member, "present_in_staging_size_or_crc_verified", staged_match_path)
                     continue
-                if chosen is not None and chosen_status in ("needs_structural_validation", "validation_inconclusive"):
-                    post_metadata_candidates[(archive.name.casefold(), member.filename.casefold())] = (
-                        archive, member, chosen
+
+                if pending_json_candidate is not None:
+                    invalid_json_candidates[(archive.name.casefold(), member.filename.casefold())] = (
+                        archive, member, pending_json_candidate
                     )
-                    total_structural_candidates += 1
-                    archive_structural += 1
-                    queue_entry(member, "pending_final_structural_validation", chosen)
-                    continue
-                if chosen is not None and chosen_status == "pending_json_crc_restore":
-                    queue_entry(member, "pending_json_crc_restore", chosen)
+                    queue_entry(member, "pending_json_crc_restore", pending_json_candidate)
                     continue
 
                 # No matching existing file at any recognized folder depth.
