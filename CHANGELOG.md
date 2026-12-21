@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.0.1
+- Add explicit comparison and snapshot helpers for embedded date fields and filesystem timestamp alignment.
+
 ## 5.0.0
 - Add Android/ADB transfer with device selection, destination and cutoff planning, preview/live execution and transfer reporting.
 - Add remote destination checks, timestamp handling and Android media-scan requests.

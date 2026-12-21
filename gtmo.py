@@ -70,8 +70,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.0"
-SUB = "Organizes Takeout media, repairs capture dates, and transfers verified files to Android via ADB."
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.1"
+SUB = "Organizes Takeout media and normalizes all supported capture-date fields."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
@@ -407,7 +407,7 @@ class MediaItem:
 
     @property
     def norm_path(self) -> str:
-        return str(self.path.resolve()).lower() if self.path else ""
+        return os.path.normcase(os.path.abspath(str(self.path))).casefold() if self.path else ""
 
     @property
     def norm_orig_path(self) -> str:
@@ -515,7 +515,7 @@ class Config:
     exiftool_path: Optional[Path] = None
     sevenzip_path: Optional[Path] = None
     duplicate_mode: int = DuplicateMode.RENAME
-    write_video_metadata: bool = False
+    write_video_metadata: bool = True
     log_mode: str = "all"
     log_path: Optional[Path] = None
     dry_run: bool = False
@@ -600,12 +600,24 @@ class SevenZipImpl:
         return proc.returncode == 0
 
 
+# Date tags read in every available metadata group. ExifTool's -a and -G1
+# options are essential: without them, same-named EXIF/IPTC/XMP tags can hide
+# one another and a correct first value can mask stale values elsewhere.
+EMBEDDED_DATE_TAGS = (
+    "DateTimeOriginal", "CreateDate", "ModifyDate", "DateTimeDigitized",
+    "DateCreated", "TimeCreated", "DigitalCreationDate", "DigitalCreationTime",
+    "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate",
+    "CreationDate", "SubSecDateTimeOriginal", "SubSecCreateDate", "SubSecModifyDate",
+)
+
+
 @dataclass
 class ExifToolImpl:
     exe: Path
     chunk_size: int = 500
     create_no_window: bool = True
     last_errors: dict[str, str] = field(default_factory=dict)
+    last_date_fields: dict[str, dict[str, list[datetime]]] = field(default_factory=dict)
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
         flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
@@ -622,52 +634,114 @@ class ExifToolImpl:
         if not s or s.startswith("0000:00:00"):
             return None
         s_clean = re.sub(r"([+-]\d{2}:?\d{2}|Z)$", "", s).strip()
-        for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S",
-                    "%Y:%m:%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        formats = (
+            "%Y:%m:%d %H:%M:%S.%f", "%Y:%m:%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
+            "%Y:%m:%d", "%Y-%m-%d", "%H:%M:%S.%f", "%H:%M:%S", "%H:%M",
+        )
+        for fmt in formats:
             try:
-                return datetime.strptime(s_clean[:19], fmt[:19])
+                return datetime.strptime(s_clean, fmt)
             except ValueError:
                 continue
         return None
 
-    def read_dates(self, paths: list[Path],
-                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]:
-        """Read embedded dates in bounded batches; keys are normalized absolute paths."""
-        result = {}
+    def read_date_fields(self, paths: list[Path],
+                         on_progress: Optional[Callable[[int], None]] = None,
+                         fast: bool = True) -> dict[str, dict[str, list[datetime]]]:
+        """Read all recognized embedded date fields, preserving group identity and duplicates."""
+        result: dict[str, dict[str, list[datetime]]] = {}
+        self.last_date_fields = result
         if not paths:
             return result
-        tags = ["DateTimeOriginal", "CreateDate", "MediaCreateDate", "TrackCreateDate"]
+
+        tag_args = [f"-{tag}" for tag in EMBEDDED_DATE_TAGS]
         for i in range(0, len(paths), self.chunk_size):
             chunk = paths[i:i + self.chunk_size]
             try:
-                proc = self._run(["-j", "-fast2", *[f"-{tag}" for tag in tags], *[str(p) for p in chunk]])
+                # QuickTime integer dates are UTC by specification. Interpret them
+                # in the machine's local timezone consistently for read/compare/write.
+                read_args = ["-a", "-G1", "-s", "-j", "-api", "QuickTimeUTC=1",
+                             *tag_args, *[str(p) for p in chunk]]
+                if fast:
+                    read_args.insert(4, "-fast2")
+                proc = self._run(read_args)
                 if proc.stdout:
                     try:
-                        for row in json.loads(proc.stdout):
-                            src = row.get("SourceFile")
-                            if not src:
+                        rows = json.loads(proc.stdout)
+                    except (json.JSONDecodeError, TypeError):
+                        rows = []
+                    for row in rows if isinstance(rows, list) else []:
+                        src = row.get("SourceFile")
+                        if not src:
+                            continue
+                        key = os.path.normcase(os.path.abspath(src)).casefold()
+                        fields = result.setdefault(key, {})
+                        for raw_key, raw_value in row.items():
+                            if raw_key == "SourceFile":
                                 continue
-                            key = os.path.normcase(os.path.abspath(src)).casefold()
-                            for tag in tags:
-                                if dt := self._parse_dt(row.get(tag)):
-                                    result[key] = dt
-                                    break
-                    except (json.JSONDecodeError, TypeError, AttributeError):
-                        pass
+                            tag = str(raw_key).rsplit(":", 1)[-1]
+                            if tag not in EMBEDDED_DATE_TAGS:
+                                continue
+                            values = raw_value if isinstance(raw_value, list) else [raw_value]
+                            parsed = [dt for value in values if (dt := self._parse_dt(value)) is not None]
+                            if parsed:
+                                fields.setdefault(str(raw_key), []).extend(parsed)
             except (OSError, subprocess.SubprocessError):
                 pass
             finally:
                 if on_progress:
                     on_progress(len(chunk))
+        self.last_date_fields = result
+        return result
+
+    def read_dates(self, paths: list[Path],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]:
+        """Return the best embedded capture date while retaining all read fields for validation."""
+        fields_by_path = self.read_date_fields(paths, on_progress)
+        result: dict[str, datetime] = {}
+        priorities = (
+            "DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated", "CreationDate",
+            "CreateDate", "SubSecCreateDate", "DateTimeDigitized", "DigitalCreationDate",
+            "MediaCreateDate", "TrackCreateDate",
+        )
+        for path_key, fields in fields_by_path.items():
+            for tag in priorities:
+                found = next((values[0] for key, values in fields.items()
+                              if key.rsplit(":", 1)[-1] == tag and values), None)
+                if found is not None:
+                    result[path_key] = found
+                    break
         return result
 
     @staticmethod
     def _write_args(path: Path, dt: datetime, is_video: bool) -> list[str]:
         stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
-        tags = (["CreateDate", "ModifyDate", "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate"]
-                if is_video else ["DateTimeOriginal", "CreateDate", "ModifyDate"])
-        return ["-q", "-m", "-overwrite_original", *[f"-{tag}={stamp}" for tag in tags],
-                "-echo3", "GTMO_STATUS=${status}", str(path)]
+        if is_video:
+            # Store integer-format QuickTime dates as UTC, and normalize every
+            # track/media date rather than only the movie-header date. String dates
+            # are also written for common Apple/Android media catalogues.
+            tags = [
+                "QuickTime:CreateDate", "QuickTime:ModifyDate",
+                "Track*Date", "Media*Date",
+                "Keys:CreationDate", "UserData:DateTimeOriginal",
+                "XMP-xmp:CreateDate", "XMP-xmp:ModifyDate",
+                "XMP-exif:DateTimeOriginal", "XMP-exif:DateTimeDigitized",
+            ]
+        else:
+            # MWG composite tags synchronize standard EXIF/IPTC/XMP equivalents.
+            # The two XMP-exif fields cover the newer EXIF-for-XMP date properties.
+            tags = [
+                "MWG:DateTimeOriginal", "MWG:CreateDate", "MWG:ModifyDate",
+                "XMP-exif:DateTimeOriginal", "XMP-exif:DateTimeDigitized",
+            ]
+        api_args = ["-api", "QuickTimeUTC=1"] if is_video else []
+        return [
+            "-q", "-m", "-P", "-overwrite_original", *api_args,
+            *[f"-{tag}={stamp}" for tag in tags],
+            "-echo3", "GTMO_STATUS=${status}", str(path),
+        ]
 
     @staticmethod
     def _path_key(path: Path) -> str:
@@ -953,8 +1027,8 @@ def read_json_date(json_path: Path) -> Optional[datetime]:
     return None
 
 
-def _windows_set_file_times(path: Path, local_dt: datetime) -> None:
-    """Set and verify Windows creation + last-write times using typed Win32 APIs."""
+def _windows_set_file_times(path: Path, local_dt: datetime) -> tuple[str, str, str]:
+    """Set and independently verify Windows Date created and Date modified."""
     import ctypes
     from ctypes import wintypes
 
@@ -986,74 +1060,68 @@ def _windows_set_file_times(path: Path, local_dt: datetime) -> None:
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    FILE_WRITE_ATTRIBUTES = 0x0100
-    SHARE_READ_WRITE_DELETE = 0x00000001 | 0x00000002 | 0x00000004
-    OPEN_EXISTING = 3
-    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    invalid = ctypes.c_void_p(-1).value
     handle = kernel32.CreateFileW(
-        str(path), FILE_WRITE_ATTRIBUTES, SHARE_READ_WRITE_DELETE, None,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None,
+        str(path), 0x0100, 0x00000001 | 0x00000002 | 0x00000004, None,
+        3, 0x00000080, None,
     )
-    if not handle or handle == INVALID_HANDLE_VALUE:
-        raise ctypes.WinError(ctypes.get_last_error())
+    if not handle or handle == invalid:
+        error = ctypes.WinError(ctypes.get_last_error())
+        return "failed", "failed", f"Windows could not open file timestamps: {error}"
 
     try:
         if not kernel32.SetFileTime(handle, ctypes.byref(expected), None, ctypes.byref(expected)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            error = ctypes.WinError(ctypes.get_last_error())
+            return "failed", "failed", f"Windows SetFileTime failed: {error}"
 
         actual_created, actual_accessed, actual_written = FILETIME(), FILETIME(), FILETIME()
         if not kernel32.GetFileTime(
             handle, ctypes.byref(actual_created), ctypes.byref(actual_accessed),
             ctypes.byref(actual_written),
         ):
-            raise ctypes.WinError(ctypes.get_last_error())
+            error = ctypes.WinError(ctypes.get_last_error())
+            return "failed", "failed", f"Windows GetFileTime verification failed: {error}"
 
         def ticks_of(value: FILETIME) -> int:
             return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
 
         expected_ticks = ticks_of(expected)
-        if abs(ticks_of(actual_created) - expected_ticks) > 20_000_000:
-            raise OSError("Windows creation timestamp did not verify within two seconds.")
-        if abs(ticks_of(actual_written) - expected_ticks) > 20_000_000:
-            raise OSError("Windows last-write timestamp did not verify within two seconds.")
+        created_ok = abs(ticks_of(actual_created) - expected_ticks) <= 20_000_000
+        modified_ok = abs(ticks_of(actual_written) - expected_ticks) <= 20_000_000
+        details = []
+        if not created_ok:
+            details.append("Windows Date created did not verify within two seconds.")
+        if not modified_ok:
+            details.append("Windows Date modified did not verify within two seconds.")
+        return ("synced" if modified_ok else "failed",
+                "synced" if created_ok else "failed", "; ".join(details))
     finally:
         kernel32.CloseHandle(handle)
 
 
 def sync_os_timestamps_detailed(path: Path, dt: datetime) -> tuple[str, str, str]:
-    """Set filesystem modified time and (on Windows) creation time independently."""
+    """Set filesystem modification time and Windows creation time independently."""
     try:
-        # Naive Takeout dates represent wall-clock local time. Let the OS apply
-        # the correct historical DST offset for that date instead of reusing
-        # today's fixed UTC offset.
-        timestamp = dt.timestamp() if dt.tzinfo is None else dt.timestamp()
+        timestamp = dt.timestamp()
         local_dt = datetime.fromtimestamp(timestamp).astimezone()
     except (OverflowError, OSError, ValueError) as exc:
         return "failed", "not_attempted" if os.name == "nt" else "not_applicable", str(exc)
 
-    modified_status = "failed"
-    details = []
-    try:
-        os.utime(path, (timestamp, timestamp))
-        actual_mtime = path.stat().st_mtime
-        modified_status = "synced" if abs(actual_mtime - timestamp) <= 2.0 else "failed"
-        if modified_status == "failed":
-            details.append("Filesystem modification time did not verify within two seconds.")
-    except (OSError, OverflowError, ValueError) as exc:
-        details.append(f"Filesystem modification time: {exc}")
-
     if os.name == "nt":
         try:
-            _windows_set_file_times(path, local_dt)
-            created_status = "synced"
+            return _windows_set_file_times(path, local_dt)
         except (OSError, ValueError, OverflowError) as exc:
-            created_status = "failed"
-            details.append(f"Windows creation time: {exc}")
-    else:
-        created_status = "not_applicable"
+            return "failed", "failed", f"Windows timestamp synchronization: {exc}"
 
-    return modified_status, created_status, "; ".join(details)
+    try:
+        current = path.stat()
+        os.utime(path, (current.st_atime, timestamp))
+        actual_mtime = path.stat().st_mtime
+        if abs(actual_mtime - timestamp) <= 2.0:
+            return "synced", "not_applicable", ""
+        return "failed", "not_applicable", "Filesystem modification time did not verify within two seconds."
+    except (OSError, OverflowError, ValueError) as exc:
+        return "failed", "not_applicable", f"Filesystem modification time: {exc}"
 
 
 def sync_os_timestamps(path: Path, dt: datetime) -> bool:
@@ -1902,17 +1970,97 @@ def mark_item_error(item: MediaItem, code: int, detail: str) -> None:
         item.error_detail = " | ".join(part for part in (item.error_detail, detail) if part)
 
 
+def _date_field_tag_names(fields: dict[str, list[datetime]]) -> set[str]:
+    return {key.rsplit(":", 1)[-1] for key, values in fields.items() if values}
+
+
+def _embedded_field_matches(key: str, value: datetime, expected: datetime) -> bool:
+    """Compare IPTC split date/time components at their actual stored precision."""
+    group, _, leaf = key.rpartition(":")
+    if group.casefold() == "iptc":
+        if leaf in ("DateCreated", "DigitalCreationDate"):
+            return value.date() == expected.date()
+        if leaf in ("TimeCreated", "DigitalCreationTime"):
+            return value.time().replace(microsecond=0) == expected.time().replace(microsecond=0)
+    return abs((value - expected).total_seconds()) <= 2.0
+
+
+def embedded_date_fields_match(fields: dict[str, list[datetime]], expected: datetime, is_video: bool) -> bool:
+    """True only when all present date tags agree and the format's core date families exist."""
+    flat = [(key, value) for key, values in fields.items() for value in values]
+    if not flat:
+        return False
+    if any(not _embedded_field_matches(key, value, expected) for key, value in flat):
+        return False
+
+    names = _date_field_tag_names(fields)
+    capture_names = {"DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated", "CreationDate"}
+    create_names = {"CreateDate", "SubSecCreateDate", "DateTimeDigitized", "DigitalCreationDate", "MediaCreateDate", "TrackCreateDate"}
+    modify_names = {"ModifyDate", "SubSecModifyDate", "MediaModifyDate", "TrackModifyDate"}
+
+    # Photos must have all three conventional date dimensions. Video containers
+    # vary, so require a creation/capture date and a modification date family.
+    if is_video:
+        return bool(names & (capture_names | create_names)) and bool(names & modify_names)
+    return bool(names & capture_names) and bool(names & create_names) and bool(names & modify_names)
+
+
+def serialize_embedded_date_fields(fields: dict[str, list[datetime]]) -> str:
+    """Compact, audit-friendly representation of every recognized embedded date field."""
+    payload = {key: [value.isoformat(sep=" ") for value in values]
+               for key, values in sorted(fields.items()) if values}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def filesystem_date_snapshot(path: Optional[Path]) -> tuple[str, str]:
+    """Read Windows creation and filesystem modification timestamps for auditing."""
+    if not path or not path.exists():
+        return "", ""
+    try:
+        st = path.stat()
+        if os.name == "nt":
+            created_ts = getattr(st, "st_birthtime", st.st_ctime)
+            created = datetime.fromtimestamp(created_ts).isoformat(sep=" ")
+        else:
+            created = "not_supported"
+        modified = datetime.fromtimestamp(st.st_mtime).isoformat(sep=" ")
+        return created, modified
+    except (OSError, OverflowError, ValueError):
+        return "", ""
+
+
+def filesystem_date_alignment(item: MediaItem) -> tuple[Optional[bool], Optional[bool]]:
+    """Preview whether Windows creation and filesystem modification dates match capture date."""
+    if not item.capture_dt:
+        return None, None
+
+    def aligned(raw: str) -> Optional[bool]:
+        if not raw or raw == "not_supported":
+            return None
+        try:
+            actual = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            return None
+        return abs((actual - item.capture_dt).total_seconds()) <= 2.0
+
+    created_raw = getattr(item, "_filesystem_created_before", "")
+    modified_raw = getattr(item, "_filesystem_modified_before", "")
+    created = aligned(created_raw) if os.name == "nt" else None
+    modified = aligned(modified_raw)
+    return created, modified
+
+
 def write_metadata(
     items: list[MediaItem],
     exiftool: ExifTool,
     write_video: bool,
     embedded_dates: dict[str, datetime],
 ) -> tuple[set[str], int, int]:
-    """Write changed dates once; record a distinct result on every media item."""
+    """Normalize all supported embedded date fields, not just the first date found."""
     candidates = [it for it in items if it.capture_dt]
     pending_photos, pending_videos = [], []
     unchanged = 0
-    pb = Progress("Checking existing dates", len(candidates))
+    pb = Progress("Checking all embedded date fields", len(candidates))
     for item in candidates:
         if item.media_type == MediaType.VIDEO and not write_video:
             item.metadata_write_status = "not_requested"
@@ -1924,14 +2072,17 @@ def write_metadata(
             item.metadata_verify_status = "not_required"
             pb.step()
             continue
-        existing = embedded_dates.get(item.norm_path)
-        if existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+
+        current_fields = getattr(item, "_embedded_date_fields_before", {})
+        if embedded_date_fields_match(current_fields, item.capture_dt, item.media_type == MediaType.VIDEO):
             item.metadata_write_status = "already_correct"
-            item.metadata_verify_status = "not_required"
-            item.embedded_date_after = existing
+            item.metadata_verify_status = "verified"
+            item.embedded_date_after = item.capture_dt
+            item._embedded_date_fields_after = current_fields
             unchanged += 1
             pb.step()
             continue
+
         item.metadata_write_status = "pending"
         item.metadata_verify_status = "pending"
         pair = (item.path, item.capture_dt)
@@ -1939,7 +2090,7 @@ def write_metadata(
     pb.done()
 
     total_pending = len(pending_photos) + len(pending_videos)
-    pb = Progress("Writing embedded metadata", total_pending)
+    pb = Progress("Writing normalized embedded dates", total_pending)
     failed = exiftool.write_dates(pending_photos, is_video=False, on_progress=pb.step)
     failure_details = dict(getattr(exiftool, "last_errors", {}))
     failed_video = exiftool.write_dates(pending_videos, is_video=True, on_progress=pb.step)
@@ -1947,7 +2098,6 @@ def write_metadata(
     failure_details.update(getattr(exiftool, "last_errors", {}))
     pb.done()
 
-    last_errors = failure_details
     for item in candidates:
         if item.metadata_write_status != "pending":
             continue
@@ -1955,7 +2105,7 @@ def write_metadata(
         if key in failed:
             item.metadata_write_status = "failed"
             item.metadata_verify_status = "not_run"
-            item.metadata_write_error = last_errors.get(key, "ExifTool reported a write failure; no diagnostic was returned.")
+            item.metadata_write_error = failure_details.get(key, "ExifTool reported a write failure; no diagnostic was returned.")
             mark_item_error(item, ERR_METADATA_WRITE, f"Embedded metadata write failed: {item.metadata_write_error}")
         else:
             item.metadata_write_status = "written"
@@ -1966,35 +2116,47 @@ def write_metadata(
 def verify_written_metadata(
     items: list[MediaItem], exiftool: ExifTool,
 ) -> set[str]:
-    """Read back newly written dates and verify each against its resolved capture date."""
+    """Read back every recognized embedded date field and verify consistency."""
     written = [item for item in items if item.metadata_write_status == "written" and item.path]
     if not written:
         return set()
 
-    msg("Verifying newly written embedded dates", "stage")
-    pb = Progress("Verifying embedded dates", len(written))
-    actual_dates = exiftool.read_dates(
-        [item.path for item in written],
-        on_progress=lambda count: pb.step(count),
-    )
+    msg("Verifying every embedded date field", "stage")
+    pb = Progress("Reading back embedded date fields", len(written))
+    if hasattr(exiftool, "read_date_fields"):
+        actual_by_path = exiftool.read_date_fields(
+            [item.path for item in written], on_progress=lambda count: pb.step(count), fast=False
+        )
+    else:
+        # Protocol-compatible fallback for third-party ExifTool adapters.
+        simple = exiftool.read_dates([item.path for item in written], on_progress=lambda count: pb.step(count))
+        actual_by_path = {key: {"DateTimeOriginal": [value]} for key, value in simple.items()}
     pb.done()
 
-    failed = set()
+    failed: set[str] = set()
     for item in written:
-        actual = actual_dates.get(item.norm_path)
-        item.embedded_date_after = actual
         key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
-        if not actual:
+        actual_fields = actual_by_path.get(key, {})
+        item._embedded_date_fields_after = actual_fields
+        all_values = [(tag, value) for tag, values in actual_fields.items() for value in values]
+        mismatches = [
+            f"{tag}={actual.isoformat(sep=' ')}"
+            for tag, actual in all_values
+            if not _embedded_field_matches(tag, actual, item.capture_dt)
+        ]
+        if not embedded_date_fields_match(actual_fields, item.capture_dt, item.media_type == MediaType.VIDEO):
             item.metadata_verify_status = "failed"
-            item.metadata_verify_error = "ExifTool readback returned no supported embedded date tag."
-        elif abs((actual - item.capture_dt).total_seconds()) > 2.0:
-            item.metadata_verify_status = "failed"
-            item.metadata_verify_error = (
-                f"Readback date {actual.isoformat(sep=' ')} differs from expected "
-                f"{item.capture_dt.isoformat(sep=' ')}."
-            )
+            if mismatches:
+                item.metadata_verify_error = "Date fields differ from the resolved capture date: " + "; ".join(mismatches[:12])
+            elif not all_values:
+                item.metadata_verify_error = "ExifTool readback returned no recognized embedded date fields."
+            else:
+                item.metadata_verify_error = "One or more required date-field families are missing after writing."
         else:
             item.metadata_verify_status = "verified"
+            preferred = next((value for tag, value in all_values
+                              if tag.rsplit(":", 1)[-1] in ("DateTimeOriginal", "SubSecDateTimeOriginal", "CreationDate", "CreateDate")), None)
+            item.embedded_date_after = preferred or item.capture_dt
             continue
         failed.add(key)
         mark_item_error(item, ERR_METADATA_VERIFY, f"Embedded metadata verification failed: {item.metadata_verify_error}")
@@ -2021,6 +2183,7 @@ def sync_filesystem_timestamps(items: list[MediaItem]) -> tuple[int, int]:
         item.filesystem_modified_status = modified
         item.filesystem_created_status = created
         item.filesystem_error = detail
+        item._filesystem_created_after, item._filesystem_modified_after = filesystem_date_snapshot(item.path)
         item.synced_ok = modified == "synced" and created in ("synced", "not_applicable")
         if modified == "synced":
             modified_synced += 1
@@ -2361,8 +2524,8 @@ def _repair_preview_status(item: MediaItem, embedded_dates: dict[str, datetime],
         return "unresolved"
     if item.media_type == MediaType.VIDEO and not write_video:
         return "filesystem_only_video_metadata_disabled"
-    existing = embedded_dates.get(item.norm_path)
-    if existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+    fields = getattr(item, "_embedded_date_fields_before", {})
+    if embedded_date_fields_match(fields, item.capture_dt, item.media_type == MediaType.VIDEO):
         return "already_correct"
     return "ready_to_write"
 
@@ -2376,11 +2539,13 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
     report_path = config.report_dir / "date_repair_report.csv"
     fields = [
         "filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
-        "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_metadata_action",
-        "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code",
+        "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_date_fields_before",
+        "embedded_metadata_action", "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code",
         "metadata_write_status", "metadata_verify_status", "embedded_date_after",
         "metadata_write_error", "metadata_verify_error", "filesystem_modified_status",
-        "filesystem_created_status", "filesystem_error", "error_detail",
+        "filesystem_created_status", "filesystem_error", "filesystem_created_before",
+        "filesystem_modified_before", "filesystem_created_after", "filesystem_modified_after",
+        "embedded_date_fields_after", "error_detail",
     ]
     counts = Counter()
     with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
@@ -2390,7 +2555,11 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
             existing = plan.embedded_dates.get(item.norm_path)
             if mode == "PREVIEW":
                 action = _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata)
-                fs_status = "not_run"
+                created_ok, modified_ok = filesystem_date_alignment(item)
+                fs_status = (
+                    f"modified={'aligned' if modified_ok else 'needs_sync' if modified_ok is False else 'unknown'}; "
+                    f"created={'aligned' if created_ok else 'needs_sync' if created_ok is False else 'not_applicable'}"
+                )
             else:
                 action = item.metadata_write_status
                 if action == "written" and item.metadata_verify_status == "verified":
@@ -2412,6 +2581,7 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                 "metadata_csv_match": item.csv_match,
                 "csv_warning": item.csv_warning,
                 "embedded_date_before": existing.isoformat(sep=" ") if existing else "",
+                "embedded_date_fields_before": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_before", {})),
                 "embedded_metadata_action": action,
                 "filesystem_timestamp_status": fs_status,
                 "json_sidecar": str(item.sidecar_path) if item.sidecar_path else "",
@@ -2425,6 +2595,11 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                 "filesystem_modified_status": item.filesystem_modified_status,
                 "filesystem_created_status": item.filesystem_created_status,
                 "filesystem_error": item.filesystem_error,
+                "filesystem_created_before": getattr(item, "_filesystem_created_before", ""),
+                "filesystem_modified_before": getattr(item, "_filesystem_modified_before", ""),
+                "filesystem_created_after": getattr(item, "_filesystem_created_after", ""),
+                "filesystem_modified_after": getattr(item, "_filesystem_modified_after", ""),
+                "embedded_date_fields_after": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_after", {})),
                 "error_detail": item.error_detail,
             })
 
@@ -2435,6 +2610,8 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
     verify_failures = sum(1 for item in plan.items if item.metadata_verify_status == "failed")
     modified_failures = sum(1 for item in plan.items if item.filesystem_modified_status == "failed")
     created_failures = sum(1 for item in plan.items if item.filesystem_created_status == "failed")
+    created_alignment = [filesystem_date_alignment(item)[0] for item in plan.items if item.capture_dt]
+    modified_alignment = [filesystem_date_alignment(item)[1] for item in plan.items if item.capture_dt]
     lines = [
         f"{APP} {VER} — Date Repair {mode}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
@@ -2456,6 +2633,10 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
         f"Embedded metadata already correct: {metadata_unchanged:,}",
         f"Embedded metadata write failures: {write_failures:,}",
         f"Embedded metadata verification failures: {verify_failures:,}",
+        *(["", f"PREVIEW — Windows Date created already aligned: {sum(value is True for value in created_alignment):,}",
+           f"PREVIEW — Windows Date created needs correction: {sum(value is False for value in created_alignment):,}",
+           f"PREVIEW — Windows Date modified already aligned: {sum(value is True for value in modified_alignment):,}",
+           f"PREVIEW — Windows Date modified needs correction: {sum(value is False for value in modified_alignment):,}"] if mode == "PREVIEW" else []),
         f"Filesystem modification timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_modified_status == 'synced'):,}",
         f"Windows creation timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_created_status == 'synced'):,}",
         f"Filesystem modification timestamp failures: {modified_failures:,}",
@@ -2494,9 +2675,13 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
                         if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "already_correct")
         video_os_only = sum(1 for item in plan.items
                             if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "filesystem_only_video_metadata_disabled")
+        created_alignment = [filesystem_date_alignment(item)[0] for item in plan.items if item.capture_dt]
+        modified_alignment = [filesystem_date_alignment(item)[1] for item in plan.items if item.capture_dt]
         pbul([
             ("Ready for embedded metadata writing", f"{ready:,}"),
             ("Embedded dates already correct", f"{unchanged:,}"),
+            ("Windows Date created needs correction", f"{sum(value is False for value in created_alignment):,}"),
+            ("Windows Date modified needs correction", f"{sum(value is False for value in modified_alignment):,}"),
             ("Videos with embedded writing disabled", f"{video_os_only:,}"),
         ])
     else:
@@ -2656,9 +2841,11 @@ def write_unified_audit(
     fields = [
         "app_version", "run_mode", "inventory_source", "metadata_file", "csv_row", "filename", "album",
         "size_bytes", "expected_metadata_date", "resolved_capture_date", "date_source",
-        "csv_match_method", "csv_warning", "embedded_date_before", "embedded_write_status",
+        "csv_match_method", "csv_warning", "embedded_date_before", "embedded_date_fields_before", "embedded_write_status",
         "embedded_verify_status", "embedded_date_after", "filesystem_modified_status",
-        "filesystem_created_status", "filesystem_error", "json_sidecar", "json_archived",
+        "filesystem_created_status", "filesystem_error", "filesystem_created_before",
+        "filesystem_modified_before", "filesystem_created_after", "filesystem_modified_after",
+        "embedded_date_fields_after", "json_sidecar", "json_archived",
         "source_path", "output_path", "source_inventory_status", "date_result",
         "date_matches_csv", "adb_device", "android_destination", "transfer_eligible",
         "transfer_status", "local_sha256", "remote_sha256", "integrity_status",
@@ -2714,12 +2901,18 @@ def write_unified_audit(
             "csv_match_method": match_method or (item.csv_match if item else ""),
             "csv_warning": item.csv_warning if item else "",
             "embedded_date_before": before.isoformat(sep=" ") if before else "",
+            "embedded_date_fields_before": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_before", {})) if item else "",
             "embedded_write_status": item.metadata_write_status if item else "",
             "embedded_verify_status": item.metadata_verify_status if item else "",
             "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item and item.embedded_date_after else "",
             "filesystem_modified_status": item.filesystem_modified_status if item else "",
             "filesystem_created_status": item.filesystem_created_status if item else "",
             "filesystem_error": item.filesystem_error if item else "",
+            "filesystem_created_before": getattr(item, "_filesystem_created_before", "") if item else "",
+            "filesystem_modified_before": getattr(item, "_filesystem_modified_before", "") if item else "",
+            "filesystem_created_after": getattr(item, "_filesystem_created_after", "") if item else "",
+            "filesystem_modified_after": getattr(item, "_filesystem_modified_after", "") if item else "",
+            "embedded_date_fields_after": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_after", {})) if item else "",
             "json_sidecar": str(item.sidecar_path) if item and item.sidecar_path else "",
             "json_archived": "yes" if item and item.sidecar_archived else "no" if item else "",
             "source_path": str(item.orig_path) if item else "",
@@ -3045,20 +3238,43 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
         exiftool = ExifToolImpl(config.exiftool_path, chunk_size=config.chunk_size)
     state["exiftool"] = exiftool
     if exiftool and items:
-        msg("Reading existing embedded dates", "stage")
-        pb = Progress("Reading embedded dates", len(items))
-        embedded_dates = exiftool.read_dates(
-            [item.path for item in items if item.path],
-            on_progress=lambda count: pb.step(count),
-        )
+        msg("Reading all existing embedded date fields", "stage")
+        pb = Progress("Reading embedded date fields", len(items))
+        if hasattr(exiftool, "read_date_fields"):
+            date_fields = exiftool.read_date_fields(
+                [item.path for item in items if item.path],
+                on_progress=lambda count: pb.step(count),
+                fast=False,
+            )
+            # Derive the preferred embedded capture date from the complete field inventory.
+            embedded_dates = {}
+            priorities = ("DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated",
+                          "CreationDate", "CreateDate", "SubSecCreateDate", "DateTimeDigitized",
+                          "DigitalCreationDate", "MediaCreateDate", "TrackCreateDate")
+            for path_key, fields in date_fields.items():
+                for tag in priorities:
+                    value = next((values[0] for key, values in fields.items()
+                                  if key.rsplit(":", 1)[-1] == tag and values), None)
+                    if value is not None:
+                        embedded_dates[path_key] = value
+                        break
+        else:
+            date_fields = {}
+            embedded_dates = exiftool.read_dates(
+                [item.path for item in items if item.path],
+                on_progress=lambda count: pb.step(count),
+            )
         pb.done()
     else:
-        embedded_dates = {}
+        embedded_dates, date_fields = {}, {}
         if not exiftool:
             msg("ExifTool is unavailable; embedded metadata will not be read or written", "warning")
     state["embedded_dates"] = embedded_dates
+    state["embedded_date_fields"] = date_fields
     for item in items:
         item._embedded_date_before = embedded_dates.get(item.norm_path)
+        item._embedded_date_fields_before = date_fields.get(item.norm_path, {})
+        item._filesystem_created_before, item._filesystem_modified_before = filesystem_date_snapshot(item.path)
 
 
 def _block_resolve_dates(ctx: PipelineContext) -> None:
@@ -4312,7 +4528,7 @@ def move_legacy_reports(config: Config) -> int:
 
 
 def main() -> None:
-    """Interactive GTMO workflows, including verified ADB-only Android transfer."""
+    """Interactive GTMO processing and date-repair workflows."""
     enable_vt()
     say(f"\n  {C}{B}{APP} {VER}{R}")
     say(f"  {D}{SUB}{R}\n")
@@ -4326,70 +4542,10 @@ def main() -> None:
     say("    [1] Process all media — preview, then confirm LIVE (default)")
     say("    [2] Process one album — preview, then confirm LIVE")
     say(f"    [3] {G}Repair dates on remaining files — no re-extraction or flattening{R}")
-    say(f"    [4] {C}Transfer media to Android — ADB only{R}")
-    say("    [5] Tools & reports")
-    mode = prompt_int("choice", 1, "1/2/3/4/5")
+    say("    [4] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3/4")
 
     if mode == 4:
-        say(f"\n  {C}{B}Android transfer (ADB){R}")
-        source_dir = prompt_android_source(target_dir)
-        adb_path = prompt_path("ADB executable (required)", find_adb(), tool_type="adb")
-        if not adb_path:
-            msg("Android transfer cancelled: ADB is required for this workflow.", "error")
-            return
-        try:
-            device_serial = choose_adb_device(adb_path)
-            verify_adb_device(adb_path, device_serial)
-        except Exception as exc:
-            msg(f"Android preflight failed: {exc}", "error")
-            return
-
-        destination = prompt_android_destination("/sdcard/DCIM")
-        cutoff = prompt_android_cutoff()
-        batch_size = prompt_positive_int("Files per batch", 100)
-        exiftool_path = prompt_path(
-            "ExifTool (optional; reads embedded dates when other sources have none)",
-            find_exiftool(), tool_type="exiftool",
-        )
-        cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
-        try:
-            plan = run_android_preview(
-                cfg, adb_path, device_serial, destination, cutoff, batch_size,
-                metadata_root=target_dir,
-            )
-        except Exception as exc:
-            msg(f"Android transfer preview stopped: {exc}", "error")
-            return
-
-        say(f"\n  {C}{B}ANDROID TRANSFER PREVIEW{R}")
-        print_android_summary(plan, "PREVIEW")
-        if not any(record.selection_status == "eligible" for record in plan.records):
-            msg("No files meet the selected transfer criteria. Nothing was transferred.", "warning")
-            return
-        if not prompt_bool(
-            "Proceed with LIVE ADB transfer? Local files are deleted only after remote SHA-256 and timestamp verification",
-            default=False,
-        ):
-            msg("Android transfer not approved. No media files were transferred or deleted.", "success")
-            return
-        try:
-            run_android_live(plan)
-        except Exception as exc:
-            plan.stopped_reason = f"stopped safely: {exc}"
-            write_android_reports(plan, "STOPPED")
-            msg(f"Android transfer stopped safely: {exc}", "error")
-            return
-        say(f"\n  {C}{B}ANDROID TRANSFER RESULTS{R}")
-        print_android_summary(plan, "LIVE")
-        if plan.stopped_reason.startswith("stopped after failure"):
-            msg(plan.stopped_reason, "error")
-        elif plan.stopped_reason.startswith("paused by user"):
-            msg(plan.stopped_reason, "warning")
-        else:
-            msg(plan.stopped_reason or "Android transfer finished.", "success")
-        return
-
-    if mode == 5:
         say(f"\n  {C}{B}Tools & reports{R}")
         say("    [1] Verify metadata.csv")
         say("    [2] Generate full manifest (optional export)")
@@ -4434,7 +4590,7 @@ def main() -> None:
         if not exiftool_path:
             msg("Date repair requires ExifTool to write and verify embedded metadata. Nothing was changed.", "error")
             return
-        video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+        video_meta = prompt_bool("Embed video metadata (slower)?", default=True)
         move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
         cfg = Config(
             target_dir=target_dir, exiftool_path=exiftool_path,
@@ -4470,7 +4626,10 @@ def main() -> None:
             msg("No album specified; cancelled.", "warning")
             return
 
-    exiftool_path = prompt_path("ExifTool (recommended)", find_exiftool(), tool_type="exiftool")
+    exiftool_path = prompt_path("ExifTool (required to write and verify embedded dates)", find_exiftool(), tool_type="exiftool")
+    if not exiftool_path:
+        msg("Full processing requires ExifTool to normalize and verify embedded date fields. Nothing was changed.", "error")
+        return
     sevenzip_path = prompt_path("7-Zip (optional; Python fallback available)", find_7zip(), tool_type="7z")
     say(f"\n  {C}{B}Duplicate handling{R}")
     say("    [1] Keep and rename collisions (default)")
@@ -4481,7 +4640,7 @@ def main() -> None:
         msg("Duplicate deletion was not approved; using keep-and-rename.", "warning")
         duplicate_mode = DuplicateMode.RENAME
 
-    video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+    video_meta = prompt_bool("Embed video metadata (slower)?", default=True)
     move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
     cfg = Config(
         target_dir=target_dir, exiftool_path=exiftool_path, sevenzip_path=sevenzip_path,
