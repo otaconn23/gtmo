@@ -200,6 +200,7 @@ class WorkflowWorker(QObject):
         if request.workflow == "android":
             if self.phase == "preview":
                 adb_path = options["adb_path"]
+                _engine.verify_adb_device(adb_path, options["device_serial"])
                 plan = _engine.run_android_preview(
                     config=config,
                     adb_path=adb_path,
@@ -465,6 +466,9 @@ class MainWindow(QMainWindow):
             self._device_rows = ready
             for serial, details in ready:
                 device.addItem(f"{serial}  {details}".strip(), serial)
+            if len(ready) > 1:
+                device.setCurrentIndex(-1)
+                device.setPlaceholderText("Select an Android device")
             for serial, state in unavailable:
                 device.addItem(f"{serial}  ({state})", None)
             if not ready:
