@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import io
 import re
 import sys
@@ -13,12 +12,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, QDate, QSettings, QThread, QTimer, QUrl, QObject, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QIcon
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog,
+    QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox,
-    QStackedWidget, QStyle, QTextEdit, QToolButton, QVBoxLayout, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QSpinBox, QStyle,
+    QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from gtmo import engine as _engine
@@ -61,13 +60,13 @@ class _OutputCapture(io.TextIOBase):
 
 
 class WorkflowWorker(QObject):
+    """Small adapter that runs the established engine off the Qt UI thread."""
+
     status = Signal(str, str)
     progress = Signal(str, int, int, str, float, float)
     log = Signal(str)
     finished = Signal(object)
     failed = Signal(str, str)
-
-    """Small adapter that runs the established engine off the Qt UI thread."""
 
     def __init__(self, request: WorkflowRequest, phase: str, plan=None):
         super().__init__()
@@ -587,6 +586,7 @@ class MainWindow(QMainWindow):
         thread.started.connect(worker.run)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._cleanup_worker)
         thread.start()
 
@@ -671,8 +671,13 @@ class MainWindow(QMainWindow):
 
     def _on_worker_failed(self, message: str, details: str):
         self._elapsed_timer.stop()
-        self._append_log(details)
-        QMessageBox.critical(self, "GTMO could not continue", message)
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Critical)
+        dialog.setWindowTitle("GTMO could not continue")
+        dialog.setText(message)
+        dialog.setDetailedText(details)
+        dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        dialog.exec()
         self._build_home()
 
     def _cleanup_worker(self):
