@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""GTMO — Google Takeout Media Organizer (v4.0).
+"""GTMO — Google Takeout Media Organizer.
 
 Unpacks Google Takeout ZIP archives (via 7-Zip or Python zipfile), generates a
 manifest (JSON, CSV entries table, and readable summary text), reads manifest.csv
 back in and builds a unified list.csv ledger with attention items floated to the
 top, flattens media into album folders with duplicate handling, resolves true
-capture dates from GPTK CSV / filename / JSON sidecars / embedded EXIF tags,
+capture dates from metadata.csv / filename / JSON sidecars / embedded EXIF tags,
 stamps metadata only when missing or differing, and syncs OS timestamps.
 
 Album names are derived dynamically from the Takeout archive path structure —
@@ -15,7 +15,7 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - Typed dataclasses for all data structures
 - Protocol-based tool abstraction (7-Zip, ExifTool)
 - Pipeline stages as focused functions with dependency injection
-- Parallel execution for hashing, EXIF read/write, date resolution
+- Parallel hashing, batched EXIF reads, persistent-process metadata writes
 - Structured logging with documented error codes
 - Safe ZIP extraction and run-scoped staging cleanup
 - Deterministic duplicate handling
@@ -28,6 +28,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import hashlib
+import io
 import json
 import os
 import re
@@ -41,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Callable, Optional, Protocol
 
 
 
@@ -67,23 +68,118 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.0.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.3.0"
 SUB = "Unpacks Takeout exports, flattens folders, stamps true dates, and cleans duplicates."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
 MNF_TXT = "manifest_summary.txt"
 LIST_CSV = "list.csv"
+METADATA_CSV_NAME = "metadata.csv"
+REPORT_DIR_NAME = "GTMO_Reports"
 DEFAULT_LOG_NAME = "log.txt"
+INDENT = "  "
+PROGRESS_LABEL_WIDTH = 30
+
+# ANSI terminal styling, restored from the original v2.14 interface.
+R, B, D = "\033[0m", "\033[1m", "\033[2m"
+C, G, Y, RD, W = "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[97m"
 
 PHOTO_EXTS = {
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
-    ".tif", ".tiff", ".bmp", ".dng", ".cr2", ".nef", ".arw",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
+    ".tif", ".tiff", ".bmp", ".dng", ".cr2", ".cr3", ".nef", ".nrw",
+    ".arw", ".orf", ".raf", ".rw2", ".pef", ".srw", ".3fr", ".ari",
+    ".bay", ".cap", ".dcs", ".dcr", ".drf", ".erf", ".fff", ".gpr",
+    ".iiq", ".k25", ".kdc", ".mef", ".mos", ".mrw", ".raw", ".rwl",
+    ".sr2", ".srf", ".x3f", ".jxl",
 }
 VIDEO_EXTS = {
-    ".mp4", ".mov", ".m4v", ".3gp", ".avi", ".mkv", ".webm", ".wmv",
+    ".mp4", ".mov", ".m4v", ".3gp", ".3g2", ".avi", ".mkv", ".webm",
+    ".wmv", ".mpg", ".mpeg", ".mts", ".m2ts", ".ts", ".vob", ".asf",
+    ".f4v", ".flv", ".mxf",
 }
 MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
+
+
+def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
+    """Print safely when the terminal encoding cannot represent a glyph."""
+    try:
+        print(text, end=end, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"), end=end, flush=flush)
+
+
+def msg(text: str, kind: str = "info") -> None:
+    """Colour-coded status line."""
+    icon, colour = {
+        "stage": ("▸", C), "success": ("✓", G), "warning": ("▲", Y),
+        "error": ("✕", RD), "info": ("•", D),
+    }.get(kind, ("•", D))
+    say(f"{INDENT}{colour}{icon}{R} {text}")
+
+
+def pbul(items: list[tuple[str, object]]) -> None:
+    """Print aligned key/value summary rows."""
+    if not items:
+        return
+    width = max(len(key) for key, _ in items)
+    for key, value in items:
+        say(f"{INDENT}{D}•{R} {key:<{width}} : {W}{value}{R}")
+
+
+def fdur(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+class Progress:
+    """Compact live progress bar with percent, count, ETA and elapsed time."""
+    def __init__(self, label: str, total: int):
+        self.label, self.total, self.current = label, max(0, int(total)), 0
+        self.started = time.monotonic()
+        self.last_draw = 0.0
+        self.finished = self.total == 0
+        self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) or os.name == "nt"
+        if self.total:
+            self.draw(force=True)
+
+    def draw(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_draw < 0.05 and self.current < self.total:
+            return
+        self.last_draw = now
+        pct = min(100.0, self.current / self.total * 100) if self.total else (100.0 if self.finished else 0.0)
+        elapsed = now - self.started
+        eta = fdur(elapsed / self.current * (self.total - self.current)) if 0 < self.current < self.total else ("0s" if self.finished else "--")
+        line = (f"{INDENT}{C}▸{R} {W}{self.label[:PROGRESS_LABEL_WIDTH]:<{PROGRESS_LABEL_WIDTH}}{R} "
+                f"{G}{pct:5.1f}%{R} {D}({self.current:,}/{self.total:,}){R}  "
+                f"{D}ETA{R} {Y}{eta:<6}{R} {D}{fdur(elapsed)}{R}")
+        if self.is_tty:
+            say("\r" + line + "\x1b[K", end="", flush=True)
+        elif force or self.current == self.total:
+            say(line, flush=True)
+
+    def step(self, amount: int = 1) -> None:
+        if self.total:
+            self.current = min(self.total, self.current + amount)
+            self.draw()
+
+    def done(self) -> None:
+        if not self.total:
+            return
+        self.current = self.total
+        self.finished = True
+        self.draw(force=True)
+        if self.is_tty:
+            say("", flush=True)
+
 
 class MediaType:
     PHOTO = "photo"
@@ -124,7 +220,7 @@ class ManifestEntry:
     album: Optional[str]        # detected album folder (derived from path)
     is_json: bool               # True if .json sidecar
 
-@dataclass(frozen=True)
+@dataclass
 class ListRow:
     item_id: int
     needs_attention: bool
@@ -146,7 +242,7 @@ class ListRow:
 @dataclass
 class MediaItem:
     """Mutable item tracked through pipeline."""
-    path: Path
+    path: Optional[Path]
     orig_path: Path
     rel_path: str
     name: str
@@ -173,7 +269,7 @@ class MediaItem:
 
     @property
     def norm_path(self) -> str:
-        return str(self.path.resolve()).lower()
+        return str(self.path.resolve()).lower() if self.path else ""
 
     @property
     def norm_orig_path(self) -> str:
@@ -198,7 +294,7 @@ class ManifestSummary:
 @dataclass
 class RunStats:
     zips: int = 0
-    takeouts: int = 0
+    source_media: int = 0  # media entries listed in the preflight manifest
     root_media: int = 0
     nested_media: int = 0
     jsons: int = 0
@@ -216,6 +312,45 @@ class RunStats:
     cleaned_jsons: int = 0  # JSON sidecars moved to ./json
     skipped: int = 0
     needs_attn: int = 0
+    metadata_csv_files: int = 0
+    metadata_csv_in_archives: int = 0
+    metadata_rows: int = 0
+    csv_matched: int = 0
+    csv_missing: int = 0
+    csv_ambiguous: int = 0
+    csv_dated: int = 0
+    output_media: int = 0
+    dated_output: int = 0
+    date_apply_failed: int = 0
+    metadata_written: int = 0
+    metadata_unchanged: int = 0
+
+@dataclass(frozen=True)
+class MetadataRecord:
+    source_file: str
+    row_number: int
+    name: str
+    size: Optional[int]
+    album: str
+    taken_dt: Optional[datetime]
+
+@dataclass
+class MetadataAccount:
+    record: MetadataRecord
+    item: Optional[MediaItem]
+    match_kind: str
+    status: str
+
+@dataclass
+class RunPlan:
+    manifest_summary: ManifestSummary
+    manifest_entries: list[ManifestEntry]
+    archives: list[Path]
+    archive_signatures: dict[str, tuple[int, int]]
+    list_rows: list[ListRow]
+    metadata_records: list[MetadataRecord]
+    metadata_csv_files: int
+    metadata_csv_in_archives: int
 
 @dataclass(frozen=True)
 class Config:
@@ -228,30 +363,34 @@ class Config:
     log_path: Optional[Path] = None
     dry_run: bool = False
     workers: int = field(default_factory=lambda: min(8, (os.cpu_count() or 4)))
-    chunk_size: int = 200
+    chunk_size: int = 500
     hash_chunk_mb: int = 1
     album_filter: Optional[str] = None
     move_json: bool = True
 
     @property
+    def report_dir(self) -> Path:
+        return self.target_dir / REPORT_DIR_NAME
+
+    @property
     def manifest_json(self) -> Path:
-        return self.target_dir / MNF_JSON
+        return self.report_dir / MNF_JSON
 
     @property
     def manifest_csv(self) -> Path:
-        return self.target_dir / MNF_CSV
+        return self.report_dir / MNF_CSV
 
     @property
     def manifest_txt(self) -> Path:
-        return self.target_dir / MNF_TXT
+        return self.report_dir / MNF_TXT
 
     @property
     def list_csv(self) -> Path:
-        return self.target_dir / LIST_CSV
+        return self.report_dir / LIST_CSV
 
     @property
     def default_log(self) -> Path:
-        return self.target_dir / DEFAULT_LOG_NAME
+        return self.report_dir / DEFAULT_LOG_NAME
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TOOL PROTOCOLS & IMPLEMENTATIONS
@@ -262,8 +401,10 @@ class SevenZip(Protocol):
     def extract(self, archive: Path, dest: Path) -> bool: ...
 
 class ExifTool(Protocol):
-    def read_dates(self, paths: list[Path]) -> dict[str, datetime]: ...
-    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool) -> set[str]: ...
+    def read_dates(self, paths: list[Path],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]: ...
+    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool,
+                    on_progress: Optional[Callable[[], None]] = None) -> set[str]: ...
 
 
 @dataclass
@@ -305,14 +446,14 @@ class SevenZipImpl:
 @dataclass
 class ExifToolImpl:
     exe: Path
-    chunk_size: int = 200
+    chunk_size: int = 500
     create_no_window: bool = True
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
         flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
         return subprocess.run(
-            [str(self.exe), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags
+            [str(self.exe), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", creationflags=flags
         )
 
     @staticmethod
@@ -331,57 +472,141 @@ class ExifToolImpl:
                 continue
         return None
 
-    def read_dates(self, paths: list[Path]) -> dict[str, datetime]:
+    def read_dates(self, paths: list[Path],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]:
+        """Read embedded dates in bounded batches; keys are normalized absolute paths."""
         result = {}
         if not paths:
             return result
         tags = ["DateTimeOriginal", "CreateDate", "MediaCreateDate", "TrackCreateDate"]
-        key_map = {str(p.resolve()).lower(): p for p in paths}
         for i in range(0, len(paths), self.chunk_size):
             chunk = paths[i:i + self.chunk_size]
-            proc = self._run(["-j", "-fast2", *[f"-{t}" for t in tags], *[str(p) for p in chunk]])
-            if not proc.stdout:
-                continue
             try:
-                rows = json.loads(proc.stdout)
-                for row in rows:
-                    src = row.get("SourceFile")
-                    if not src:
-                        continue
-                    key = src.lower()
-                    if key not in key_map:
-                        continue
-                    for tag in tags:
-                        if dt := self._parse_dt(row.get(tag)):
-                            result[key] = dt
-                            break
-            except json.JSONDecodeError:
-                continue
+                proc = self._run(["-j", "-fast2", *[f"-{tag}" for tag in tags], *[str(p) for p in chunk]])
+                if proc.stdout:
+                    try:
+                        for row in json.loads(proc.stdout):
+                            src = row.get("SourceFile")
+                            if not src:
+                                continue
+                            key = os.path.normcase(os.path.abspath(src)).casefold()
+                            for tag in tags:
+                                if dt := self._parse_dt(row.get(tag)):
+                                    result[key] = dt
+                                    break
+                    except (json.JSONDecodeError, TypeError, AttributeError):
+                        pass
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if on_progress:
+                    on_progress(len(chunk))
         return result
 
-    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool) -> set[str]:
+    @staticmethod
+    def _write_args(path: Path, dt: datetime, is_video: bool) -> list[str]:
+        stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
+        tags = (["CreateDate", "ModifyDate", "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate"]
+                if is_video else ["DateTimeOriginal", "CreateDate", "ModifyDate"])
+        return ["-q", "-m", "-overwrite_original", *[f"-{tag}={stamp}" for tag in tags],
+                "-echo3", "GTMO_STATUS=${status}", str(path)]
+
+    @staticmethod
+    def _path_key(path: Path) -> str:
+        return os.path.normcase(os.path.abspath(str(path))).casefold()
+
+    def _write_direct(self, items: list[tuple[Path, datetime]], is_video: bool,
+                      on_progress: Optional[Callable[[], None]] = None) -> set[str]:
+        """Compatibility fallback for older ExifTool builds or unusual paths."""
         failed = set()
-        if not items:
-            return failed
         for path, dt in items:
-            dt_str = dt.strftime("%Y:%m:%d %H:%M:%S")
-            if is_video:
-                args = [
-                    "-m", "-overwrite_original",
-                    f"-CreateDate={dt_str}", f"-ModifyDate={dt_str}",
-                    f"-MediaCreateDate={dt_str}", f"-MediaModifyDate={dt_str}",
-                    f"-TrackCreateDate={dt_str}", f"-TrackModifyDate={dt_str}",
-                    str(path),
-                ]
-            else:
-                args = [
-                    "-m", "-overwrite_original",
-                    f"-DateTimeOriginal={dt_str}", f"-CreateDate={dt_str}",
-                    f"-ModifyDate={dt_str}", str(path),
-                ]
-            proc = self._run(args)
-            if proc.returncode != 0:
-                failed.add(str(path.resolve()).lower())
+            args = self._write_args(path, dt, is_video)
+            # Direct argv is preferable for the rare POSIX filename containing a newline.
+            args = [arg for arg in args if arg not in ("-echo3", "GTMO_STATUS=${status}")]
+            try:
+                proc = self._run(args)
+                if proc.returncode != 0:
+                    failed.add(self._path_key(path))
+            except (OSError, subprocess.SubprocessError):
+                failed.add(self._path_key(path))
+            finally:
+                if on_progress:
+                    on_progress()
+        return failed
+
+    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool,
+                    on_progress: Optional[Callable[[], None]] = None) -> set[str]:
+        """Write dates through one persistent ExifTool process, with a safe direct fallback.
+
+        ExifTool startup is relatively expensive. -stay_open keeps one process alive while
+        per-file commands preserve precise failure accounting. UTF-8 arg input also protects
+        Windows filenames containing non-ASCII characters.
+        """
+        if not items:
+            return set()
+        if any("\n" in str(path) or "\r" in str(path) for path, _ in items):
+            return self._write_direct(items, is_video, on_progress)
+
+        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
+        failed: set[str] = set()
+        proc = None
+        fallback_at = len(items)
+        try:
+            proc = subprocess.Popen(
+                [str(self.exe), "-charset", "filename=UTF8", "-stay_open", "True", "-@", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=flags,
+            )
+            for index, (path, dt) in enumerate(items, 1):
+                try:
+                    command = self._write_args(path, dt, is_video)
+                    proc.stdin.write("\n".join(command) + f"\n-execute{index}\n")
+                    proc.stdin.flush()
+                    status, ready = None, False
+                    while True:
+                        line = proc.stdout.readline()
+                        if line == "":
+                            fallback_at = index - 1
+                            break
+                        if match := re.search(r"GTMO_STATUS=(-?\d+)", line):
+                            status = int(match.group(1))
+                        if line.strip() == f"{{ready{index}}}":
+                            ready = True
+                            break
+                    if not ready:
+                        break
+                    if status is None or status != 0:
+                        failed.add(self._path_key(path))
+                    if on_progress:
+                        on_progress()
+                except (OSError, ValueError, AttributeError):
+                    fallback_at = index - 1
+                    break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            fallback_at = 0
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None and proc.stdin:
+                        proc.stdin.write("-stay_open\nFalse\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    proc.wait(timeout=15)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        proc.kill()
+                        proc.wait()
+                finally:
+                    for stream in (proc.stdin, proc.stdout):
+                        if stream and not stream.closed:
+                            stream.close()
+
+        if fallback_at < len(items):
+            failed.update(self._write_direct(items[fallback_at:], is_video, on_progress))
         return failed
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -585,7 +810,9 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                         "archive_bytes": entry.stat().st_size,
                         "file_count": len(blocks), "uncompressed_bytes": sum(sizes),
                     })
+                    pb = Progress(f"Manifest {entry.name[:16]}", len(blocks))
                     for b in blocks:
+                        pb.step()
                         safe = safe_member_path(b["Path"])
                         if safe is None:
                             continue
@@ -600,9 +827,10 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                             size=sz, modified=b.get("Modified"), crc=b.get("CRC"),
                             album=album, is_json=(ext == ".json"),
                         ))
+                    pb.done()
                     used_7z = True
                 except Exception as e:
-                    print(f"  7z manifest fallback for {entry.name}: {e}")
+                    msg(f"7-Zip manifest fallback for {entry.name}: {e}", "warning")
 
             if not used_7z:
                 try:
@@ -613,7 +841,9 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                             "archive_bytes": entry.stat().st_size,
                             "file_count": len(infos), "uncompressed_bytes": sum(inf.file_size for inf in infos),
                         })
+                        pb = Progress(f"Manifest {entry.name[:16]}", len(infos))
                         for inf in infos:
+                            pb.step()
                             safe = safe_member_path(inf.filename)
                             if safe is None:
                                 continue
@@ -629,28 +859,32 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                                          f"{inf.date_time[3]:02d}:{inf.date_time[4]:02d}:{inf.date_time[5]:02d}",
                                 crc=f"{inf.CRC:08X}", album=album, is_json=(ext == ".json"),
                             ))
+                        pb.done()
                 except Exception as e:
                     archive_stats.append({"archive": entry.name, "error": str(e)})
 
         elif entry.is_dir():
             low = entry.name.lower()
             if not low.startswith("_stage_") and (low == "takeout" or low.startswith("takeout-")):
-                for dp, _, fs in walk(entry):
-                    for fn in fs:
-                        fp = dp / fn
-                        rel = fp.relative_to(config.target_dir).as_posix()
-                        ext = Path(fn).suffix.lower()
-                        st = fp.stat()
-                        mod_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                        album = detect_album(config.target_dir, fp)
-                        entries.append(ManifestEntry(
-                            src="folder", archive=entry.name, path=rel, name=fn, ext=ext,
-                            size=st.st_size, modified=mod_str, crc=None,
-                            album=album, is_json=(ext == ".json"),
-                        ))
+                folder_files = [(dp, fn) for dp, _, fs in walk(entry) for fn in fs]
+                pb = Progress(f"Manifest {entry.name[:16]}", len(folder_files))
+                for dp, fn in folder_files:
+                    pb.step()
+                    fp = dp / fn
+                    rel = fp.relative_to(config.target_dir).as_posix()
+                    ext = Path(fn).suffix.lower()
+                    st = fp.stat()
+                    mod_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    album = detect_album(config.target_dir, fp)
+                    entries.append(ManifestEntry(
+                        src="folder", archive=entry.name, path=rel, name=fn, ext=ext,
+                        size=st.st_size, modified=mod_str, crc=None,
+                        album=album, is_json=(ext == ".json"),
+                    ))
+                pb.done()
 
     ext_c = Counter(e.ext or "<none>" for e in entries)
-    alb_m = Counter(e.album or "<ROOT>" for e in entries if not e.is_json)
+    alb_m = Counter(e.album or "<ROOT>" for e in entries if e.ext.casefold() in MEDIA_EXTS)
     alb_j = Counter(e.album or "<ROOT>" for e in entries if e.is_json)
     j_pat = Counter()
     cols = defaultdict(list)
@@ -667,7 +901,7 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
             elif low.endswith(".json"):
                 parts = e.name.split(".")
                 j_pat[("." + ".".join(parts[-2:]) if len(parts) >= 3 else ".json").lower()] += 1
-        else:
+        elif e.ext.casefold() in MEDIA_EXTS:
             if len(m_ex) < 40:
                 m_ex.append(e.path)
 
@@ -677,7 +911,7 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
         target_dir=config.target_dir.resolve(),
         archives=archive_stats,
         total_entries=len(entries),
-        total_media=sum(1 for e in entries if not e.is_json),
+        total_media=sum(1 for e in entries if e.ext.casefold() in MEDIA_EXTS),
         total_json=sum(1 for e in entries if e.is_json),
         extensions=dict(ext_c.most_common()),
         json_patterns=dict(j_pat.most_common()),
@@ -692,8 +926,11 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
 
 
 def write_manifest_files(config: Config, summary: ManifestSummary, entries: list[ManifestEntry]) -> None:
+    config.report_dir.mkdir(parents=True, exist_ok=True)
     with config.manifest_json.open("w", encoding="utf-8") as f:
         json.dump({
+            "application": APP,
+            "version": VER,
             "summary": summary.__dict__,
             "entries": [e.__dict__ for e in entries],
         }, f, indent=2, ensure_ascii=False, default=str)
@@ -710,6 +947,7 @@ def write_manifest_files(config: Config, summary: ManifestSummary, entries: list
             })
 
     lines = [
+        f"{APP} {VER}",
         f"Target: {summary.target_dir}",
         f"Entries: {summary.total_entries:,} | Media: {summary.total_media:,} | "
         f"JSON: {summary.total_json:,} | Repeated: {summary.repeated_filename_count:,}",
@@ -762,54 +1000,130 @@ def read_manifest_csv(path: Path) -> list[ManifestEntry]:
     return rows
 
 
-# ----- Stage 2: GPTK CSV Index -----
+# ----- Stage 2: metadata.csv Index -----
 
-def load_csv_index(config: Config, extra_roots: list[Path] = None) -> tuple[dict[str, list[tuple[datetime, Optional[int], str]]], int]:
-    by_name = defaultdict(list)
-    csv_files = []
+def _csv_value(row: dict, *names: str) -> str:
+    """Get a CSV value case-insensitively, tolerating spaces/underscores."""
+    normalized = {re.sub(r"[^a-z0-9]", "", str(k).casefold()): v for k, v in row.items()}
+    for name in names:
+        key = re.sub(r"[^a-z0-9]", "", name.casefold())
+        value = normalized.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def find_metadata_csvs(config: Config, extra_roots: Optional[list[Path]] = None) -> list[Path]:
+    """Find the canonical metadata.csv (and numbered/variant copies) safely."""
     roots = [config.target_dir] + (extra_roots or [])
-    seen_roots = set()
-    seen_files = set()
-
-    for r in roots:
-        rk = str(r.resolve()).lower()
-        if not rk or rk in seen_roots or not r.exists():
+    seen_roots, seen_files, found = set(), set(), []
+    for root in roots:
+        if not root.exists():
             continue
-        seen_roots.add(rk)
-        for dp, _, fs in walk(r):
-            for fn in fs:
-                low = fn.lower()
-                if low in ("manifest.csv", "list.csv"):
+        root_key = str(root.resolve()).casefold()
+        if root_key in seen_roots:
+            continue
+        seen_roots.add(root_key)
+        for dp, dirs, files in walk(root):
+            dirs[:] = [d for d in dirs if d.casefold() not in
+                       ("gtmo_reports", "json", "duplicates") and
+                       (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
+            for filename in files:
+                low = filename.casefold()
+                # Canonical name is metadata.csv; retain support for Windows copies
+                # such as metadata (1).csv and tool-generated metadata_*.csv.
+                if not (low == METADATA_CSV_NAME or
+                        (low.startswith("metadata") and low.endswith(".csv"))):
                     continue
-                if low == "metadata.csv" or (low.endswith(".csv") and "metadata" in low):
-                    fp = dp / fn
-                    fk = str(fp.resolve()).lower()
-                    if fk not in seen_files:
-                        seen_files.add(fk)
-                        csv_files.append(fp)
+                path = dp / filename
+                key = str(path.resolve()).casefold()
+                if key not in seen_files:
+                    seen_files.add(key)
+                    found.append(path)
+    return sorted(found, key=lambda path: str(path).casefold())
 
-    total_rows = 0
-    for cp in sorted(csv_files):
+
+def parse_metadata_stream(stream, source_file: str) -> list[MetadataRecord]:
+    """Parse metadata.csv media rows without discarding rows that lack dates."""
+    records = []
+    for row_no, row in enumerate(csv.DictReader(stream), 2):
+        filename = _csv_value(row, "fileName", "filename", "name")
+        normalized_name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        ext = Path(normalized_name).suffix.casefold()
+        if not normalized_name or not ext or ext in {".json", ".csv", ".txt", ".html", ".xml"}:
+            continue
+        # metadata.csv is the authoritative media inventory; retain uncommon
+        # camera/video formats even when they are not in the default extension set.
+        MEDIA_EXTS.add(ext)
+        raw_date = _csv_value(row, "takenAt", "photoTakenTime", "creationTime", "dateTaken")
+        offset = _csv_value(row, "timezoneOffsetMs", "timeZoneOffsetMs")
+        taken_dt = parse_taken_dt(raw_date, offset) if raw_date else None
+        size_raw = _csv_value(row, "sizeBytes", "size", "fileSize")
         try:
-            with cp.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
-                for row in csv.DictReader(f):
-                    fn = (row.get("fileName") or row.get("filename") or row.get("name") or "").strip()
-                    taken_raw = (
-                        row.get("takenAt") or row.get("photoTakenTime") or row.get("creationTime") or ""
-                    ).strip()
-                    if not fn or not taken_raw:
-                        continue
-                    dt = parse_taken_dt(taken_raw, row.get("timezoneOffsetMs"))
-                    if dt is None:
-                        continue
-                    sz_raw = (row.get("sizeBytes") or row.get("size") or "").strip()
-                    sz = int(sz_raw) if sz_raw.isdigit() else None
-                    by_name[fn.lower()].append((dt, sz, row.get("sourceAlbumTitle") or row.get("albumTitle") or ""))
-                    total_rows += 1
-        except Exception as e:
-            print(f"  CSV read warning ({cp.name}): {e}")
+            size = int(float(size_raw)) if size_raw else None
+        except (TypeError, ValueError, OverflowError):
+            size = None
+        album = _csv_value(row, "sourceAlbumTitle", "albumTitle", "album")
+        records.append(MetadataRecord(source_file, row_no, normalized_name, size, album, taken_dt))
+    return records
 
-    return by_name, total_rows
+
+def load_metadata_records(
+    config: Config, extra_roots: Optional[list[Path]] = None
+) -> tuple[list[MetadataRecord], list[Path]]:
+    """Read physical metadata.csv files from the target and selected extra roots."""
+    records: list[MetadataRecord] = []
+    csv_files = find_metadata_csvs(config, extra_roots)
+    for csv_path in csv_files:
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
+                try:
+                    source = csv_path.relative_to(config.target_dir).as_posix()
+                except ValueError:
+                    source = str(csv_path)
+                records.extend(parse_metadata_stream(stream, source))
+        except (OSError, csv.Error, UnicodeError) as exc:
+            msg(f"metadata.csv read warning ({csv_path.name}): {exc}", "warning")
+    return records, csv_files
+
+
+def load_archived_metadata_records(archives: list[Path]) -> tuple[list[MetadataRecord], int]:
+    """Read metadata.csv members directly from ZIPs during preflight, without extracting."""
+    records, count = [], 0
+    for archive in archives:
+        try:
+            with zipfile.ZipFile(archive, "r") as zf:
+                members = [member for member in zf.infolist() if not member.is_dir()
+                           and member.filename.replace("\\", "/").rsplit("/", 1)[-1].casefold().startswith("metadata")
+                           and member.filename.casefold().endswith(".csv")
+                           and safe_member_path(member.filename) is not None]
+                for member in members:
+                    try:
+                        with zf.open(member, "r") as binary:
+                            with io.TextIOWrapper(binary, encoding="utf-8-sig", errors="replace", newline="") as stream:
+                                source = f"{archive.name}!/{member.filename}"
+                                records.extend(parse_metadata_stream(stream, source))
+                                count += 1
+                    except (OSError, csv.Error, UnicodeError, RuntimeError) as exc:
+                        msg(f"metadata.csv read warning ({archive.name} :: {member.filename}): {exc}", "warning")
+        except (OSError, zipfile.BadZipFile) as exc:
+            msg(f"Cannot read metadata.csv members in {archive.name}: {exc}", "warning")
+    return records, count
+
+
+def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[datetime, Optional[int], str]]], int]:
+    by_name = defaultdict(list)
+    dated_rows = 0
+    for record in records:
+        if record.taken_dt:
+            by_name[record.name.casefold()].append((record.taken_dt, record.size, record.album))
+            dated_rows += 1
+    return by_name, dated_rows
+
+
+def load_csv_index(config: Config, extra_roots: Optional[list[Path]] = None) -> tuple[dict[str, list[tuple[datetime, Optional[int], str]]], int]:
+    records, _ = load_metadata_records(config, extra_roots)
+    return index_metadata_records(records)
 
 
 def lookup_csv_date(
@@ -818,30 +1132,27 @@ def lookup_csv_date(
     size: Optional[int] = None,
     album: Optional[str] = None,
 ) -> Optional[datetime]:
-    """Best-effort timestamp lookup from CSV index: exact size → album → closest size → first."""
-    if not csv_map or not name:
-        return None
-    candidates = csv_map.get(name.lower())
+    """Prefer exact album+size; avoid guessing among ambiguous same-name rows."""
+    candidates = csv_map.get((name or "").casefold())
     if not candidates:
         return None
-    if size is not None:
-        exact = [dt for dt, c_sz, _ in candidates if c_sz == size]
+    norm = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    album_key = norm(album or "")
+    album_matches = [(dt, c_size, c_album) for dt, c_size, c_album in candidates
+                     if album_key and norm(c_album) == album_key]
+    if album_matches:
+        exact = [dt for dt, c_size, _ in album_matches if size is not None and c_size == size]
         if exact:
             return exact[0]
-    if album:
-        alb_low = album.lower()
-        alb_matches = [(dt, c_sz) for dt, c_sz, alb in candidates if alb and alb.lower() == alb_low]
-        if alb_matches:
-            if size is not None:
-                with_sz = [(abs(c_sz - size), dt) for dt, c_sz in alb_matches if c_sz is not None]
-                if with_sz:
-                    return min(with_sz, key=lambda x: x[0])[1]
-            return alb_matches[0][0]
-    if size is not None:
-        with_sz = [(abs(c_sz - size), dt) for dt, c_sz, _ in candidates if c_sz is not None]
-        if with_sz:
-            return min(with_sz, key=lambda x: x[0])[1]
-    return candidates[0][0]
+        if len(album_matches) == 1 and (size is None or album_matches[0][1] is None):
+            return album_matches[0][0]
+        return None
+    exact_size = [dt for dt, c_size, _ in candidates if size is not None and c_size == size]
+    if len(exact_size) == 1:
+        return exact_size[0]
+    if not album_key and len(candidates) == 1:
+        return candidates[0][0]
+    return None
 
 
 # ----- Stage 3: Extract -----
@@ -850,6 +1161,14 @@ def extract_archives(config: Config, sevenzip: Optional[SevenZip], archives: lis
     """Safely extract selected ZIP members into run-owned staging folders."""
     staging_dirs = []
     album_filter = config.album_filter.strip().casefold() if config.album_filter else None
+    total_members = 0
+    for archive in archives:
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                total_members += sum(not member.is_dir() for member in zf.infolist())
+        except (OSError, zipfile.BadZipFile):
+            pass
+    pb = Progress("Extracting archives", total_members)
     for idx, archive in enumerate(archives):
         tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:60]
         stage = config.target_dir / f"_stage_{tag}_{os.getpid()}_{idx}"
@@ -858,10 +1177,12 @@ def extract_archives(config: Config, sevenzip: Optional[SevenZip], archives: lis
         try:
             with zipfile.ZipFile(archive) as zf:
                 for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    pb.step()
                     rel = safe_member_path(member.filename)
-                    if member.is_dir() or rel is None:
-                        if not member.is_dir() and rel is None:
-                            print(f"  Skipping unsafe ZIP path: {archive.name} :: {member.filename}")
+                    if rel is None:
+                        msg(f"Skipping unsafe ZIP path: {archive.name} :: {member.filename}", "warning")
                         continue
                     if album_filter:
                         parts = rel.parts
@@ -878,7 +1199,8 @@ def extract_archives(config: Config, sevenzip: Optional[SevenZip], archives: lis
                     with zf.open(member) as src, dest.open("xb") as out:
                         shutil.copyfileobj(src, out, 1024 * 1024)
         except Exception as exc:
-            print(f"  Extraction warning ({archive.name}): {exc}")
+            msg(f"Extraction warning ({archive.name}): {exc}", "warning")
+    pb.done()
     return staging_dirs
 
 
@@ -890,43 +1212,45 @@ def cleanup_staging(config: Config, staging_dirs: list[Path]) -> None:
             if resolved.parent == root and stage.name.startswith("_stage_"):
                 shutil.rmtree(stage, ignore_errors=True)
         except OSError as exc:
-            print(f"  Staging cleanup warning ({stage.name}): {exc}")
+            msg(f"Staging cleanup warning ({stage.name}): {exc}", "warning")
 
 
 # ----- Stage 4: Discover Media & Hash -----
 
 def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaItem], int]:
-    items = []
-    json_count = 0
-    target_norm = str(config.target_dir.resolve()).lower()
-    album_filter = config.album_filter.strip().lower() if config.album_filter else None
+    items, json_count = [], 0
+    album_filter = config.album_filter.strip().casefold() if config.album_filter else None
+    seen_paths = set()
     for root in scan_roots:
-        for dp, dirs, fs in walk(root):
-            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json")]
-            for fn in fs:
-                ext = Path(fn).suffix.lower()
+        for dp, dirs, files in walk(root):
+            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json", "gtmo_reports") and
+                       (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
+            for filename in files:
+                ext = Path(filename).suffix.casefold()
+                fp = dp / filename
                 if ext == ".json":
                     json_count += 1
                     continue
                 if ext not in MEDIA_EXTS:
                     continue
-                fp = dp / fn
+                key = str(fp.resolve()).casefold()
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
                 try:
-                    sz = fp.stat().st_size
+                    size = fp.stat().st_size
                 except OSError:
-                    sz = None
+                    size = None
                 try:
                     rel = fp.relative_to(config.target_dir).as_posix()
                 except ValueError:
-                    rel = fn
+                    rel = filename
                 album = detect_album(config.target_dir, fp)
                 if album_filter and (album or "").strip().casefold() != album_filter:
                     continue
-                item = MediaItem(
-                    path=fp, orig_path=fp, rel_path=rel, name=fn,
-                    stem=Path(fn).stem, ext=ext, album=album, size=sz,
-                )
-                items.append(item)
+                items.append(MediaItem(path=fp, orig_path=fp, rel_path=rel, name=filename,
+                                       stem=Path(filename).stem, ext=ext, album=album, size=size))
+    items.sort(key=lambda item: str(item.orig_path).casefold())
     return items, json_count
 
 
@@ -946,8 +1270,15 @@ def hash_same_size(items: list[MediaItem], workers: int, chunk_mb: int) -> dict[
             for block in iter(lambda: stream.read(max(1, chunk_mb) * 1024 * 1024), b""):
                 h.update(block)
         return h.hexdigest()
+    pb = Progress("Hashing same-size files", len(candidates))
+    results = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        results = list(pool.map(lambda item: (item, digest(item.path)), candidates))
+        futures = {pool.submit(digest, item.path): item for item in candidates}
+        for future in as_completed(futures):
+            results.append((futures[future], future.result()))
+            pb.step()
+    pb.done()
+    results.sort(key=lambda pair: str(pair[0].path).casefold())
     first = {}
     for item, value in results:
         item.sha256 = value
@@ -974,7 +1305,8 @@ class JSONIndex:
                 continue
             seen.add(rk)
             for dp, dirs, fs in walk(r):
-                dirs[:] = [d for d in dirs if d.casefold() != "json" and d.casefold() != "duplicates"]
+                dirs[:] = [d for d in dirs if d.casefold() not in ("json", "duplicates", "gtmo_reports") and
+                           (dp.resolve() != target_dir.resolve() or not d.casefold().startswith("_stage_"))]
                 dp_norm = str(dp.resolve()).lower()
                 album = (detect_album(target_dir, dp) or "").lower()
                 for fn in fs:
@@ -1021,7 +1353,9 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
     """
     kept = dups_dir = dups_del = renamed = 0
     nested = [it for it in items if str(it.path.parent.resolve()).lower() != str(config.target_dir.resolve()).lower()]
+    pb = Progress("Flattening nested media", len(nested))
     for it in nested:
+        pb.step()
         if not it.path.exists():
             it.flattened_ok = False
             it.error_code = ERR_FLATTEN
@@ -1035,12 +1369,17 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
                 try:
                     it.path.unlink()
                     dups_del += 1
-                    it.path = Path("")
+                    it.path = None
                     continue
                 except Exception:
                     it.flattened_ok = False
                     it.error_code = ERR_FLATTEN
                     continue
+        # Already in its final album folder: do not move it onto itself or
+        # manufacture a needless _1 collision name.
+        if it.path and it.path.exists() and it.path.parent.resolve() == dest_folder.resolve():
+            kept += 1
+            continue
         dest_path = unique_dest(dest_folder, it.name)
         if dest_path.name != it.name:
             renamed += 1
@@ -1058,7 +1397,7 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
     # Prune empty folders (except target root and staging dirs)
     for dp, _, _ in walk(config.target_dir, topdown=False):
         dp_norm = str(dp.resolve()).lower()
-        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() == "json":
+        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() in ("json", "gtmo_reports"):
             continue
         if any(dp_norm.startswith(str(s.resolve()).lower()) for s in config.target_dir.glob("_stage_*")):
             continue
@@ -1067,6 +1406,7 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
                 dp.rmdir()
         except OSError:
             pass
+    pb.done()
     return kept, dups_dir, dups_del, renamed
 
 
@@ -1076,75 +1416,83 @@ def resolve_dates(
     items: list[MediaItem],
     csv_map: dict,
     json_index: JSONIndex,
-    exiftool: Optional[ExifTool],
+    embedded_dates: dict[str, datetime],
 ) -> tuple[int, int, int, int, int]:
-    """Resolve capture dates in priority order: CSV → filename → JSON → EXIF.
-
-    Returns (from_csv, from_fn, from_json, from_exif, unresolved).
-    """
+    """Resolve dates in priority order: metadata.csv → filename → JSON → embedded tags."""
     from_csv = from_fn = from_json = from_exif = unresolved = 0
     need_json = []
-    need_exif = []
 
+    pb = Progress("Checking metadata.csv + names", len(items))
     for it in items:
-        dt = lookup_csv_date(csv_map, it.name, it.size, it.album)
-        if dt:
-            it.capture_dt = dt
-            it.date_source = DateSource.CSV
+        pb.step()
+        if dt := lookup_csv_date(csv_map, it.name, it.size, it.album):
+            it.capture_dt, it.date_source = dt, DateSource.CSV
             from_csv += 1
-            continue
-        dt = extract_filename_date(it.name)
-        if dt:
-            it.capture_dt = dt
-            it.date_source = DateSource.FILENAME
+        elif dt := extract_filename_date(it.name):
+            it.capture_dt, it.date_source = dt, DateSource.FILENAME
             from_fn += 1
-            continue
-        need_json.append(it)
+        else:
+            need_json.append(it)
+    pb.done()
 
+    pb = Progress("Reading JSON timestamps", len(need_json))
+    need_exif = []
     for it in need_json:
+        pb.step()
         jp = json_index.find(it.path, it.album, it.orig_path)
         it.sidecar_path = jp
-        dt = read_json_date(jp) if jp else None
-        if dt:
-            it.capture_dt = dt
-            it.date_source = DateSource.JSON
+        if dt := (read_json_date(jp) if jp else None):
+            it.capture_dt, it.date_source = dt, DateSource.JSON
             from_json += 1
         else:
             need_exif.append(it)
+    pb.done()
 
-    if need_exif and exiftool:
-        paths = [it.path for it in need_exif]
-        exif_map = exiftool.read_dates(paths)
-        for it in need_exif:
-            dt = exif_map.get(str(it.path.resolve()).lower())
-            if dt:
-                it.capture_dt = dt
-                it.date_source = DateSource.EXIF
-                from_exif += 1
-            else:
-                unresolved += 1
-                if it.error_code == 0:
-                    it.error_code = ERR_NO_DATE
-    else:
-        for it in need_exif:
+    pb = Progress("Using embedded capture dates", len(need_exif))
+    for it in need_exif:
+        pb.step()
+        dt = embedded_dates.get(it.norm_path)
+        if dt:
+            it.capture_dt, it.date_source = dt, DateSource.EXIF
+            from_exif += 1
+        else:
             unresolved += 1
             if it.error_code == 0:
                 it.error_code = ERR_NO_DATE
-
+    pb.done()
     return from_csv, from_fn, from_json, from_exif, unresolved
 
 
 # ----- Stage 8: Stamp & Sync -----
 
-def write_metadata(items: list[MediaItem], exiftool: ExifTool, write_video: bool) -> set[str]:
-    """Write resolved dates to media files via ExifTool. Returns set of failed normalized paths."""
-    photos = [(it.path, it.capture_dt) for it in items
-              if it.capture_dt and it.media_type == MediaType.PHOTO]
-    videos = [(it.path, it.capture_dt) for it in items
-              if it.capture_dt and it.media_type == MediaType.VIDEO and write_video]
-    failed_p = exiftool.write_dates(photos, is_video=False)
-    failed_v = exiftool.write_dates(videos, is_video=True) if write_video else set()
-    return failed_p | failed_v
+def write_metadata(
+    items: list[MediaItem],
+    exiftool: ExifTool,
+    write_video: bool,
+    embedded_dates: dict[str, datetime],
+) -> tuple[set[str], int, int]:
+    """Write only changed metadata; reuse the date scan performed by resolve_dates."""
+    candidates = [it for it in items if it.capture_dt and
+                  (it.media_type == MediaType.PHOTO or (it.media_type == MediaType.VIDEO and write_video))]
+    pending_photos, pending_videos = [], []
+    unchanged = 0
+    pb = Progress("Checking existing dates", len(candidates))
+    for item in candidates:
+        existing = embedded_dates.get(item.norm_path)
+        if existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+            unchanged += 1
+            pb.step()
+            continue
+        pair = (item.path, item.capture_dt)
+        (pending_videos if item.media_type == MediaType.VIDEO else pending_photos).append(pair)
+    pb.done()
+
+    total_pending = len(pending_photos) + len(pending_videos)
+    pb = Progress("Writing embedded metadata", total_pending)
+    failed = exiftool.write_dates(pending_photos, is_video=False, on_progress=pb.step)
+    failed.update(exiftool.write_dates(pending_videos, is_video=True, on_progress=pb.step))
+    pb.done()
+    return failed, total_pending - len(failed), unchanged
 
 
 def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
@@ -1152,7 +1500,9 @@ def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_ind
     """Sync OS dates; archive matching JSON sidecars only after successful sync."""
     synced = moved = 0
     json_dir = target_dir / "json"
+    pb = Progress("Syncing OS dates and JSONs", len(resolved))
     for item in resolved:
+        pb.step()
         if not item.capture_dt or not item.path.exists():
             continue
         key = str(item.path.resolve()).casefold()
@@ -1174,7 +1524,8 @@ def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_ind
                     shutil.move(str(sidecar), str(dest))
                     moved += 1
                 except OSError as exc:
-                    print(f"  JSON move warning ({sidecar.name}): {exc}")
+                    msg(f"JSON move warning ({sidecar.name}): {exc}", "warning")
+    pb.done()
     return synced, moved
 
 
@@ -1187,7 +1538,9 @@ def build_list_rows(manifest_rows: list[ManifestEntry], csv_map: dict, album_fil
     if norm_filter:
         media = [r for r in media if (r.album or "").strip().lower() == norm_filter]
     rows = []
+    pb = Progress("Building work list", len(media))
     for idx, m in enumerate(media, 1):
+        pb.step()
         name = m.name or ""
         ext = (m.ext or "").lower()
         album = m.album or "Unsorted"
@@ -1223,11 +1576,13 @@ def build_list_rows(manifest_rows: list[ManifestEntry], csv_map: dict, album_fil
             name=name, ext=ext, album=album, archive=archive, rel_path=rel_path,
             size=sz, crc=crc, notes=";".join(notes),
         ))
+    pb.done()
     rows.sort(key=lambda r: (0 if r.needs_attention else 1, r.item_id))
     return rows
 
 
 def write_list_csv(config: Config, rows: list[ListRow]) -> None:
+    config.report_dir.mkdir(parents=True, exist_ok=True)
     with config.list_csv.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "item_id", "needs_attention", "status", "date_source", "target_date",
@@ -1277,7 +1632,7 @@ def update_list_csv(config: Config, items: list[MediaItem], rows: list[ListRow])
                 r.needs_attention = True
             elif not it.path:
                 r.status = "dup_removed"
-            elif it.is_duplicate and DuplicateMode.DUPLICATES_FOLDER:
+            elif it.is_duplicate and config.duplicate_mode == DuplicateMode.DUPLICATES_FOLDER:
                 r.status = "dup_folder"
             else:
                 r.status = "done"
@@ -1294,7 +1649,7 @@ def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: st
     logged = [it for it in items if it.error_code != 0]
     home = Path.home()
     lines = [
-        f"ts={datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} | mode={label} | "
+        f"ts={datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} | app={APP} {VER} | mode={label} | "
         f"dir={config.target_dir} | skipped={stats.skipped} | logged={len(logged)}",
         "key: 1=no date | 4=flatten err | 5=sync err (dup mode 2 moves dups to Duplicates\\)",
     ]
@@ -1309,142 +1664,328 @@ def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: st
 
 
 def print_summary(config: Config, stats: RunStats, label: str) -> None:
-    print(f"\n  ▸ Summary ({label}):")
-    for k, v in [
-        ("Target folder", str(config.target_dir)),
-        ("ZIP archives", f"{stats.zips:,}"),
-        ("Takeout folders", f"{stats.takeouts:,}"),
-        ("Root media", f"{stats.root_media:,}"),
-        ("Nested media", f"{stats.nested_media:,}"),
-        ("JSON sidecars", f"{stats.jsons:,}"),
-        ("Flattened & kept", f"{stats.kept:,}"),
-        ("Duplicates in folder", f"{stats.dups_dir:,}"),
-        ("Duplicates removed", f"{stats.dups_del:,}"),
-        ("Renamed collisions", f"{stats.renamed:,}"),
-        ("Empty folders pruned", f"{stats.pruned:,}"),
-        ("From GPTK CSV", f"{stats.from_csv:,}"),
-        ("From filename", f"{stats.from_fn:,}"),
-        ("From JSON", f"{stats.from_json:,}"),
-        ("From embedded tags", f"{stats.from_exif:,}"),
-        ("Unresolved", f"{stats.unresolved:,}"),
-        ("Synced OS dates", f"{stats.synced:,}"),
-        ("Cleaned JSONs", f"{stats.cleaned_jsons:,}"),
-        ("Skipped", f"{stats.skipped:,}"),
-        ("Work list CSV", str(config.list_csv)),
+    is_preview = label.startswith("DRY")
+    say(f"\n{INDENT}{C}{B}Summary ({label}):{R}")
+    if is_preview:
+        say(f"{INDENT}{D}Preflight lists ZIP contents without extracting them; metadata.csv files inside ZIPs are read during LIVE.{R}")
+        pbul([
+            ("Target folder", str(config.target_dir)),
+            ("Takeout ZIP archives", f"{stats.zips:,}"),
+            ("Media entries in ZIPs/folders", f"{stats.source_media:,}"),
+            ("metadata.csv files found outside ZIPs", f"{stats.metadata_csv_files:,}"),
+            ("metadata.csv files inside ZIPs", f"{stats.metadata_csv_in_archives:,}"),
+            ("metadata.csv media rows read now", f"{stats.metadata_rows:,}"),
+            ("Dates identified from metadata.csv", f"{stats.from_csv:,}"),
+            ("Dates identified from filenames", f"{stats.from_fn:,}"),
+            ("Further date checks during LIVE", f"{stats.unresolved:,}"),
+            ("Reports folder", str(config.report_dir)),
+        ])
+        return
+
+    say(f"{INDENT}{G}{B}OUTPUT FILE CHECK{R} {D}(compare the dated count with your Google Photos album){R}")
+    pbul([
+        ("Media files present in output", f"{stats.output_media:,}"),
+        ("GOOGLE PHOTOS COMPARISON COUNT", f"{stats.dated_output:,} files successfully dated"),
+        ("Date unresolved or not applied", f"{stats.date_apply_failed:,}"),
+    ])
+    say(f"\n{INDENT}{C}{B}GPTK metadata.csv ACCOUNTING{R}")
+    pbul([
+        ("Media rows in metadata.csv", f"{stats.metadata_rows:,}"),
+        ("Rows matched to output files", f"{stats.csv_matched:,}"),
+        ("Matched rows successfully dated", f"{stats.csv_dated:,}"),
+        ("Matched rows without an applied date", f"{stats.csv_matched - stats.csv_dated:,}"),
+        ("Rows missing from output", f"{stats.csv_missing:,}"),
+        ("Ambiguous matches", f"{stats.csv_ambiguous:,}"),
+    ])
+    say(f"\n{INDENT}{D}Date sources: metadata.csv {stats.from_csv:,} | filename {stats.from_fn:,} | "
+        f"JSON {stats.from_json:,} | embedded tags {stats.from_exif:,}{R}")
+    pbul([
+        ("Embedded metadata written", f"{stats.metadata_written:,}"),
+        ("Already-correct dates left untouched", f"{stats.metadata_unchanged:,}"),
+        ("JSON sidecars moved", f"{stats.cleaned_jsons:,}"),
         ("Skip log", str(config.log_path) if config.log_mode != "none" else "disabled"),
-    ]:
-        print(f"    • {k:<22}: {v}")
+        ("Reports and accounting CSV", str(config.report_dir)),
+    ])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # ORCHESTRATION
 # ═══════════════════════════════════════════════════════════════════════════
 
-def discover_sources(target_dir: Path) -> tuple[list[Path], list[Path]]:
-    zips, takeouts = [], []
-    for entry in sorted(target_dir.iterdir(), key=lambda x: x.name.lower()):
-        if entry.is_file() and entry.suffix.lower() == ".zip":
-            zips.append(entry)
-        elif entry.is_dir():
-            low = entry.name.lower()
-            if not low.startswith("_stage_") and (low == "takeout" or low.startswith("takeout-")):
-                takeouts.append(entry)
-    return zips, takeouts
+def archive_signatures(archives: list[Path]) -> dict[str, tuple[int, int]]:
+    """Capture archive size and modification time so LIVE can reuse its exact preview."""
+    result = {}
+    for archive in archives:
+        stat = archive.stat()
+        result[str(archive.resolve()).casefold()] = (stat.st_size, stat.st_mtime_ns)
+    return result
 
 
-def run_pass(config: Config, stats: RunStats, is_dry: bool) -> None:
-    """Execute a single pass: manifest → list.csv → extract → index/hash → flatten/dedup → dates → stamp."""
-    label = "DRY" if is_dry else "LIVE"
-    print(f"\n  ▸ {label} RUN — unpacking, flattening, resolving dates & stamping")
+def validate_run_plan(plan: RunPlan) -> None:
+    """Refuse LIVE if the source ZIPs changed after the dry preview."""
+    current = archive_signatures(plan.archives)
+    if current != plan.archive_signatures:
+        raise RuntimeError("A Takeout ZIP changed after the preview. Run a new dry preview before LIVE.")
 
+
+def is_final_output_file(item: MediaItem, target_dir: Path) -> bool:
+    """True only for a media file that survived flattening outside temporary/report areas."""
+    if not item.path or not item.path.is_file() or not item.flattened_ok:
+        return False
+    try:
+        rel = item.path.resolve().relative_to(target_dir.resolve())
+    except ValueError:
+        return False
+    if not rel.parts or rel.parts[0].casefold() in ("json", "gtmo_reports") or rel.parts[0].casefold().startswith("_stage_"):
+        return False
+    return True
+
+
+def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem], target_dir: Path) -> list[MetadataAccount]:
+    """Match each metadata.csv media row to at most one discovered output candidate."""
+    norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    ordered = sorted(items, key=lambda item: str(item.orig_path).casefold())
+    available = {idx for idx, _ in enumerate(ordered)}
+    exact, album_name, name_size, by_name = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
+    for idx, item in enumerate(ordered):
+        name = item.name.casefold()
+        album = norm_album(item.album or "")
+        exact[(name, album, item.size)].append(idx)
+        album_name[(name, album)].append(idx)
+        name_size[(name, item.size)].append(idx)
+        by_name[name].append(idx)
+
+    accounts = []
+    for record in records:
+        name = record.name.casefold()
+        album = norm_album(record.album)
+        candidates = []
+        kind = ""
+        if record.size is not None and album:
+            candidates = [i for i in exact.get((name, album, record.size), []) if i in available]
+            if candidates:
+                kind = "exact name+album+size"
+        if not candidates and album:
+            candidates = [i for i in album_name.get((name, album), [])
+                          if i in available and (record.size is None or ordered[i].size is None)]
+            if len(candidates) == 1:
+                kind = "name+album"
+            elif candidates:
+                candidates = []
+        if not candidates and record.size is not None:
+            candidates = [i for i in name_size.get((name, record.size), []) if i in available
+                          and (not album or not norm_album(ordered[i].album or "") or norm_album(ordered[i].album or "") == album)]
+            if len(candidates) == 1:
+                kind = "name+size"
+            elif candidates:
+                candidates = []
+        if not candidates and record.size is None and not album:
+            candidates = [i for i in by_name.get(name, []) if i in available]
+            if len(candidates) == 1:
+                kind = "unique filename"
+            elif candidates:
+                candidates = []
+        if candidates:
+            chosen = candidates[0]
+            available.remove(chosen)
+            item = ordered[chosen]
+            present = is_final_output_file(item, target_dir)
+            status = "present" if present else ("duplicate_removed" if item.path is None else "missing_after_processing")
+            accounts.append(MetadataAccount(record, item, kind, status))
+            continue
+
+        # Distinguish an ambiguous same-name collision from a genuinely absent row.
+        remaining = [i for i in by_name.get(name, []) if i in available]
+        status = "ambiguous" if remaining else "missing_from_output"
+        accounts.append(MetadataAccount(record, None, "", status))
+    return accounts
+
+
+def write_metadata_accounting(config: Config, records: list[MetadataRecord], items: list[MediaItem],
+                               stats: RunStats) -> Path:
+    """Write row-by-row evidence that every metadata.csv media row was considered."""
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    accounts = account_metadata_rows(records, items, config.target_dir)
+    output_items = [it for it in items if is_final_output_file(it, config.target_dir)]
+    dated_items = [it for it in output_items if it.capture_dt and it.synced_ok]
+    stats.output_media = len(output_items)
+    stats.dated_output = len(dated_items)
+    stats.date_apply_failed = sum(1 for it in output_items if it.capture_dt and not it.synced_ok) + sum(
+        1 for it in output_items if not it.capture_dt
+    )
+    stats.metadata_rows = len(records)
+    stats.csv_matched = sum(1 for row in accounts if row.status == "present")
+    stats.csv_missing = sum(1 for row in accounts if row.status in ("missing_from_output", "missing_after_processing", "duplicate_removed"))
+    stats.csv_ambiguous = sum(1 for row in accounts if row.status == "ambiguous")
+    stats.csv_dated = sum(1 for row in accounts if row.status == "present" and row.item and row.item.capture_dt and row.item.synced_ok)
+
+    report_path = config.report_dir / "metadata_accounting.csv"
+    with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
+        fields = ["metadata_file", "csv_row", "filename", "album", "size_bytes", "metadata_date",
+                  "accounting_status", "match_method", "output_path", "date_source", "date_applied"]
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for row in accounts:
+            item = row.item
+            output_path = str(item.path) if item and is_final_output_file(item, config.target_dir) else ""
+            dated = bool(item and output_path and item.capture_dt and item.synced_ok)
+            writer.writerow({
+                "metadata_file": row.record.source_file, "csv_row": row.record.row_number,
+                "filename": row.record.name, "album": row.record.album,
+                "size_bytes": "" if row.record.size is None else row.record.size,
+                "metadata_date": row.record.taken_dt.isoformat(sep=" ") if row.record.taken_dt else "",
+                "accounting_status": "dated" if dated else row.status if row.status != "present" else "date_not_applied",
+                "match_method": row.match_kind, "output_path": output_path,
+                "date_source": item.date_source if item else "",
+                "date_applied": "yes" if dated else "no",
+            })
+
+    summary_path = config.report_dir / "run_summary.txt"
+    lines = [
+        f"{APP} {VER} — Final Output & Metadata Accounting",
+        f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Target: {config.target_dir}",
+        "",
+        "OUTPUT FILE CHECK",
+        f"Media files present in output: {stats.output_media}",
+        f"Files successfully dated (filesystem timestamps synced; embedded metadata write succeeded when enabled): {stats.dated_output}",
+        f"Files without an applied date: {stats.date_apply_failed}",
+        f"Embedded metadata writes completed: {stats.metadata_written}",
+        f"Already-correct embedded dates left unchanged: {stats.metadata_unchanged}",
+        "",
+        "GPTK metadata.csv ACCOUNTING",
+        f"Media rows in metadata.csv: {stats.metadata_rows}",
+        f"Rows matched to output files: {stats.csv_matched}",
+        f"Matched rows successfully dated: {stats.csv_dated}",
+        f"Matched rows without an applied date: {stats.csv_matched - stats.csv_dated}",
+        f"Rows missing from output: {stats.csv_missing}",
+        f"Ambiguous filename/album/size matches: {stats.csv_ambiguous}",
+        "",
+        f"Rows with an explicit accounting status: {stats.csv_matched + stats.csv_missing + stats.csv_ambiguous} / {stats.metadata_rows}",
+        "Every metadata.csv media row is represented in metadata_accounting.csv, including missing and ambiguous rows.",
+        f"Row-by-row report: {report_path}",
+    ]
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary_path
+
+
+def discover_archives(target_dir: Path) -> list[Path]:
+    """Find Takeout ZIP exports. Existing extracted folders are scanned separately."""
+    return sorted(
+        (p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() == ".zip"),
+        key=lambda p: p.name.lower(),
+    )
+
+
+def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
+    """Build one preview plan, then reuse it for LIVE without rebuilding the manifest."""
+    label = "DRY PREVIEW" if is_dry else "LIVE"
+    say(f"\n{INDENT}{C}{B}{label} RUN{R} {D}— {config.target_dir}{R}")
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
-    if not is_dry:
-        summary, manifest_rows = build_manifest(config, sevenzip)
-        write_manifest_files(config, summary, manifest_rows)
-        manifest_rows = read_manifest_csv(config.manifest_csv)
-    else:
-        summary, entries = build_manifest(config, sevenzip)
-        write_manifest_files(config, summary, entries)
-        manifest_rows = read_manifest_csv(config.manifest_csv)
-
-    zips, takeouts = discover_sources(config.target_dir)
-    stats.zips, stats.takeouts = len(zips), len(takeouts)
-
-    csv_map, csv_rows = load_csv_index(config)
-    if csv_rows:
-        print(f"  Loaded GPTK CSV dates for {csv_rows:,} rows")
-
-    list_rows = build_list_rows(manifest_rows, csv_map, album_filter=config.album_filter)
-    write_list_csv(config, list_rows)
-    stats.needs_attn = sum(1 for r in list_rows if r.needs_attention)
-    print(f"  Built list.csv ({len(list_rows):,} items, {stats.needs_attn:,} need attention)")
 
     if is_dry:
-        stats.jsons = sum(1 for r in manifest_rows if r.is_json)
-        stats.unresolved = sum(1 for r in list_rows if not r.target_date)
-        stats.skipped = stats.unresolved
-        return
+        archives = discover_archives(config.target_dir)
+        msg("Reading metadata.csv from folders and ZIPs", "stage")
+        records, metadata_files = load_metadata_records(config)
+        archived_records, archive_csv_count = load_archived_metadata_records(archives)
+        records.extend(archived_records)
+        csv_map, csv_dated_rows = index_metadata_records(records)
+        msg("Building Takeout inventory", "stage")
+        summary, manifest_rows = build_manifest(config, sevenzip)
+        write_manifest_files(config, summary, manifest_rows)
+        list_rows = build_list_rows(manifest_rows, csv_map, album_filter=config.album_filter)
+        write_list_csv(config, list_rows)
+        stats.zips = len(archives)
+        stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
+        stats.jsons = sum(1 for row in manifest_rows if row.is_json)
+        stats.metadata_csv_files = len(metadata_files)
+        stats.metadata_csv_in_archives = archive_csv_count
+        stats.metadata_rows = len(records)
+        stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
+        stats.from_fn = sum(1 for row in list_rows if row.date_source == "fn")
+        stats.unresolved = sum(1 for row in list_rows if not row.target_date)
+        stats.needs_attn = sum(1 for row in list_rows if row.needs_attention)
+        stats.skipped = 0
+        msg(f"Preview ready: {len(list_rows):,} media entries; manifest will be reused for LIVE", "success")
+        return RunPlan(summary, manifest_rows, archives, archive_signatures(archives), list_rows,
+                       records, len(metadata_files), archive_csv_count)
 
-    staging_dirs = extract_archives(config, sevenzip, zips)
+    if plan is None:
+        raise RuntimeError("LIVE requires a completed dry-preview plan; run the preview first.")
+    validate_run_plan(plan)
+    manifest_rows, archives = plan.manifest_entries, plan.archives
+    stats.zips = len(archives)
+    msg("Reusing dry-run manifest; no second manifest build", "success")
 
-    csv_map, csv_rows = load_csv_index(config, staging_dirs)
-    if csv_rows:
-        print(f"  Indexed GPTK CSV dates across {csv_rows:,} rows")
+    msg("Extracting Takeout archives", "stage")
+    staging_dirs = extract_archives(config, sevenzip, archives)
 
+    records = plan.metadata_records
+    csv_map, csv_dated_rows = index_metadata_records(records)
+    stats.metadata_csv_files = plan.metadata_csv_files
+    stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
+    stats.metadata_rows = len(records)
+    if csv_dated_rows:
+        msg(f"Reusing {csv_dated_rows:,} dated rows from metadata.csv; no second CSV scan", "success")
+    elif not records:
+        msg("No metadata.csv rows found; using filename, JSON and embedded-date fallbacks", "warning")
+    list_rows = plan.list_rows
+
+    msg("Discovering media and JSON sidecars", "stage")
     scan_roots = [config.target_dir] + staging_dirs
     items, json_count = discover_media(config, scan_roots)
+    msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
     stats.jsons = json_count
-    stats.root_media = sum(1 for it in items if str(it.path.parent.resolve()).lower() == str(config.target_dir.resolve()).lower())
+    root_path = str(config.target_dir.resolve()).casefold()
+    stats.root_media = sum(1 for it in items if str(it.path.parent.resolve()).casefold() == root_path)
     stats.nested_media = len(items) - stats.root_media
 
+    msg("Checking same-size files for duplicate content", "stage")
     hash_same_size(items, config.workers, config.hash_chunk_mb)
 
+    msg("Flattening media into album folders", "stage")
     kept, dups_dir, dups_del, renamed = flatten_items(config, items, config.duplicate_mode)
     stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
 
     json_index = JSONIndex(config.target_dir, scan_roots)
-    exiftool = ExifToolImpl(config.exiftool_path) if config.exiftool_path else None
-
+    exiftool = ExifToolImpl(config.exiftool_path, chunk_size=config.chunk_size) if config.exiftool_path else None
     active = [it for it in items if it.path and it.flattened_ok]
+    embedded_dates = {}
+    if exiftool and active:
+        msg("Reading embedded dates in batches (single pass)", "stage")
+        read_pb = Progress("Reading embedded dates", len(active))
+        embedded_dates = exiftool.read_dates(
+            [it.path for it in active], on_progress=lambda count: read_pb.step(count)
+        )
+        read_pb.done()
+
+    msg("Resolving capture dates: metadata.csv → filename → JSON → embedded EXIF", "stage")
     stats.from_csv, stats.from_fn, stats.from_json, stats.from_exif, stats.unresolved = resolve_dates(
-        active, csv_map, json_index, exiftool
+        active, csv_map, json_index, embedded_dates
     )
 
     resolved = [it for it in active if it.capture_dt is not None]
     if exiftool and resolved:
-        failed_all = write_metadata(resolved, exiftool, config.write_video_metadata)
+        msg("Applying only missing or different embedded metadata", "stage")
+        failed_all, stats.metadata_written, stats.metadata_unchanged = write_metadata(
+            resolved, exiftool, config.write_video_metadata, embedded_dates
+        )
     else:
         failed_all = set()
 
-    stats.synced, stats.cleaned_jsons = sync_and_cleanup(resolved, failed_all, json_index, config.target_dir, config.move_json)
-    cleanup_staging(config, staging_dirs)
+    msg("Synchronizing filesystem dates and archiving applied JSON sidecars", "stage")
+    stats.synced, stats.cleaned_jsons = sync_and_cleanup(
+        resolved, failed_all, json_index, config.target_dir, config.move_json
+    )
 
+    msg("Updating final work list and metadata.csv accounting", "stage")
     update_list_csv(config, items, list_rows)
     stats.skipped = sum(1 for it in items if it.error_code != 0)
-
-    # Final stats report for album-filtered runs
-    if config.album_filter:
-        resolved_items = [it for it in items if it.capture_dt is not None]
-        unresolved_items = [it for it in items if it.capture_dt is None]
-        total = len(items)
-        dated = len(resolved_items)
-        undated = len(unresolved_items)
-        if resolved_items:
-            oldest = min(it.capture_dt for it in resolved_items)
-            newest = max(it.capture_dt for it in resolved_items)
-        else:
-            oldest = newest = None
-        print(f"\n  ▸ ALBUM REPORT — {config.album_filter}")
-        print(f"    Total media:      {total:,}")
-        print(f"    Dated:            {dated:,}")
-        print(f"    Without date:     {undated:,}")
-        if oldest:
-            print(f"    Oldest date:      {oldest.strftime('%Y-%m-%d %H:%M:%S')}")
-            print(f"    Newest date:      {newest.strftime('%Y-%m-%d %H:%M:%S')}")
-        out_folder = config.target_dir / config.album_filter
-        if out_folder.exists():
-            files = [f for f in out_folder.iterdir() if f.is_file() and f.suffix.lower() != ".json"]
-            print(f"    Files in folder:  {len(files):,}  ({out_folder})")
+    summary_path = write_metadata_accounting(config, records, items, stats)
+    write_log(config, stats, items, "LIVE")
+    msg(f"Final accounting report: {summary_path}", "success")
+    cleanup_staging(config, staging_dirs)
+    return plan
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1498,116 +2039,107 @@ def prompt_target(default_target: Path) -> Path:
     shown_def = str(default_target).replace(str(Path.home()), "$HOME")
     while True:
         try:
-            raw = input(f"  ? Target folder [Enter = script folder: {shown_def}]: ").strip()
+            raw = input(f"  {C}?{R} Target folder [{D}Enter = script folder: {shown_def}{R}]: ").strip()
         except KeyboardInterrupt:
-            print("\nCancelled.")
+            say("\nCancelled.")
             sys.exit(0)
         if not raw:
             return default_target.resolve()
-
         chosen = Path(raw).expanduser()
         if not chosen.is_absolute():
             chosen = default_target / chosen
         chosen = chosen.resolve()
         if chosen.is_dir():
             return chosen
-        print(f"  Folder not found or not a directory: {chosen}")
+        msg(f"Folder not found or not a directory: {chosen}", "warning")
 
 
 def prompt_path(label: str, default_path: Optional[Path], tool_type: Optional[str] = None) -> Optional[Path]:
-    """Interactive prompt for an executable path."""
-    shown_def = str(default_path).replace(str(Path.home()), "$HOME") if default_path else "(none)"
+    """Prompt for an optional tool path; Enter accepts the detected default."""
+    shown_def = str(default_path).replace(str(Path.home()), "$HOME") if default_path else "not found (optional)"
     try:
-        raw = input(f"  ? {label} [{shown_def}]: ").strip()
+        raw = input(f"  {C}?{R} {label} [{D}{shown_def}{R}]: ").strip()
     except KeyboardInterrupt:
-        print("\nCancelled.")
+        say("\nCancelled.")
         sys.exit(0)
     chosen = Path(raw).expanduser().resolve() if raw else default_path
-
     if tool_type == "exiftool":
         if chosen and chosen.is_file():
             return chosen
         if chosen and chosen.is_dir():
             for fn in ("exiftool.exe", "exiftool"):
-                fp = chosen / fn
-                if fp.is_file():
-                    return fp
+                if (chosen / fn).is_file():
+                    return chosen / fn
         found = find_tool(["exiftool.exe", "exiftool"], "EXIFTOOL_PATH")
         if found:
             return found
-        print(f"  ExifTool not found at '{chosen}', continuing without it.")
+        msg("ExifTool not found; embedded EXIF reading/writing will be unavailable.", "warning")
         return None
-
     if tool_type == "7z":
         if chosen and chosen.is_file():
             return chosen
         if chosen and chosen.is_dir():
             for fn in ("7z.exe", "7za.exe", "7z"):
-                fp = chosen / fn
-                if fp.is_file():
-                    return fp
+                if (chosen / fn).is_file():
+                    return chosen / fn
         found = find_tool(["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH")
         if found:
             return found
-        print(f"  7-Zip not found at '{chosen}', using Python zipfile fallback.")
+        msg("7-Zip not found; using the built-in Python ZIP reader.", "warning")
         return None
-
     return chosen
 
 
 def prompt_int(label: str, default: int, choices: str) -> int:
-    """Interactive prompt for an integer choice."""
-    try:
-        raw = input(f"  ? {label} [{default}]: ").strip()
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        sys.exit(0)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"  Invalid choice '{raw}', using default {default}.")
-        return default
+    """Read a validated menu choice; Enter accepts the displayed default."""
+    allowed = {int(x.strip()) for x in choices.split("/") if x.strip().isdigit()}
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and (not allowed or int(raw) in allowed):
+            return int(raw)
+        msg(f"Choose one of: {choices}", "warning")
 
 
 def prompt_bool(label: str, default: bool = True) -> bool:
-    """Interactive yes/no prompt."""
-    try:
-        raw = input(f"  ? {label} [{'Y/n' if default else 'y/N'}: ").strip()
-    except KeyboardInterrupt:
-        print("\nCancelled.")
-        sys.exit(0)
-    if not raw:
-        return default
-    return raw.lower() in ("y", "yes", "true", "1")
+    """Read a yes/no answer, showing the default and validating input."""
+    hint = "Y/n" if default else "y/N"
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{Y}{hint}{R}]: ").strip().lower()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        msg("Please answer Y or N.", "warning")
 
 
 def prompt_log(default_log: Path) -> tuple[str, Optional[Path]]:
-    """Interactive prompt for log mode."""
-    shown_def = str(default_log).replace(str(Path.home()), "$HOME")
+    """Configure the skipped-file log."""
+    shown = str(default_log).replace(str(Path.home()), "$HOME")
     try:
-        raw = input(
-            f"  ? Log skipped files [(Y)All [default]; (N)No; (#)Specify] "
-            f"[File: {shown_def}]: "
-        ).strip()
+        raw = input(f"  {C}?{R} Log skipped files [(Y)All [default]; (N)No; (path)Custom] [{D}{shown}{R}]: ").strip()
     except KeyboardInterrupt:
-        print("\nCancelled.")
+        say("\nCancelled.")
         sys.exit(0)
     if raw.lower() in ("n", "no"):
         return "none", None
     if raw and raw.lower() not in ("y", "yes"):
-        return "custom", Path(raw).expanduser().resolve()
+        custom = Path(raw).expanduser()
+        if not custom.is_absolute():
+            custom = default_log.parent / custom
+        return "custom", custom.resolve()
     return "all", default_log
-
-
-def prompt_dups() -> int:
-    """Interactive prompt for duplicate handling mode."""
-    print("  Dups:")
-    print("    [1] Keep and rename [*_1, *_2, etc] (default)")
-    print("    [2] Duplicates folder in each album")
-    print("    [3] Delete duplicates")
-    return prompt_int("choice", 1, "1/2/3")
 
 
 def find_tool(candidates: list[str], env_var: str) -> Optional[Path]:
@@ -1652,7 +2184,7 @@ def _norm_album(album: str) -> str:
 
 
 def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_filter: Optional[str] = None) -> None:
-    """Reconcile GPTK CSV metadata against manifest — no extraction needed.
+    """Reconcile metadata.csv media rows against manifest — no extraction needed.
     
     Compares: for each CSV entry (filename + size + album), check if manifest
     contains a matching media file. Reports matched, missing (in CSV but not manifest),
@@ -1660,19 +2192,22 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     
     If album_filter is given, only entries for that album are checked.
     """
-    print("\n  ▸ RECONCILE — verifying Takeout contains all GPTK album photos")
+    say(f"\n  {C}{B}RECONCILE — verifying Takeout contains all GPTK album photos{R}")
     if album_filter:
-        print(f"    Album filter: {album_filter}")
+        msg(f"Album filter: {album_filter}", "info")
     raw_filter = album_filter.strip().lower() if album_filter else None
     
+    # Read metadata.csv first so uncommon media extensions are recognized by the manifest.
+    records, metadata_files = load_metadata_records(config)
+    archived_records, archive_csv_count = load_archived_metadata_records(discover_archives(config.target_dir))
+    records.extend(archived_records)
+    csv_map, csv_rows = index_metadata_records(records)
+
     # Build manifest (reads ZIPs, no extraction)
     summary, manifest_entries = build_manifest(config, sevenzip)
     write_manifest_files(config, summary, manifest_entries)
-    
-    # Load CSV index
-    csv_map, csv_rows = load_csv_index(config)
-    if not csv_rows:
-        print("  No GPTK metadata.csv found — nothing to reconcile")
+    if not records:
+        msg("No metadata.csv media rows found; nothing to reconcile.", "warning")
         return
     
     # Build lookup: manifest media files by (album, name, size)
@@ -1680,7 +2215,7 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     for e in manifest_entries:
         if not e.is_json and e.ext.lower() in MEDIA_EXTS:
             alb_key = _norm_album(e.album or "")
-            if raw_filter and e.album.strip().lower() != raw_filter:
+            if raw_filter and (e.album or "").strip().lower() != raw_filter:
                 continue
             key = (alb_key, e.name.lower(), e.size)
             manifest_media.setdefault(key, []).append(e)
@@ -1689,168 +2224,186 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     matched = []
     missing = []  # in CSV but not in manifest
 
-    for (name_lower, entries) in csv_map.items():
-        for dt, sz, album in entries:
-            alb_key = _norm_album(album or "")
-            if raw_filter and album.strip().lower() != raw_filter:
-                continue
-            key = (alb_key, name_lower, sz)
-            candidates = manifest_media.get(key)
-            if candidates:
-                matched.append((candidates.pop(0), dt, album))
-                if not candidates:
-                    del manifest_media[key]
-            else:
-                missing.append((name_lower, sz, dt, album))
+    for record in records:
+        name_lower, sz, album, dt = record.name.casefold(), record.size, record.album, record.taken_dt
+        if raw_filter and album.strip().casefold() != raw_filter:
+            continue
+        alb_key = _norm_album(album or "")
+        key = (alb_key, name_lower, sz)
+        candidates = manifest_media.get(key)
+        if candidates:
+            matched.append((candidates.pop(0), dt, album))
+            if not candidates:
+                del manifest_media[key]
+        else:
+            missing.append((name_lower, sz, dt, album))
     
     # Remaining manifest_media are "extra" — in Takeout but not in CSV
     extra = [e for candidates in manifest_media.values() for e in candidates]
     
     # Report
-    print(f"\n  Results:")
-    print(f"    Matched:     {len(matched):,}")
-    print(f"    Missing:     {len(missing):,}  (in CSV, NOT in Takeout)")
-    print(f"    Extra:       {len(extra):,}  (in Takeout, NOT in CSV)")
+    say(f"\n  {C}{B}Results{R}")
+    pbul([("Matched", f"{len(matched):,}"),
+          ("Missing", f"{len(missing):,} (in CSV, not in Takeout)"),
+          ("Extra", f"{len(extra):,} (in Takeout, not in CSV)")])
     
     if missing:
-        print(f"\n  ⚠ MISSING FROM TAKEOUT ({len(missing)}):")
+        say(f"\n  {Y}MISSING FROM TAKEOUT ({len(missing)}):{R}")
         for name, sz, dt, album in missing[:20]:
-            print(f"    {name}  ({sz or 0} bytes, album={album or 'None'}, date={dt})")
+            say(f"    {name}  ({sz or 0} bytes, album={album or 'None'}, date={dt})")
         if len(missing) > 20:
-            print(f"    ... and {len(missing) - 20} more")
+            say(f"    ... and {len(missing) - 20} more")
     
     if extra:
-        print(f"\n  ℹ EXTRA IN TAKEOUT ({len(extra)}):")
+        say(f"\n  {C}EXTRA IN TAKEOUT ({len(extra)}):{R}")
         for e in extra[:20]:
-            print(f"    {e.name}  ({e.size or 0} bytes, album={e.album or 'None'})")
+            say(f"    {e.name}  ({e.size or 0} bytes, album={e.album or 'None'})")
         if len(extra) > 20:
-            print(f"    ... and {len(extra) - 20} more")
+            say(f"    ... and {len(extra) - 20} more")
     
     # Write reconciliation report
     report_name = f"reconcile_report_{album_filter.replace(' ', '_').replace('(', '').replace(')', '')}.txt" if album_filter else "reconcile_report.txt"
-    report_path = config.target_dir / report_name
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = config.report_dir / report_name
     lines = [
-        f"Reconciliation Report — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"{APP} {VER} — Reconciliation Report — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Target: {config.target_dir}",
         f"Matched: {len(matched)}, Missing: {len(missing)}, Extra: {len(extra)}",
         "",
-        "MISSING (in GPTK CSV, not in Takeout):",
+        "MISSING (in metadata.csv, not in Takeout):",
     ]
     for name, sz, dt, album in missing:
         lines.append(f"  {name} | {sz or 0} bytes | {album or 'None'} | {dt}")
     lines.append("")
-    lines.append("EXTRA (in Takeout, not in GPTK CSV):")
+    lines.append("EXTRA (in Takeout, not in metadata.csv):")
     for e in extra:
         lines.append(f"  {e.name} | {e.size or 0} bytes | {e.album or 'None'} | {e.path}")
     report_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"\n  Report written to: {report_path}")
+    msg(f"Reconciliation report written to: {report_path}", "success")
+
+
+def move_legacy_reports(config: Config) -> int:
+    """Move known reports from older releases into the new reports folder."""
+    names = {MNF_JSON, MNF_CSV, MNF_TXT, LIST_CSV, DEFAULT_LOG_NAME, "run_summary.txt", "metadata_accounting.csv"}
+    candidates = [p for p in config.target_dir.iterdir() if p.is_file() and
+                  (p.name.casefold() in {name.casefold() for name in names} or
+                   p.name.casefold().startswith("reconcile_report") and p.suffix.casefold() == ".txt")]
+    if not candidates:
+        return 0
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for source in candidates:
+        try:
+            destination = unique_dest(config.report_dir, source.name)
+            shutil.move(str(source), str(destination))
+            moved += 1
+        except OSError as exc:
+            msg(f"Could not move old report {source.name}: {exc}", "warning")
+    return moved
 
 
 def main() -> None:
-    """Interactive CLI workflow for GTMO."""
+    """Interactive workflow: one preview, followed by explicit LIVE approval."""
     enable_vt()
-    print(f"\n  ▸ {APP} {VER}")
-    print(f"  {SUB}\n")
+    say(f"\n  {C}{B}{APP} {VER}{R}")
+    say(f"  {D}{SUB}{R}\n")
 
-    home = Path.home()
-    # Resolve from this file, not the shell's working directory. This also works
-    # when launched from a shortcut, another terminal folder, or a file manager.
-    def_target = Path(__file__).resolve().parent
-    def_exif = find_tool(["exiftool.exe", "exiftool"], "EXIFTOOL_PATH") or home / "Downloads" / "exiftool"
-    def_7z = (
-        find_tool(["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH")
-        or (Path(r"C:\Program Files\7-Zip") if os.name == "nt" else Path("/usr/bin/7z"))
-    )
+    target_dir = prompt_target(Path(__file__).resolve().parent)
+    moved_reports = move_legacy_reports(Config(target_dir=target_dir))
+    if moved_reports:
+        msg(f"Moved {moved_reports:,} previous report file(s) into {REPORT_DIR_NAME}", "success")
+    say(f"\n  {C}{B}Choose a workflow{R}")
+    say("    [1] Process all media — preview, then confirm LIVE (default)")
+    say("    [2] Process one album — preview, then confirm LIVE")
+    say("    [3] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3")
 
-    target_dir = prompt_target(def_target)
-    exiftool_path = prompt_path("ExifTool", def_exif, tool_type="exiftool")
-    sevenzip_path = prompt_path("7-Zip", def_7z, tool_type="7z")
-
-    print("\n  Mode:")
-    print("    [1] Dry then live (default)")
-    print("    [2] Live run only")
-    print("    [3] Dry run only")
-    print("    [4] Verify CSV")
-    print("    [5] Generate manifest only")
-    print("    [6] Reconcile albums (CSV vs manifest, no extraction)")
-    print("    [7] Process single album (flatten, date, stamp — no extraction of others)")
-    mode = prompt_int("choice", 1, "1/2/3/4/5/6/7")
-
-    if mode == 4:
-        csv_map, total = load_csv_index(Config(target_dir=target_dir))
-        print(f"Parsed {total:,} dated entries across {len(csv_map):,} filenames")
-        for k, v in list(csv_map.items())[:10]:
-            dt, sz, alb = v[0]
-            print(f"  {k} -> {dt} ({sz or 0} bytes, album={alb or 'None'})")
-        return
-
-    if mode == 5:
-        sevenzip = SevenZipImpl(sevenzip_path) if sevenzip_path else None
-        summary, entries = build_manifest(Config(target_dir=target_dir), sevenzip)
-        write_manifest_files(Config(target_dir=target_dir), summary, entries)
-        print(f"Manifest written to {target_dir}")
-        return
-
-    if mode == 6:
-        sevenzip = SevenZipImpl(sevenzip_path) if sevenzip_path else None
-        alb = input(f"  ? Reconcile specific album [Enter for all]: ").strip() or None
-        reconcile_albums(Config(target_dir=target_dir), sevenzip, album_filter=alb)
-        return
-
-    if mode == 7:
-        alb = input(f"  ? Album name to process (e.g. Quota (2)): ").strip()
-        if not alb:
-            print("  No album specified — cancelled.")
+    if mode == 3:
+        say(f"\n  {C}{B}Tools & reports{R}")
+        say("    [1] Verify metadata.csv")
+        say("    [2] Generate manifest")
+        say("    [3] Reconcile albums (CSV vs manifest)")
+        tool_mode = prompt_int("choice", 1, "1/2/3")
+        if tool_mode == 1:
+            msg("Checking metadata.csv files", "stage")
+            cfg = Config(target_dir=target_dir)
+            records, files = load_metadata_records(cfg)
+            archive_records, archive_count = load_archived_metadata_records(discover_archives(target_dir))
+            records.extend(archive_records)
+            csv_map, total = index_metadata_records(records)
+            msg(f"Found {len(files) + archive_count:,} metadata.csv file(s), {len(records):,} media rows, {total:,} dated rows", "success")
+            for name, values in list(csv_map.items())[:10]:
+                dt, size, album = values[0]
+                say(f"    {D}{name} -> {dt} ({size or 0:,} bytes, album={album or 'None'}){R}")
             return
-        log_mode, log_path = prompt_log(target_dir / DEFAULT_LOG_NAME)
-        dup_mode = prompt_dups()
-        video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
-        move_json = prompt_bool("Move successfully applied JSON sidecars into a ./json folder?", default=True)
-        cfg = Config(
-            target_dir=target_dir,
-            exiftool_path=exiftool_path,
-            sevenzip_path=sevenzip_path,
-            duplicate_mode=dup_mode,
-            write_video_metadata=video_meta,
-            log_mode=log_mode,
-            log_path=log_path,
-            workers=min(8, (os.cpu_count() or 4)),
-            album_filter=alb,
-            move_json=move_json,
-        )
-        stats = RunStats()
-        run_pass(cfg, stats, is_dry=False)
-        write_log(cfg, stats, [], "LIVE")
+        sevenzip_path = prompt_path("7-Zip (optional)", find_7zip(), tool_type="7z")
+        sevenzip = SevenZipImpl(sevenzip_path) if sevenzip_path else None
+        if tool_mode == 2:
+            cfg = Config(target_dir=target_dir)
+            records, _ = load_metadata_records(cfg)
+            archived_records, _ = load_archived_metadata_records(discover_archives(target_dir))
+            records.extend(archived_records)
+            msg("Building Takeout manifest", "stage")
+            summary, entries = build_manifest(cfg, sevenzip)
+            write_manifest_files(cfg, summary, entries)
+            msg(f"Manifest written to {cfg.report_dir}", "success")
+            return
+        if tool_mode == 3:
+            album = input(f"  {C}?{R} Reconcile specific album [Enter for all]: ").strip() or None
+            reconcile_albums(Config(target_dir=target_dir), sevenzip, album_filter=album)
+            return
+        msg("Unknown utility choice; cancelled.", "warning")
         return
 
-    log_mode, log_path = prompt_log(target_dir / DEFAULT_LOG_NAME)
-    dup_mode = prompt_dups()
-    video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
-    move_json = prompt_bool("Move successfully applied JSON sidecars into a ./json folder?", default=True)
+    if mode not in (1, 2):
+        msg("Unknown choice; cancelled.", "warning")
+        return
 
+    album_filter = None
+    if mode == 2:
+        album_filter = input(f"  {C}?{R} Album name to process: ").strip()
+        if not album_filter:
+            msg("No album specified; cancelled.", "warning")
+            return
+
+    exiftool_path = prompt_path("ExifTool (recommended)", find_exiftool(), tool_type="exiftool")
+    sevenzip_path = prompt_path("7-Zip (optional; Python fallback available)", find_7zip(), tool_type="7z")
+    log_mode, log_path = prompt_log(Config(target_dir=target_dir).default_log)
+
+    say(f"\n  {C}{B}Duplicate handling{R}")
+    say("    [1] Keep and rename collisions (default)")
+    say("    [2] Move duplicates into each album's Duplicates folder")
+    say(f"    [3] {RD}Delete duplicate files permanently{R}")
+    duplicate_mode = prompt_int("choice", 1, "1/2/3")
+    if duplicate_mode == DuplicateMode.DELETE and not prompt_bool("Permanently delete duplicate files?", default=False):
+        msg("Duplicate deletion was not approved; using keep-and-rename.", "warning")
+        duplicate_mode = DuplicateMode.RENAME
+
+    video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+    move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
     cfg = Config(
-        target_dir=target_dir,
-        exiftool_path=exiftool_path,
-        sevenzip_path=sevenzip_path,
-        duplicate_mode=dup_mode,
-        write_video_metadata=video_meta,
+        target_dir=target_dir, exiftool_path=exiftool_path, sevenzip_path=sevenzip_path,
+        duplicate_mode=duplicate_mode, write_video_metadata=video_meta,
+        log_mode=log_mode, log_path=log_path, album_filter=album_filter,
         move_json=move_json,
-        log_mode=log_mode,
-        log_path=log_path,
-        workers=min(8, (os.cpu_count() or 4)),
     )
 
-    stats = RunStats()
+    preview_stats = RunStats()
+    plan = run_pass(cfg, preview_stats, is_dry=True)
+    print_summary(cfg, preview_stats, "DRY PREVIEW")
 
-    if mode in (1, 3):
-        run_pass(cfg, stats, is_dry=True)
-        write_log(cfg, stats, [], "DRY")
-        print_summary(cfg, stats, "DRY")
+    if not prompt_bool("Proceed with LIVE processing? This will extract/move media and apply dates", default=False):
+        msg("Live run not approved. Media files were not changed; preview reports were saved.", "success")
+        return
 
-    if mode in (1, 2):
-        run_pass(cfg, stats, is_dry=False)
-        write_log(cfg, stats, [], "LIVE")
-        print_summary(cfg, stats, "LIVE")
+    live_stats = RunStats()
+    try:
+        run_pass(cfg, live_stats, is_dry=False, plan=plan)
+    except Exception as exc:
+        msg(f"LIVE stopped safely: {exc}", "error")
+        return
+    print_summary(cfg, live_stats, "LIVE")
+    msg("Processing finished.", "success")
 
 
 if __name__ == "__main__":

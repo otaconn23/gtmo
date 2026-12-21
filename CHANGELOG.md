@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.3.0
+- Add structured metadata records/accounting, archive discovery, legacy metadata loading and run-plan validation.
+
 ## 4.0.0
 - Add safer ZIP member-path handling and run-scoped staging cleanup.
 
