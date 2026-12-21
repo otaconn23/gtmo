@@ -10,7 +10,7 @@ class NamingRulesTests(unittest.TestCase):
     def test_project_files_use_short_lowercase_names_without_underscores(self):
         for path in ROOT.rglob("*"):
             relative = path.relative_to(ROOT)
-            if ".git" in relative.parts:
+            if any(part in {".git", "__pycache__", ".venv", "venv", "build", "dist"} for part in relative.parts):
                 continue
 
             if path.is_dir():
