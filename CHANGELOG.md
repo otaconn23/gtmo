@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.6.13
+- Remove the duplicate metadata-cache writer so cached media identities remain consistent.
+- Verify transferred Android files by SHA-256 in the existing 20-file remote batches; retain local files on mismatch or incomplete verification.
+- Add regression tests and Windows/macOS/Linux CI coverage.
+
 ## 5.6.12
 - Detect and clear a hung Windows ADB-server listener on port 5037 before retrying server startup and device discovery.
 

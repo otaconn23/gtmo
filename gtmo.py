@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.12"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.13"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -1363,21 +1363,6 @@ class StateStore:
             "source_file": r.source_file, "row_number": r.row_number, "name": r.name,
             "size": r.size, "album": r.album, "taken_dt": r.taken_dt.isoformat() if r.taken_dt else None,
             "media_key": r.media_key, "dedup_key": r.dedup_key,
-        } for r in records]
-        with self._connection(write=True) as conn:
-            conn.execute(
-                "INSERT INTO metadata_cache(source_path,sha256,records_json,row_count,updated_at) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(source_path) DO UPDATE SET sha256=excluded.sha256,records_json=excluded.records_json,"
-                "row_count=excluded.row_count,updated_at=excluded.updated_at",
-                (key, sha256, json.dumps(serial, ensure_ascii=False, separators=(",", ":")), len(serial),
-                 datetime.now().isoformat(timespec="seconds")),
-            )
-
-    def save_metadata_cache(self, path: Path, sha256: str, records: list) -> None:
-        key = str(path.resolve()).casefold()
-        serial = [{
-            "source_file": r.source_file, "row_number": r.row_number, "name": r.name,
-            "size": r.size, "album": r.album, "taken_dt": r.taken_dt.isoformat() if r.taken_dt else None,
         } for r in records]
         with self._connection(write=True) as conn:
             conn.execute(
@@ -6852,7 +6837,24 @@ def _verify_android_transfer_batch(
             expected_dt = _expected_remote_datetime(item)
             expected_epoch = int(expected_dt.timestamp())
             iso_value = expected_dt.isoformat(timespec="seconds")
-            expected[index] = (expected_size, expected_epoch, iso_value, local_stat.st_mtime_ns)
+            try:
+                local_hash = record.local_sha256 or sha256_file(item.path)
+                after_hash = item.path.stat()
+            except OSError as exc:
+                record.error = f"Could not hash or recheck local source for batch verification: {exc}"
+                record.integrity_status = "not_verified"
+                record.timestamp_status = "not_verified"
+                record.source_delete_status = "retained"
+                first_failure = first_failure or record
+                continue
+            if (after_hash.st_size, after_hash.st_mtime_ns) != (local_stat.st_size, local_stat.st_mtime_ns):
+                record.error = "Local source changed while its integrity hash was calculated; source retained."
+                record.integrity_status = "not_verified"
+                record.source_delete_status = "retained"
+                first_failure = first_failure or record
+                continue
+            record.local_sha256 = local_hash
+            expected[index] = (expected_size, expected_epoch, iso_value, local_stat.st_mtime_ns, local_hash)
             path_q = shlex.quote(record.remote_path)
             date_q = shlex.quote(iso_value)
             commands.append(
@@ -6862,7 +6864,8 @@ def _verify_android_transfer_batch(
                 f"t=$(stat -c %Y {path_q} 2>/dev/null); "
                 f"if [ \"$t\" != {expected_epoch} ]; then "
                 f"touch -m -d {date_q} {path_q} 2>/dev/null && t=$(stat -c %Y {path_q} 2>/dev/null) || t=''; "
-                f"fi; printf 'GTMO_RESULT_{index}=%s,%s\\n' \"$s\" \"$t\"; "
+                f"fi; h=$(sha256sum {path_q} 2>/dev/null); h=\${h%% *}; "
+                f"printf 'GTMO_RESULT_{index}=%s,%s,%s\\n' \"$s\" \"$t\" \"$h\"; "
                 f"else printf 'GTMO_SIZE_ERROR_{index}=%s\\n' \"$s\"; fi; "
                 f"else printf 'GTMO_MISSING_{index}\\n'; fi"
             )
@@ -6873,8 +6876,8 @@ def _verify_android_transfer_batch(
                 index = base + offset
                 if index not in expected:
                     continue
-                expected_size, expected_epoch, iso_value, before_mtime_ns = expected[index]
-                result = re.search(rf"(?m)^GTMO_RESULT_{index}=(\d+),(\d{{9,12}})\s*$", output)
+                expected_size, expected_epoch, iso_value, before_mtime_ns, local_hash = expected[index]
+                result = re.search(rf"(?m)^GTMO_RESULT_{index}=(\d+),(\d{{9,12}}),([0-9a-fA-F]{{64}})\s*$", output)
                 size_error = re.search(rf"(?m)^GTMO_SIZE_ERROR_{index}=(\d*)\s*$", output)
                 if proc.returncode != 0 or not result:
                     if size_error:
@@ -6891,7 +6894,7 @@ def _verify_android_transfer_batch(
                     record.error = detail
                     first_failure = first_failure or record
                     continue
-                remote_size, actual_epoch = int(result.group(1)), int(result.group(2))
+                remote_size, actual_epoch, remote_hash = int(result.group(1)), int(result.group(2)), result.group(3).lower()
                 if remote_size != expected_size:
                     record.integrity_status = "failed"
                     record.timestamp_status = "not_verified"
@@ -6899,14 +6902,23 @@ def _verify_android_transfer_batch(
                     record.source_delete_status = "retained"
                     first_failure = first_failure or record
                     continue
+                if remote_hash != local_hash:
+                    record.integrity_status = "failed"
+                    record.timestamp_status = "not_verified"
+                    record.remote_sha256 = remote_hash
+                    record.error = "Remote SHA-256 does not match the local source; source retained."
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                record.remote_sha256 = remote_hash
+                record.integrity_status = "verified"
                 if abs(actual_epoch - expected_epoch) > 2:
                     record.timestamp_status = "not_verified"
                     record.error = f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds."
                     record.source_delete_status = "retained"
                     first_failure = first_failure or record
                     continue
-                if record.integrity_status != "verified":
-                    record.integrity_status = "size_verified"
+                record.integrity_status = "verified"
                 record.timestamp_expected = iso_value
                 record.timestamp_actual = str(actual_epoch)
                 record.timestamp_status = "verified"
