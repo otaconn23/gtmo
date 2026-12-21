@@ -16,6 +16,7 @@ import stat
 import tarfile
 import tempfile
 import urllib.request
+from urllib.error import HTTPError
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,34 @@ from urllib.parse import urlparse
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+
+class _ApprovedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject unapproved redirect hops before urllib sends the next request."""
+
+    def __init__(self, allowed_hosts: tuple[str, ...]):
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlparse(newurl)
+        try:
+            custom_port = parsed.port
+        except ValueError as exc:
+            raise ComponentInstallError("Component redirect contains an invalid port") from exc
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (
+            parsed.scheme.lower() != "https"
+            or host not in self.allowed_hosts
+            or parsed.username
+            or parsed.password
+            or custom_port is not None
+        ):
+            raise ComponentInstallError(
+                "Official download attempted to redirect outside the approved HTTPS hosts"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class ComponentInstallError(RuntimeError):
@@ -58,9 +87,13 @@ class ComponentArtifact:
         if self.archive_format not in {"zip", "tar.gz"}:
             raise ComponentInstallError(f"Unsupported archive format: {self.archive_format}")
         parsed = urlparse(self.source_url)
+        try:
+            custom_port = parsed.port
+        except ValueError as exc:
+            raise ComponentInstallError("Component URL contains an invalid port") from exc
         if parsed.scheme.lower() != "https" or not parsed.hostname:
             raise ComponentInstallError("Component downloads must use an HTTPS URL")
-        if parsed.username or parsed.password or parsed.port:
+        if parsed.username or parsed.password or custom_port is not None:
             raise ComponentInstallError("Credentials and custom ports are not allowed in component URLs")
         if not self.include_paths:
             raise ComponentInstallError("At least one selective include path is required")
@@ -227,16 +260,22 @@ class ComponentManager:
     def _extract_selected(self, archive_path: Path, destination: Path, artifact: ComponentArtifact) -> set[str]:
         selected: set[str] = set()
         total_size = 0
+        seen: set[str] = set()
         if artifact.archive_format == "zip":
             with zipfile.ZipFile(archive_path) as archive:
                 for member in archive.infolist():
                     name = member.filename.rstrip("/")
-                    if not name or member.is_dir() or not _is_selected(name, artifact):
+                    if not name:
                         continue
-                    relative = _safe_relative_path(name)
                     mode = member.external_attr >> 16
                     if stat.S_ISLNK(mode):
                         raise ComponentInstallError(f"Symbolic links are not permitted in component archives: {name}")
+                    if member.is_dir() or not _is_selected(name, artifact):
+                        continue
+                    if name in seen:
+                        raise ComponentInstallError(f"Archive contains duplicate selected file path: {name}")
+                    seen.add(name)
+                    relative = _safe_relative_path(name)
                     if member.flag_bits & 0x1:
                         raise ComponentInstallError(f"Encrypted archive members are not supported: {name}")
                     total_size += member.file_size
@@ -248,10 +287,15 @@ class ComponentManager:
             with tarfile.open(archive_path, mode="r:gz") as archive:
                 for member in archive.getmembers():
                     name = member.name.rstrip("/")
-                    if not name or not member.isfile() or not _is_selected(name, artifact):
-                        if name and _is_selected(name, artifact) and (member.issym() or member.islnk()):
-                            raise ComponentInstallError(f"Links are not permitted in component archives: {name}")
+                    if not name:
                         continue
+                    if member.issym() or member.islnk() or member.isdev():
+                        raise ComponentInstallError(f"Links and special files are not permitted in component archives: {name}")
+                    if not member.isfile() or not _is_selected(name, artifact):
+                        continue
+                    if name in seen:
+                        raise ComponentInstallError(f"Archive contains duplicate selected file path: {name}")
+                    seen.add(name)
                     relative = _safe_relative_path(name)
                     total_size += member.size
                     if total_size > self.max_extracted_bytes:
@@ -261,15 +305,14 @@ class ComponentManager:
                         raise ComponentInstallError(f"Could not read selected archive member: {name}")
                     _copy_member(stream, destination.joinpath(*relative.parts))
                     selected.add(name)
-        if len(selected) != len(set(selected)):
-            raise ComponentInstallError("Archive contains duplicate selected file paths")
         return selected
 
     def _download(self, url: str, destination: Path, limit: int, allowed_hosts: tuple[str, ...]) -> None:
         request = urllib.request.Request(url, headers={"User-Agent": "GTMO component manager"})
         total = 0
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            opener = urllib.request.build_opener(_ApprovedRedirectHandler(allowed_hosts))
+            with opener.open(request, timeout=self.timeout_seconds) as response:
                 final = urlparse(response.geturl())
                 if final.scheme.lower() != "https" or (final.hostname or "").lower().rstrip(".") not in allowed_hosts:
                     raise ComponentInstallError("Official download redirected outside the approved HTTPS hosts")

@@ -1541,6 +1541,12 @@ def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, lis
 
 
 
+# ----- Persistent recovery checkpoint and Takeout part grouping -----
+
+CHECKPOINT_SCHEMA = 1
+TAKEOUT_PART_RE = re.compile(r"^(?P<group>.+)-(?P<part>\d{3,})$", re.IGNORECASE)
+
+
 class RecoveryCheckpoint:
     """Atomic, human-readable run journal. Filesystem/archive verification remains authoritative."""
 

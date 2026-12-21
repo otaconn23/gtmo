@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Mapping, Optional
 
 
@@ -80,7 +80,7 @@ def application_data_dir(
         xdg = variables.get("XDG_DATA_HOME")
         if xdg:
             candidate = Path(xdg).expanduser()
-            if candidate.is_absolute():
+            if PurePosixPath(xdg).is_absolute():
                 return candidate / app_name
         return user_home / ".local" / "share" / app_name
     raise ValueError(f"Unsupported operating system: {target.system}")

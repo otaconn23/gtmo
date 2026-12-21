@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from .models import MediaItem
+from .models import MediaItem, MetadataRecord
 
 
 def _album_key(value: Optional[str]) -> str:
@@ -96,11 +96,3 @@ def lookup_csv_date(
 ) -> Optional[datetime]:
     """Compatibility wrapper used by manifest/list generation."""
     return lookup_csv_match(csv_map, name, size, album)[0]
-
-
-
-
-# ----- Persistent recovery checkpoint and Takeout part grouping -----
-
-CHECKPOINT_SCHEMA = 1
-TAKEOUT_PART_RE = re.compile(r"^(?P<group>.+)-(?P<part>\d{3,})$", re.IGNORECASE)
