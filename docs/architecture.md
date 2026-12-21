@@ -10,8 +10,8 @@ The CLI remains usable during the transition. The GUI and CLI must call the same
 
 - Current source of truth: `gtmo.py`.
 - Current application version: 5.6.13.
-- Existing foundation includes typed records, configuration and run statistics, workflow recipes and operation blocks, tool protocols, a SQLite StateStore, and resumable processing records.
-- The current module also contains terminal presentation, prompting, global dashboard state, process invocation, and platform-specific tool handling. These are migration seams, not reasons to rewrite the processing engine wholesale.
+- Existing foundation includes typed records, configuration and run statistics, workflow recipes and operation blocks, tool protocols, a SQLite StateStore, and resumable processing records. The canonical media/configuration/run model definitions have now been extracted into `src/gtmo/domain/models.py` and imported by the legacy CLI.
+- The current module still contains terminal presentation, prompting, global dashboard state, most process invocation, and platform-specific tool handling. These are migration seams, not reasons to rewrite the processing engine wholesale.
 - Existing regression tests cover metadata-cache identity and batched Android transfer verification. Cross-platform CI is configured, but the current 12-job run was still queued at the time this plan was written.
 
 ## Target boundaries
@@ -27,6 +27,19 @@ Move responsibilities incrementally into a package. Keep `gtmo.py` as a compatib
 - `tests/`: regression, platform abstraction, component-management, workflow and GUI tests.
 
 Do not split functions merely to create many files. Extract cohesive responsibilities behind explicit interfaces.
+
+## Current extraction status
+
+The following foundations are now present in the package:
+
+- `application/events.py`: immutable progress, message, interaction and completion events shared by presentation adapters.
+- `application/cancellation.py`: cooperative cancellation token for safe workflow checkpoints.
+- `domain/models.py`: canonical media, metadata, configuration, manifest and run-statistics models, imported by the existing CLI to prevent parallel definitions.
+- `infrastructure/platform.py`: OS/architecture normalization and conventional per-user application-data paths.
+- `infrastructure/process.py`: shared argument-vector subprocess runner with normalized launch, timeout and nonzero-exit errors.
+- `infrastructure/components.py`: selective versioned installation from an explicitly approved HTTPS host, with archive SHA-256 validation, safe-path checks, extraction limits and licence-acceptance gating.
+
+These are foundations, not yet end-to-end integrations. The process runner has not replaced the CLI's existing ExifTool/ADB process calls. The component installer does not yet contain live publisher resolvers or release manifests and is not wired into workflows. The GUI is not yet implemented. The CLI remains the only complete user-facing application.
 
 ## Shared application services
 

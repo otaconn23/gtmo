@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- Introduce UI-neutral workflow events, user-interaction requests and cooperative cancellation contracts.
+- Add cross-platform OS/architecture detection, application-data paths and a shared subprocess runner foundation.
+- Add selective, versioned component installation with HTTPS source restrictions, SHA-256 verification, archive-path validation and explicit licence acceptance support.
+- Extract the canonical media, metadata, configuration and run-statistics models into `src/gtmo/domain/models.py`; keep the existing CLI importing the same definitions.
+- Add regression coverage for platform paths, process execution, component installation and model identity.
+
+
 ## 5.6.13
 - Remove the duplicate metadata-cache writer so cached media identities remain consistent.
 - Verify transferred Android files by SHA-256 in the existing 20-file remote batches; retain local files on mismatch or incomplete verification.

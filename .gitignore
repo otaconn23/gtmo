@@ -1,21 +1,68 @@
+# Python
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+ENV/
 .env
-*.db
-*.sqlite
-*.sqlite3
-*.log
-*.partial
-_stage_*/
-staging/
-output/
-Duplicates/
-json/
-manifest.json
-manifest.csv
-manifest_summary.txt
-list.csv
-audit.csv
-summary.txt
+.env.*
+!.env.example
+
+# Test, type-check and lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Build and packaging output
+/build/
+/dist/
+*.egg-info/
+pip-wheel-metadata/
+
+# Qt / PySide generated files
+.pyside6/
+.qt_for_python/
+*.qmlc
+*.jsc
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local runtime state and logs (root-level only)
+/state.db
+/state.db-shm
+/state.db-wal
+/*.sqlite
+/*.sqlite3
+/*.db
+/*.log
+/*.partial
+
+# GTMO-generated output folders (only at repository root)
+/output/
+/Duplicates/
+/json/
+/staging/
+/_stage_*/
+
+# GTMO-generated reports and manifest exports (root-level only)
+/manifest.json
+/manifest.csv
+/manifest_export.json
+/manifest_export.csv
+/manifest_export_summary.txt
+/manifest_summary.txt
+/list.csv
+/audit.csv
+/summary.txt
