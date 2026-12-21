@@ -11,13 +11,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build and test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    name: Build and test (Windows x64)
+    runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -37,31 +33,18 @@ jobs:
           cd src
           python -m PyInstaller --clean --noconfirm --windowed --name GTMO --paths . --distpath ../dist --workpath ../build/pyinstaller desktop_launcher.py
       - name: Package Windows application
-        if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path "dist/GTMO/*" -DestinationPath "GTMO-Windows-x64.zip"
-      - name: Package macOS application
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          ARCH="$(uname -m)"
-          ditto -c -k --sequesterRsrc --keepParent "dist/GTMO.app" "GTMO-macOS-${ARCH}.zip"
-      - name: Package Linux application
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cd dist
-          zip -qr ../GTMO-Linux-x86_64.zip GTMO
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.os }}
-          path: GTMO-*.zip
+          name: desktop-windows-x64
+          path: GTMO-Windows-x64.zip
           if-no-files-found: error
           retention-days: 14
 
   release:
-    name: Publish beta release
-    needs: build
+    name: Publish Windows beta release
+    needs: build-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,13 +52,10 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          pattern: desktop-*
+          name: desktop-windows-x64
           path: release-assets
-          merge-multiple: true
-      - name: Verify release assets
-        run: |
-          test "$(find release-assets -maxdepth 1 -type f -name 'GTMO-*.zip' | wc -l)" -eq 3
-          ls -lh release-assets
+      - name: Verify release asset
+        run: test -s release-assets/GTMO-Windows-x64.zip
       - name: Publish GTMO 5.7.0 beta
         uses: softprops/action-gh-release@v3
         with:
@@ -87,5 +67,5 @@ jobs:
           prerelease: true
           draft: false
           make_latest: false
-          files: release-assets/GTMO-*.zip
+          files: release-assets/GTMO-Windows-x64.zip
           fail_on_unmatched_files: true
