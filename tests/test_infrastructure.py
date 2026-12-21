@@ -213,5 +213,34 @@ class ComponentManagerTests(unittest.TestCase):
             self.assertFalse((base / "managed" / "android-platform-tools" / "37.0.1").exists())
 
 
+
+    def test_installs_companion_directory_and_renames_command_executable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive_path = base / "exiftool.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("package/exiftool(-k).exe", b"exiftool")
+                archive.writestr("package/exiftool_files/perl.dll", b"perl-runtime")
+                archive.writestr("unused/readme.txt", b"unused")
+            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            manager = ComponentManager(
+                base / "managed", allowed_hosts=("sourceforge.net",),
+                downloader=lambda url, destination, limit, hosts: destination.write_bytes(archive_path.read_bytes()),
+            )
+            artifact = ComponentArtifact(
+                component_id="exiftool", version="13.69", target="windows-x86_64",
+                source_url="https://sourceforge.net/projects/exiftool/files/exiftool-13.69_64.zip/download",
+                sha256=digest, archive_format="zip", executable="exiftool.exe",
+                include_paths=("package/exiftool(-k).exe", "package/exiftool_files/"),
+                required_files=("exiftool.exe", "package/exiftool_files/perl.dll"),
+                renames=(("package/exiftool(-k).exe", "exiftool.exe"),),
+            )
+            installed = manager.install(artifact)
+            self.assertTrue(installed.executable_path.is_file())
+            self.assertTrue((installed.directory / "package" / "exiftool_files" / "perl.dll").is_file())
+            self.assertFalse((installed.directory / "unused").exists())
+
+
+
 if __name__ == "__main__":
     unittest.main()

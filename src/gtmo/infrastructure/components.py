@@ -79,7 +79,7 @@ class ComponentArtifact:
     version: str
     target: str
     source_url: str
-    sha256: str
+    sha256: Optional[str]
     archive_format: str
     executable: str
     include_paths: tuple[str, ...]

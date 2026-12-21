@@ -24,7 +24,7 @@ from .components import (
 from .platform import application_data_dir, detect_platform
 
 
-EXIFTOOL_HOSTS = ("exiftool.sourceforge.net", "sourceforge.net", ".dl.sourceforge.net")
+EXIFTOOL_HOSTS = ("exiftool.sourceforge.net", "sourceforge.net", "downloads.sourceforge.net", ".dl.sourceforge.net")
 ANDROID_HOSTS = ("dl.google.com",)
 EXIFTOOL_VERSION_URL = "https://exiftool.sourceforge.net/ver.txt"
 EXIFTOOL_CHECKSUM_URL = "https://sourceforge.net/projects/exiftool/files/checksums-{version}.txt/download"
