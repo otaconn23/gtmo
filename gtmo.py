@@ -74,7 +74,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.3"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.4"
 SUB = "Validates and resumes Takeout processing, normalizes capture dates, and supports controlled ADB transfer loops."
 
 MNF_JSON = "manifest.json"
@@ -1306,21 +1306,27 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
         group_counts: dict[str, int] = {}
         group_infos: dict[str, list[zipfile.ZipInfo]] = {}
         group_errors: dict[str, str] = {}
-        total_group_members = 0
+        total_group_media = 0
 
-        # Read each central directory once to establish the single combined progress total.
+        # Read each central directory once to establish one combined MEDIA-only
+        # progress total. JSON sidecars and other archive entries remain in the
+        # manifest/cache; they simply do not inflate the media progress counter.
         for archive in group_archives:
             try:
                 with zipfile.ZipFile(archive, "r") as zf:
                     infos = [info for info in zf.infolist() if not info.is_dir()]
                 group_infos[archive.name] = infos
                 group_counts[archive.name] = len(infos)
-                total_group_members += len(infos)
+                total_group_media += sum(
+                    1 for info in infos
+                    if (safe := safe_member_path(info.filename)) is not None
+                    and safe.suffix.casefold() in MEDIA_EXTS
+                )
             except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
                 group_errors[archive.name] = str(exc)
 
         label_name = str(group.get("group") or group_archives[0].stem)
-        pb = Progress(f"Manifest {label_name[:22]}", total_group_members)
+        pb = Progress(f"Manifest media {label_name[:15]}", total_group_media)
         try:
             for archive in group_archives:
                 if archive.name in group_errors:
@@ -1333,17 +1339,18 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                 )
                 if cached is not None:
                     entries.extend(cached)
-                    pb.step(len(infos))
+                    pb.step(sum(1 for entry in cached if entry.ext.casefold() in MEDIA_EXTS))
                     cache_hits += 1
                     tool_label = "zipfile inventory (validated cache reused)"
                     sizes = [info.file_size for info in infos]
                 else:
                     rebuilt: list[ManifestEntry] = []
                     for info in infos:
-                        pb.step()
                         manifest_entry = _manifest_entry_from_zip(config, archive, info)
                         if manifest_entry is not None:
                             rebuilt.append(manifest_entry)
+                            if manifest_entry.ext.casefold() in MEDIA_EXTS:
+                                pb.step()
                     _write_zip_manifest_cache(config, archive, fingerprint, len(infos), rebuilt)
                     entries.extend(rebuilt)
                     cache_rebuilds += 1
@@ -1376,9 +1383,12 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                 and (low == "takeout" or low.startswith("takeout-"))):
             continue
         folder_files = [(base, filename) for base, _, names in walk(folder) for filename in names]
-        pb = Progress(f"Manifest folder {folder.name[:18]}", len(folder_files))
+        folder_media_count = sum(
+            1 for _, filename in folder_files
+            if Path(filename).suffix.casefold() in MEDIA_EXTS
+        )
+        pb = Progress(f"Manifest media {folder.name[:15]}", folder_media_count)
         for base, filename in folder_files:
-            pb.step()
             file_path = base / filename
             try:
                 relative = file_path.relative_to(config.target_dir).as_posix()
@@ -1394,6 +1404,8 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                 ext=ext, size=stat.st_size, modified=modified, crc=None,
                 album=album, is_json=(ext == ".json"),
             ))
+            if ext in MEDIA_EXTS:
+                pb.step()
         pb.done()
 
     ext_c = Counter(entry.ext or "<none>" for entry in entries)

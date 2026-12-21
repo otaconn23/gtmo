@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.2.4
+- Count only media files in archive/folder manifest progress; JSON and other entries remain inventoried without inflating the media total.
+
 ## 5.2.3
 - Cache validated ZIP manifests using archive fingerprints and entry digests to reuse unchanged inventories.
 
