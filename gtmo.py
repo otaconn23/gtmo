@@ -68,7 +68,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.3.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.4.0"
 SUB = "Unpacks Takeout exports, flattens folders, stamps true dates, and cleans duplicates."
 
 MNF_JSON = "manifest.json"
@@ -100,6 +100,9 @@ VIDEO_EXTS = {
 }
 MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
 
+DASHBOARD = None
+PLAIN_MODE = "--plain" in sys.argv
+
 
 def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
     """Print safely when the terminal encoding cannot represent a glyph."""
@@ -111,7 +114,10 @@ def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
 
 
 def msg(text: str, kind: str = "info") -> None:
-    """Colour-coded status line."""
+    """Send status to the live dashboard or the traditional console."""
+    if DASHBOARD:
+        DASHBOARD.message(text, kind)
+        return
     icon, colour = {
         "stage": ("▸", C), "success": ("✓", G), "warning": ("▲", Y),
         "error": ("✕", RD), "info": ("•", D),
@@ -139,6 +145,110 @@ def fdur(seconds: float) -> str:
     return f"{secs}s"
 
 
+class LiveDashboard:
+    """Optional Rich-powered terminal dashboard; pipeline and logs stay unchanged."""
+    def __init__(self):
+        self.console = self.live = self.progress = None
+        self.task_id = None
+        self.stage = "Starting"
+        self.events = []
+        self.completed = []
+        self.path = ""
+        self.started = time.monotonic()
+        self.current = self.total = 0
+        self.label = "Preparing"
+        self.rich_ok = False
+
+    def __enter__(self):
+        if PLAIN_MODE or not getattr(sys.stdout, "isatty", lambda: False)():
+            return self
+        try:
+            from rich.console import Console, Group
+            from rich.live import Live
+            from rich.panel import Panel
+            from rich.table import Table
+            from rich.text import Text
+            from rich.progress import Progress as RichProgress, BarColumn, TextColumn, TaskProgressColumn, MofNCompleteColumn, TimeRemainingColumn
+            self.Console, self.Group, self.Panel, self.Table, self.Text = Console, Group, Panel, Table, Text
+            self.console = Console()
+            self.progress = RichProgress(
+                TextColumn("[bold]{task.description}", table_column=None),
+                BarColumn(bar_width=None), TaskProgressColumn(), MofNCompleteColumn(),
+                TimeRemainingColumn(), expand=True, console=self.console,
+            )
+            self.task_id = self.progress.add_task("Waiting for first stage", total=1)
+            self.live = Live(self.render(), console=self.console, refresh_per_second=5, transient=False)
+            self.live.start()
+            self.rich_ok = True
+        except ImportError:
+            self.rich_ok = False
+        return self
+
+    def __exit__(self, *_):
+        if self.live:
+            self.live.stop()
+
+    def message(self, text: str, kind: str) -> None:
+        if kind == "stage":
+            self.stage = text
+            if " RUN — " in text:
+                self.path = text.split(" RUN — ", 1)[1]
+        if kind in ("success", "warning", "error"):
+            self.events.append((kind, text))
+            self.events = self.events[-5:]
+        self.refresh()
+
+    def start_progress(self, label: str, total: int) -> None:
+        self.label, self.current, self.total = label, 0, max(0, total)
+        if self.rich_ok:
+            self.progress.update(self.task_id, description=label, total=max(1, total), completed=0)
+        self.refresh()
+
+    def update_progress(self, current: int, total: int) -> None:
+        self.current, self.total = current, total
+        if self.rich_ok:
+            self.progress.update(self.task_id, total=max(1, total), completed=current)
+        self.refresh()
+
+    def finish_progress(self, label: str) -> None:
+        if label:
+            self.completed.append(label)
+            self.completed = self.completed[-6:]
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self.live:
+            self.live.update(self.render(), refresh=True)
+
+    def render(self):
+        if not self.rich_ok:
+            return "GTMO running"
+        grid = self.Table.grid(expand=True, padding=(0, 1))
+        grid.add_column(ratio=1)
+        grid.add_column(justify="right")
+        grid.add_row(self.Text("GTMO — Google Takeout Media Organizer", style="bold cyan"), self.Text(VER, style="bold"))
+        grid.add_row(self.Text(self.stage, style="bold"), self.Text("RUNNING", style="bold green"))
+        if self.path:
+            grid.add_row(self.Text(self.path, style="dim"), self.Text("", style="dim"))
+        elapsed = fdur(time.monotonic() - self.started)
+        rate = self.current / max(0.1, time.monotonic() - self.progress_started) if hasattr(self, "progress_started") else 0
+        grid.add_row(self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} files/s"), self.Text(f"Elapsed {elapsed}", style="dim"))
+        event_lines = []
+        for kind, value in self.events:
+            style = {"success": "green", "warning": "yellow", "error": "bold red"}[kind]
+            event_lines.append(self.Text(value, style=style, overflow="ellipsis"))
+        events = self.Group(*event_lines) if event_lines else self.Text("No warnings or completed stages yet", style="dim")
+        stage_lines = [self.Text(f"✓ {name}", style="green") for name in self.completed]
+        stage_lines.append(self.Text(f"● {self.label}", style="bold cyan"))
+        stages = self.Group(*stage_lines)
+        return self.Group(
+            self.Panel(grid, border_style="cyan", title="[bold]GTMO LIVE RUN[/bold]"),
+            self.Panel(stages, border_style="green", title="[bold]Processing stages[/bold]"),
+            self.Panel(self.progress, border_style="blue", title=f"[bold]{self.label}[/bold]"),
+            self.Panel(events, border_style="dim", title="[bold]Recent activity[/bold]"),
+        )
+
+
 class Progress:
     """Compact live progress bar with percent, count, ETA and elapsed time."""
     def __init__(self, label: str, total: int):
@@ -147,10 +257,16 @@ class Progress:
         self.last_draw = 0.0
         self.finished = self.total == 0
         self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) or os.name == "nt"
-        if self.total:
+        if DASHBOARD:
+            DASHBOARD.progress_started = self.started
+            DASHBOARD.start_progress(label, self.total)
+        elif self.total:
             self.draw(force=True)
 
     def draw(self, force: bool = False) -> None:
+        if DASHBOARD:
+            DASHBOARD.update_progress(self.current, self.total)
+            return
         now = time.monotonic()
         if not force and now - self.last_draw < 0.05 and self.current < self.total:
             return
@@ -177,7 +293,9 @@ class Progress:
         self.current = self.total
         self.finished = True
         self.draw(force=True)
-        if self.is_tty:
+        if DASHBOARD:
+            DASHBOARD.finish_progress(self.label)
+        elif self.is_tty:
             say("", flush=True)
 
 
@@ -536,21 +654,31 @@ class ExifToolImpl:
 
     def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool,
                     on_progress: Optional[Callable[[], None]] = None) -> set[str]:
-        """Write dates through one persistent ExifTool process, with a safe direct fallback.
+        """Batch same-timestamp files while retaining per-file failure accounting.
 
-        ExifTool startup is relatively expensive. -stay_open keeps one process alive while
-        per-file commands preserve precise failure accounting. UTF-8 arg input also protects
-        Windows filenames containing non-ASCII characters.
+        Identical capture times share one ExifTool execution. If a grouped write
+        reports an error, that group is retried file-by-file to identify failures.
+        Multiple group commands are submitted per pipe flush to reduce IPC overhead.
         """
         if not items:
             return set()
         if any("\n" in str(path) or "\r" in str(path) for path, _ in items):
             return self._write_direct(items, is_video, on_progress)
 
+        # Preserve first-seen timestamp order and bound argument-list size.
+        grouped = defaultdict(list)
+        for path, dt in items:
+            grouped[dt.strftime("%Y:%m:%d %H:%M:%S")].append((path, dt))
+        groups = []
+        limit = max(1, min(self.chunk_size, 100))
+        for group in grouped.values():
+            groups.extend(group[i:i + limit] for i in range(0, len(group), limit))
+
         flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
         failed: set[str] = set()
         proc = None
-        fallback_at = len(items)
+        done_groups = 0
+        pipe_batch = 25
         try:
             proc = subprocess.Popen(
                 [str(self.exe), "-charset", "filename=UTF8", "-stay_open", "True", "-@", "-"],
@@ -558,33 +686,50 @@ class ExifToolImpl:
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 creationflags=flags,
             )
-            for index, (path, dt) in enumerate(items, 1):
+            for base in range(0, len(groups), pipe_batch):
+                batch = groups[base:base + pipe_batch]
                 try:
-                    command = self._write_args(path, dt, is_video)
-                    proc.stdin.write("\n".join(command) + f"\n-execute{index}\n")
+                    payload = []
+                    for offset, group in enumerate(batch, 1):
+                        path, dt = group[0]
+                        command = self._write_args(path, dt, is_video)[:-1]
+                        command.extend(str(path) for path, _ in group)
+                        payload.extend(command)
+                        payload.append(f"-execute{base + offset}")
+                    proc.stdin.write("\n".join(payload) + "\n")
                     proc.stdin.flush()
+                except (OSError, ValueError, AttributeError):
+                    break
+
+                batch_ok = True
+                for offset, group in enumerate(batch, 1):
+                    index = base + offset
                     status, ready = None, False
                     while True:
                         line = proc.stdout.readline()
-                        if line == "":
-                            fallback_at = index - 1
+                        if not line:
+                            batch_ok = False
                             break
-                        if match := re.search(r"GTMO_STATUS=(-?\d+)", line):
+                        match = re.search(r"GTMO_STATUS=(-?\d+)", line)
+                        if match:
                             status = int(match.group(1))
                         if line.strip() == f"{{ready{index}}}":
                             ready = True
                             break
                     if not ready:
+                        batch_ok = False
                         break
+
                     if status is None or status != 0:
-                        failed.add(self._path_key(path))
-                    if on_progress:
-                        on_progress()
-                except (OSError, ValueError, AttributeError):
-                    fallback_at = index - 1
+                        failed.update(self._write_direct(group, is_video, on_progress))
+                    elif on_progress:
+                        for _ in group:
+                            on_progress()
+                    done_groups += 1
+                if not batch_ok:
                     break
         except (OSError, ValueError, subprocess.SubprocessError):
-            fallback_at = 0
+            pass
         finally:
             if proc is not None:
                 try:
@@ -605,8 +750,9 @@ class ExifToolImpl:
                         if stream and not stream.closed:
                             stream.close()
 
-        if fallback_at < len(items):
-            failed.update(self._write_direct(items[fallback_at:], is_video, on_progress))
+        # A missing ready marker means the remaining groups are uncertain; retry safely.
+        for group in groups[done_groups:]:
+            failed.update(self._write_direct(group, is_video, on_progress))
         return failed
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1880,7 +2026,10 @@ def discover_archives(target_dir: Path) -> list[Path]:
 def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
     """Build one preview plan, then reuse it for LIVE without rebuilding the manifest."""
     label = "DRY PREVIEW" if is_dry else "LIVE"
-    say(f"\n{INDENT}{C}{B}{label} RUN{R} {D}— {config.target_dir}{R}")
+    if DASHBOARD:
+        DASHBOARD.message(f"{label} RUN — {config.target_dir}", "stage")
+    else:
+        say(f"\n{INDENT}{C}{B}{label} RUN{R} {D}— {config.target_dir}{R}")
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
 
     if is_dry:
@@ -1986,6 +2135,24 @@ def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPl
     msg(f"Final accounting report: {summary_path}", "success")
     cleanup_staging(config, staging_dirs)
     return plan
+
+
+def run_with_ui(config: Config, stats: RunStats, is_dry: bool,
+                plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
+    """Run with Rich when available; --plain preserves the classic console."""
+    global DASHBOARD
+    if PLAIN_MODE:
+        return run_pass(config, stats, is_dry, plan)
+    ui = LiveDashboard()
+    with ui:
+        if ui.rich_ok:
+            DASHBOARD = ui
+        else:
+            msg("Rich is not installed or this is not an interactive terminal; using plain progress. Install with: pip install rich", "warning")
+        try:
+            return run_pass(config, stats, is_dry, plan)
+        finally:
+            DASHBOARD = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2389,7 +2556,7 @@ def main() -> None:
     )
 
     preview_stats = RunStats()
-    plan = run_pass(cfg, preview_stats, is_dry=True)
+    plan = run_with_ui(cfg, preview_stats, is_dry=True)
     print_summary(cfg, preview_stats, "DRY PREVIEW")
 
     if not prompt_bool("Proceed with LIVE processing? This will extract/move media and apply dates", default=False):
@@ -2398,7 +2565,7 @@ def main() -> None:
 
     live_stats = RunStats()
     try:
-        run_pass(cfg, live_stats, is_dry=False, plan=plan)
+        run_with_ui(cfg, live_stats, is_dry=False, plan=plan)
     except Exception as exc:
         msg(f"LIVE stopped safely: {exc}", "error")
         return

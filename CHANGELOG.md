@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.4.0
+- Add the live Rich dashboard and a shared runner for progress-aware workflows.
+
 ## 4.3.0
 - Add structured metadata records/accounting, archive discovery, legacy metadata loading and run-plan validation.
 
