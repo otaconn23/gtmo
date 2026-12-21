@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """GTMO — Google Takeout Media Organizer.
 
-Unpacks Google Takeout ZIP archives (via 7-Zip or Python zipfile), generates a
-manifest (JSON, CSV entries table, and readable summary text), reads manifest.csv
-back in and builds a unified list.csv ledger with attention items floated to the
-top, flattens media into album folders with duplicate handling, resolves true
-capture dates from metadata.csv / filename / JSON sidecars / embedded EXIF tags,
-stamps metadata only when missing or differing, and syncs OS timestamps.
+Unpacks Google Takeout ZIP archives (via 7-Zip or Python zipfile), stores
+validated manifests, worklists and recovery state in one SQLite database, and
+writes consolidated audit.csv and summary.txt files beside the separately
+supplied metadata.csv. It flattens media into album folders, resolves true
+capture dates from metadata.csv / filenames / JSON sidecars / embedded tags,
+stamps supported metadata fields, and synchronizes Windows filesystem dates.
 
 Album names are derived dynamically from the Takeout archive path structure —
 nothing is hardcoded.
@@ -23,6 +23,8 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - Reversible JSON sidecar archiving to ./json
 - Per-ZIP validated manifest caching and logical multi-part progress
 - Per-entry resumable extraction with .partial files and size/CRC verification
+- One root-level SQLite state database with legacy migration
+- Root-level consolidated audit.csv and summary.txt (no reports subfolder)
 - Interactive CLI with prompts (no flags required)
 """
 
@@ -43,6 +45,8 @@ import time
 import zipfile
 import zlib
 import tempfile
+import sqlite3
+from contextlib import contextmanager
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -74,15 +78,18 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.4"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.5"
 SUB = "Validates and resumes Takeout processing, normalizes capture dates, and supports controlled ADB transfer loops."
 
-MNF_JSON = "manifest.json"
-MNF_CSV = "manifest.csv"
-MNF_TXT = "manifest_summary.txt"
+MNF_JSON = "manifest_export.json"
+MNF_CSV = "manifest_export.csv"
+MNF_TXT = "manifest_export_summary.txt"
 LIST_CSV = "list.csv"
 METADATA_CSV_NAME = "metadata.csv"
-REPORT_DIR_NAME = "GTMO_Reports"
+REPORT_DIR_NAME = "GTMO_Reports"  # legacy import location only
+STATE_DB_NAME = "state.db"
+AUDIT_FILE_NAME = "audit.csv"
+SUMMARY_FILE_NAME = "summary.txt"
 DEFAULT_LOG_NAME = "log.txt"
 INDENT = "  "
 PROGRESS_LABEL_WIDTH = 30
@@ -534,7 +541,12 @@ class Config:
 
     @property
     def report_dir(self) -> Path:
-        return self.target_dir / REPORT_DIR_NAME
+        """Current output root: the same folder as the separately downloaded metadata.csv."""
+        return self.target_dir
+
+    @property
+    def state_db(self) -> Path:
+        return self.target_dir / STATE_DB_NAME
 
     @property
     def manifest_json(self) -> Path:
@@ -555,6 +567,612 @@ class Config:
     @property
     def default_log(self) -> Path:
         return self.report_dir / DEFAULT_LOG_NAME
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CENTRAL PERSISTENT STATE (SQLite)
+# ═══════════════════════════════════════════════════════════════════════════
+
+_STATE_STORE = None
+
+
+class StateStore:
+    """Single durable store for manifests, worklists, stage journal and migration.
+
+    The database is deliberately placed beside the separately downloaded
+    metadata.csv. SQLite transactions use FULL synchronous writes; the program
+    never relies on a checkpoint alone when deciding that a file is complete.
+    """
+
+    SCHEMA_VERSION = 2
+
+    def __init__(self, target_dir: Path):
+        self.target_dir = target_dir.resolve()
+        self.path = self.target_dir / STATE_DB_NAME
+        self.target_dir.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    @contextmanager
+    def _connection(self, write: bool = False):
+        conn = sqlite3.connect(str(self.path), timeout=60)
+        try:
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA synchronous=FULL")
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            if write:
+                conn.commit()
+        except Exception:
+            if write:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _initialize(self) -> None:
+        with self._connection(write=True) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS db_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS manifest_cache (
+                    archive_key TEXT PRIMARY KEY,
+                    archive_name TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS manifest_snapshot (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    fingerprint TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    entries_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS manifest_entries (
+                    archive_name TEXT NOT NULL,
+                    src TEXT NOT NULL,
+                    member_path TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (archive_name, src, member_path)
+                );
+                CREATE TABLE IF NOT EXISTS worklists (
+                    fingerprint TEXT PRIMARY KEY,
+                    row_count INTEGER NOT NULL,
+                    rows_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS work_items (
+                    item_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS legacy_work_items (
+                    item_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    workflow TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    last_stage TEXT
+                );
+                CREATE TABLE IF NOT EXISTS stage_events (
+                    run_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, stage)
+                );
+                CREATE TABLE IF NOT EXISTS archive_progress (
+                    archive_key TEXT PRIMARY KEY,
+                    group_name TEXT,
+                    status TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS extraction_entries (
+                    archive_key TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
+                    member_size INTEGER,
+                    member_crc TEXT,
+                    status TEXT NOT NULL,
+                    output_path TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (archive_key, member_name)
+                );
+                CREATE TABLE IF NOT EXISTS operation_status (
+                    item_key TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (item_key, operation)
+                );
+                CREATE TABLE IF NOT EXISTS metadata_cache (
+                    source_path TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    records_json TEXT NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS legacy_imports (
+                    source_path TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    byte_count INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    contents BLOB NOT NULL,
+                    imported_at TEXT NOT NULL
+                );
+            """)
+            conn.execute(
+                "INSERT INTO db_meta(key,value) VALUES('schema_version',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(self.SCHEMA_VERSION),),
+            )
+            conn.execute(
+                "INSERT INTO db_meta(key,value) VALUES('target_dir',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(self.target_dir),),
+            )
+
+    def get_json(self, key: str, default=None):
+        with self._connection() as conn:
+            row = conn.execute("SELECT value FROM db_meta WHERE key=?", (key,)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row[0])
+        except (ValueError, TypeError):
+            return default
+
+    def set_json(self, key: str, value) -> None:
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO db_meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, payload)
+            )
+
+    def put_manifest_cache(self, archive: Path, payload: dict) -> None:
+        key = str(archive.resolve()).casefold()
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO manifest_cache(archive_key,archive_name,payload_json,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(archive_key) DO UPDATE SET archive_name=excluded.archive_name, "
+                "payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+                (key, archive.name, json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def get_manifest_cache(self, archive: Path) -> Optional[dict]:
+        key = str(archive.resolve()).casefold()
+        with self._connection() as conn:
+            row = conn.execute("SELECT payload_json FROM manifest_cache WHERE archive_key=?", (key,)).fetchone()
+        if not row:
+            return None
+        try:
+            payload = json.loads(row[0])
+            return payload if isinstance(payload, dict) else None
+        except (ValueError, TypeError):
+            return None
+
+    def save_manifest_snapshot(self, summary, entries: list) -> None:
+        serial_entries = [entry.__dict__ for entry in entries]
+        fingerprint = hashlib.sha256(
+            json.dumps(serial_entries, ensure_ascii=False, sort_keys=True, default=str,
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        summary_payload = summary.__dict__ if hasattr(summary, "__dict__") else summary
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO manifest_snapshot(id,fingerprint,summary_json,entries_json,updated_at) "
+                "VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint, "
+                "summary_json=excluded.summary_json, entries_json=excluded.entries_json, updated_at=excluded.updated_at",
+                (fingerprint, json.dumps(summary_payload, ensure_ascii=False, default=str),
+                 json.dumps(serial_entries, ensure_ascii=False, default=str),
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def get_migrated_manifest_entries(self, archive_name: str) -> list:
+        """Return old manifest rows imported from manifest.json/manifest.csv."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM manifest_entries WHERE archive_name=? AND src='zip' ORDER BY member_path",
+                (archive_name,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            try:
+                payload = json.loads(row[0])
+                result.append(ManifestEntry(
+                    src="zip", archive=archive_name, path=str(payload.get("path", "")),
+                    name=str(payload.get("name", "")), ext=str(payload.get("ext", "")).casefold(),
+                    size=(int(payload["size"]) if payload.get("size") not in (None, "") else None),
+                    modified=str(payload.get("modified", "")) or None,
+                    crc=str(payload.get("crc", "")).upper() or None,
+                    album=str(payload.get("album", "")) or None,
+                    is_json=bool(payload.get("is_json", False)),
+                ))
+            except (ValueError, TypeError, KeyError):
+                return []
+        return result
+
+    def save_worklist(self, fingerprint: str, rows: list) -> None:
+        serial = []
+        now = datetime.now().isoformat(timespec="seconds")
+        for row in rows:
+            data = dict(row.__dict__)
+            for key in ("target_date", "current_date"):
+                if data.get(key):
+                    data[key] = data[key].isoformat()
+            serial.append(data)
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO worklists(fingerprint,row_count,rows_json,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(fingerprint) DO UPDATE SET row_count=excluded.row_count, "
+                "rows_json=excluded.rows_json, updated_at=excluded.updated_at",
+                (fingerprint, len(serial), json.dumps(serial, ensure_ascii=False, separators=(",", ":")), now),
+            )
+            conn.execute("DELETE FROM work_items")
+            for index, data in enumerate(serial):
+                item_key = str(data.get("item_id", index))
+                conn.execute(
+                    "INSERT OR REPLACE INTO work_items(item_key,payload_json,updated_at) VALUES(?,?,?)",
+                    (item_key, json.dumps(data, ensure_ascii=False, separators=(",", ":")), now),
+                )
+
+    def load_legacy_work_items(self) -> list[dict]:
+        """Return prior-version list.csv rows imported during the one-time migration."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM legacy_work_items ORDER BY rowid"
+            ).fetchall()
+        result = []
+        for (payload,) in rows:
+            try:
+                data = json.loads(payload)
+                if isinstance(data, dict):
+                    result.append(data)
+            except (ValueError, TypeError):
+                return []
+        return result
+
+    def clear_legacy_work_items(self) -> None:
+        with self._connection(write=True) as conn:
+            conn.execute("DELETE FROM legacy_work_items")
+
+    def load_worklist(self, fingerprint: str) -> Optional[list]:
+        with self._connection() as conn:
+            row = conn.execute("SELECT row_count,rows_json FROM worklists WHERE fingerprint=?", (fingerprint,)).fetchone()
+        if not row:
+            return None
+        try:
+            raw = json.loads(row[1])
+            if not isinstance(raw, list) or len(raw) != int(row[0]):
+                return None
+            result = []
+            for data in raw:
+                for key in ("target_date", "current_date"):
+                    if data.get(key):
+                        data[key] = datetime.fromisoformat(data[key])
+                result.append(ListRow(**data))
+            return result
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def record_stage(self, run_id: str, workflow: str, stage: str, status: str,
+                     details: Optional[dict] = None, started_at: Optional[str] = None) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        details_json = json.dumps(details or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(run_id,workflow,status,started_at,last_stage) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,last_stage=excluded.last_stage",
+                (run_id, workflow, "in_progress", started_at or now, stage),
+            )
+            conn.execute(
+                "INSERT INTO stage_events(run_id,stage,status,details_json,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(run_id,stage) DO UPDATE SET status=excluded.status,details_json=excluded.details_json,updated_at=excluded.updated_at",
+                (run_id, stage, status, details_json, now),
+            )
+
+    def finish_run(self, run_id: str, status: str) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connection(write=True) as conn:
+            conn.execute("UPDATE runs SET status=?,finished_at=? WHERE run_id=?", (status, now, run_id))
+
+    def record_archive_progress(self, archive: Path, **details) -> None:
+        key = str(archive.resolve()).casefold()
+        now = datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps(details, ensure_ascii=False, separators=(",", ":"), default=str)
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO archive_progress(archive_key,group_name,status,details_json,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(archive_key) DO UPDATE SET group_name=excluded.group_name,status=excluded.status,"
+                "details_json=excluded.details_json,updated_at=excluded.updated_at",
+                (key, details.get("group"), details.get("status", "in_progress"), payload, now),
+            )
+
+    def record_extraction_entry(self, archive: Path, member: str, size: int, crc: int,
+                                status: str, output_path: Optional[Path]) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO extraction_entries(archive_key,member_name,member_size,member_crc,status,output_path,updated_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(archive_key,member_name) DO UPDATE SET "
+                "member_size=excluded.member_size,member_crc=excluded.member_crc,status=excluded.status,"
+                "output_path=excluded.output_path,updated_at=excluded.updated_at",
+                (str(archive.resolve()).casefold(), member, size, f"{crc:08X}", status,
+                 str(output_path) if output_path else None, now),
+            )
+
+    def record_extraction_entries(self, entries: list[tuple[Path, str, int, int, str, Optional[Path]]]) -> None:
+        """Persist a small group of per-entry extraction results in one transaction."""
+        if not entries:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        rows = [
+            (str(archive.resolve()).casefold(), member, size, f"{crc:08X}", status,
+             str(output_path) if output_path else None, now)
+            for archive, member, size, crc, status, output_path in entries
+        ]
+        with self._connection(write=True) as conn:
+            conn.executemany(
+                "INSERT INTO extraction_entries(archive_key,member_name,member_size,member_crc,status,output_path,updated_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(archive_key,member_name) DO UPDATE SET "
+                "member_size=excluded.member_size,member_crc=excluded.member_crc,status=excluded.status,"
+                "output_path=excluded.output_path,updated_at=excluded.updated_at",
+                rows,
+            )
+
+    def record_operation(self, item_key: str, operation: str, status: str, details: Optional[dict] = None) -> None:
+        self.record_operations([(item_key, operation, status, details or {})])
+
+    def record_operations(self, operations: list[tuple[str, str, str, dict]]) -> None:
+        """Persist per-file operation outcomes using one SQLite transaction."""
+        if not operations:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        rows = [
+            (item_key, operation, status,
+             json.dumps(details or {}, ensure_ascii=False, separators=(",", ":"), default=str), now)
+            for item_key, operation, status, details in operations
+        ]
+        with self._connection(write=True) as conn:
+            conn.executemany(
+                "INSERT INTO operation_status(item_key,operation,status,details_json,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(item_key,operation) DO UPDATE SET status=excluded.status,details_json=excluded.details_json,updated_at=excluded.updated_at",
+                rows,
+            )
+
+    def count_rows(self, table: str) -> int:
+        allowed = {"manifest_cache", "work_items", "extraction_entries", "operation_status"}
+        if table not in allowed:
+            return 0
+        with self._connection() as conn:
+            row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+        return int(row[0]) if row else 0
+
+    def load_metadata_cache(self, path: Path, sha256: str) -> Optional[list]:
+        key = str(path.resolve()).casefold()
+        with self._connection() as conn:
+            row = conn.execute("SELECT sha256,records_json,row_count FROM metadata_cache WHERE source_path=?", (key,)).fetchone()
+        if not row or row[0] != sha256:
+            return None
+        try:
+            records = json.loads(row[1])
+            if not isinstance(records, list) or len(records) != int(row[2]):
+                return None
+            return [MetadataRecord(
+                source_file=str(r["source_file"]), row_number=int(r["row_number"]),
+                name=str(r["name"]), size=(int(r["size"]) if r.get("size") is not None else None),
+                album=(str(r["album"]) if r.get("album") else None),
+                taken_dt=(datetime.fromisoformat(r["taken_dt"]) if r.get("taken_dt") else None),
+            ) for r in records]
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def save_metadata_cache(self, path: Path, sha256: str, records: list) -> None:
+        key = str(path.resolve()).casefold()
+        serial = [{
+            "source_file": r.source_file, "row_number": r.row_number, "name": r.name,
+            "size": r.size, "album": r.album, "taken_dt": r.taken_dt.isoformat() if r.taken_dt else None,
+        } for r in records]
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO metadata_cache(source_path,sha256,records_json,row_count,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(source_path) DO UPDATE SET sha256=excluded.sha256,records_json=excluded.records_json,"
+                "row_count=excluded.row_count,updated_at=excluded.updated_at",
+                (key, sha256, json.dumps(serial, ensure_ascii=False, separators=(",", ":")), len(serial),
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def _legacy_import_one(self, path: Path) -> bool:
+        try:
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            rel = path.resolve().relative_to(self.target_dir).as_posix()
+        except (OSError, ValueError):
+            return False
+        kind = path.suffix.casefold().lstrip(".") or "unknown"
+        text = None
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO legacy_imports(source_path,sha256,byte_count,kind,contents,imported_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(source_path) DO UPDATE SET sha256=excluded.sha256,byte_count=excluded.byte_count,"
+                "kind=excluded.kind,contents=excluded.contents,imported_at=excluded.imported_at",
+                (rel, digest, len(raw), kind, sqlite3.Binary(raw), now),
+            )
+            lower = path.name.casefold()
+            # Import old recovery checkpoint, preserving all information in the DB.
+            if lower in ("gtmo_recovery.json", "recovery.json") and text:
+                try:
+                    payload = json.loads(text)
+                    conn.execute(
+                        "INSERT INTO db_meta(key,value) VALUES('recovery_checkpoint',?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (json.dumps(payload, ensure_ascii=False, separators=(",", ":")),),
+                    )
+                except ValueError:
+                    pass
+            # Import old manifest entries into the normalized state table.
+            if lower == "manifest.json" and text:
+                try:
+                    payload = json.loads(text)
+                    for entry in payload.get("entries", []):
+                        if isinstance(entry, dict) and entry.get("archive") and entry.get("path"):
+                            archive_name = str(entry.get("archive"))
+                            member_path = str(entry.get("path"))
+                            conn.execute(
+                                "INSERT OR REPLACE INTO manifest_entries(archive_name,src,member_path,payload_json) VALUES(?,?,?,?)",
+                                (archive_name, str(entry.get("src", "")), member_path,
+                                 json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)),
+                            )
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            if lower == "manifest.csv" and text:
+                try:
+                    for row in csv.DictReader(text.splitlines()):
+                        if row.get("archive") and row.get("path"):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO manifest_entries(archive_name,src,member_path,payload_json) VALUES(?,?,?,?)",
+                                (str(row.get("archive")), str(row.get("src", "")), str(row.get("path")),
+                                 json.dumps(row, ensure_ascii=False, separators=(",", ":"))),
+                            )
+                except (csv.Error, TypeError):
+                    pass
+            if lower == "list.csv" and text:
+                try:
+                    for index, row in enumerate(csv.DictReader(text.splitlines())):
+                        key = "legacy-work:" + str(row.get("item_id") or index)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO legacy_work_items(item_key,payload_json,updated_at) VALUES(?,?,?)",
+                            (key, json.dumps(row, ensure_ascii=False, separators=(",", ":")), now),
+                        )
+                except (csv.Error, TypeError):
+                    pass
+            if "manifest_cache" in [part.casefold() for part in path.parts] and lower.endswith(".json") and text:
+                try:
+                    payload = json.loads(text)
+                    archive_name = str(payload.get("archive_name", ""))
+                    archive = self.target_dir / archive_name
+                    if archive_name and isinstance(payload.get("entries"), list):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO manifest_cache(archive_key,archive_name,payload_json,updated_at) VALUES(?,?,?,?)",
+                            (str(archive.resolve()).casefold(), archive_name,
+                             json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now),
+                        )
+                except (ValueError, TypeError, OSError):
+                    pass
+        return True
+
+    def migrate_legacy(self) -> dict:
+        """Import previous JSON/CSV/checkpoint/cache architecture before retiring it.
+
+        All source bytes are first retained in legacy_imports. Only after every
+        artifact is imported and PRAGMA integrity_check reports 'ok' are the old
+        generated files removed. metadata.csv, ZIPs, stage folders, album folders
+        and the reversible ./json sidecar archive are never removed here.
+        """
+        legacy_dir = self.target_dir / REPORT_DIR_NAME
+        known_root_names = {
+            "manifest.json", "manifest.csv", "manifest_summary.txt", "list.csv",
+            "gtmo_recovery.json", "gtmo_audit.csv", "gtmo_summary.txt",
+            "metadata_accounting.csv", "date_repair_report.csv", "date_repair_summary.txt",
+            "log.txt", "run_summary.txt", "reconcile_report.txt",
+        }
+        sources = []
+        if legacy_dir.is_dir():
+            generated_suffixes = {".json", ".csv", ".txt", ".log"}
+            sources.extend(
+                p for p in legacy_dir.rglob("*")
+                if p.is_file() and (p.suffix.casefold() in generated_suffixes)
+            )
+        sources.extend(
+            p for p in self.target_dir.iterdir()
+            if p.is_file() and (p.name.casefold() in known_root_names or
+                                (p.name.casefold().startswith("reconcile_report") and p.suffix.casefold() == ".txt"))
+        )
+        # Do not import the new database or user media/metadata.
+        sources = sorted({p.resolve() for p in sources if p.resolve() != self.path.resolve()}, key=lambda p: str(p).casefold())
+        if not sources:
+            return {"imported": 0, "removed": 0, "failed": 0}
+        imported_paths = []
+        failed = []
+        for path in sources:
+            if self._legacy_import_one(path):
+                imported_paths.append(path)
+            else:
+                failed.append(path)
+        blob_errors = []
+        with self._connection() as conn:
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            cursor = conn.execute(
+                "SELECT source_path,sha256,byte_count,contents FROM legacy_imports"
+            )
+            imported_count = 0
+            for source_path, expected_sha, expected_bytes, contents in cursor:
+                imported_count += 1
+                raw_copy = bytes(contents)
+                if len(raw_copy) != int(expected_bytes) or hashlib.sha256(raw_copy).hexdigest() != expected_sha:
+                    blob_errors.append(source_path)
+        if integrity != "ok" or failed or blob_errors:
+            return {"imported": len(imported_paths), "removed": 0,
+                    "failed": len(failed) + len(blob_errors), "integrity": integrity,
+                    "backup_verification_failures": blob_errors[:10]}
+        removed = 0
+        # Deletion is limited to generated legacy artifacts that were copied into
+        # SQLite and integrity-checked. This removes the old reports folder rather
+        # than leaving a second active state system beside state.db.
+        for path in imported_paths:
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                failed.append(path)
+        if legacy_dir.is_dir():
+            for folder in sorted((p for p in legacy_dir.rglob("*") if p.is_dir()),
+                                 key=lambda p: len(p.parts), reverse=True):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+            try:
+                legacy_dir.rmdir()
+            except OSError:
+                pass
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO db_meta(key,value) VALUES('legacy_migration_completed',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps({"at": datetime.now().isoformat(timespec="seconds"),
+                             "imported": len(imported_paths), "removed": removed,
+                             "legacy_import_count": imported_count}),),
+            )
+        return {"imported": len(imported_paths), "removed": removed,
+                "failed": len(failed), "integrity": integrity}
+
+
+def get_state_store(target_dir: Path) -> StateStore:
+    global _STATE_STORE
+    resolved = target_dir.resolve()
+    if _STATE_STORE is None or _STATE_STORE.target_dir != resolved:
+        _STATE_STORE = StateStore(resolved)
+    return _STATE_STORE
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TOOL PROTOCOLS & IMPLEMENTATIONS
@@ -1201,12 +1819,23 @@ def _read_zip_manifest_cache(
     config: Config, archive: Path, inventory_fingerprint: str,
     member_count: int, safe_member_count: int,
 ) -> Optional[list[ManifestEntry]]:
-    """Return cached rows only when the current ZIP listing and cache contents verify."""
-    cache_path = _manifest_cache_path(config, archive)
-    if not cache_path.is_file():
+    """Load a per-part inventory from SQLite only when the ZIP listing verifies."""
+    store = get_state_store(config.target_dir)
+    payload = store.get_manifest_cache(archive)
+    if payload is None:
+        # One-time fallback for old 5.2.3/5.2.4 cache files in GTMO_Reports.
+        readable = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:64].strip("._-") or "archive"
+        digest = hashlib.sha256(str(archive.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
+        legacy_path = config.target_dir / REPORT_DIR_NAME / MANIFEST_CACHE_DIR_NAME / f"{readable}_{digest}.json"
+        if legacy_path.is_file():
+            try:
+                payload = json.loads(legacy_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                payload = None
+
+    if not isinstance(payload, dict):
         return None
     try:
-        payload = json.loads(cache_path.read_text(encoding="utf-8"))
         raw_entries = payload.get("entries")
         if not isinstance(raw_entries, list):
             return None
@@ -1222,7 +1851,6 @@ def _read_zip_manifest_cache(
             return None
         if payload.get("entries_sha256") != _manifest_entries_digest(raw_entries):
             return None
-
         entries: list[ManifestEntry] = []
         for raw in raw_entries:
             if not isinstance(raw, dict) or raw.get("src") != "zip":
@@ -1242,6 +1870,8 @@ def _read_zip_manifest_cache(
                 album=(str(raw["album"]) if raw.get("album") else None),
                 is_json=bool(raw.get("is_json", False)),
             ))
+        # If the validated payload came from a legacy JSON cache, promote it to DB.
+        store.put_manifest_cache(archive, payload)
         return entries
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return None
@@ -1251,9 +1881,10 @@ def _write_zip_manifest_cache(
     config: Config, archive: Path, inventory_fingerprint: str,
     member_count: int, entries: list[ManifestEntry],
 ) -> None:
+    """Persist a validated per-ZIP inventory in the single SQLite state file."""
     cache_entries = [entry.__dict__ for entry in entries]
     stat = archive.stat()
-    _atomic_write_json(_manifest_cache_path(config, archive), {
+    payload = {
         "schema": MANIFEST_CACHE_SCHEMA,
         "application": APP,
         "version": VER,
@@ -1264,7 +1895,8 @@ def _write_zip_manifest_cache(
         "member_count": member_count,
         "entries_sha256": _manifest_entries_digest(cache_entries),
         "entries": cache_entries,
-    })
+    }
+    get_state_store(config.target_dir).put_manifest_cache(archive, payload)
 
 
 def _manifest_entry_from_zip(config: Config, archive: Path, info: zipfile.ZipInfo) -> Optional[ManifestEntry]:
@@ -1285,6 +1917,43 @@ def _manifest_entry_from_zip(config: Config, archive: Path, info: zipfile.ZipInf
     )
 
 
+def _validated_legacy_manifest_entries(
+    archive: Path, infos: list[zipfile.ZipInfo], legacy_entries: list[ManifestEntry]
+) -> Optional[list[ManifestEntry]]:
+    """Accept a legacy manifest only if every safe ZIP member matches name, size and CRC."""
+    safe_members = {}
+    for info in infos:
+        relative = safe_member_path(info.filename)
+        if relative is not None:
+            key = relative.as_posix().casefold()
+            if key in safe_members:
+                return None
+            safe_members[key] = info
+    if len(legacy_entries) != len(safe_members):
+        return None
+    migrated = {}
+    for entry in legacy_entries:
+        if entry.src != "zip" or entry.archive.casefold() != archive.name.casefold():
+            return None
+        relative = safe_member_path(entry.path)
+        if relative is None:
+            return None
+        key = relative.as_posix().casefold()
+        info = safe_members.get(key)
+        if info is None or key in migrated:
+            return None
+        if entry.size != info.file_size or not entry.crc or entry.crc.upper() != f"{info.CRC:08X}":
+            return None
+        migrated[key] = ManifestEntry(
+            src="zip", archive=archive.name, path=relative.as_posix(), name=relative.name,
+            ext=relative.suffix.casefold(), size=info.file_size, modified=entry.modified,
+            crc=f"{info.CRC:08X}", album=entry.album, is_json=(relative.suffix.casefold() == ".json"),
+        )
+    if len(migrated) != len(safe_members):
+        return None
+    return list(migrated.values())
+
+
 def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple[ManifestSummary, list[ManifestEntry]]:
     """Build a combined manifest, validating/reusing per-ZIP inventories where possible.
 
@@ -1299,6 +1968,7 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
     archive_stats: list[dict] = []
     archives = discover_archives(config.target_dir)
     groups = group_takeout_archives(archives)
+    store = get_state_store(config.target_dir)
     cache_hits = cache_rebuilds = 0
 
     for group in groups:
@@ -1344,6 +2014,25 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
                     tool_label = "zipfile inventory (validated cache reused)"
                     sizes = [info.file_size for info in infos]
                 else:
+                    # Promote a legacy combined manifest into the new DB only when
+                    # its entire per-ZIP member inventory matches the live central directory.
+                    migrated = _validated_legacy_manifest_entries(
+                        archive, infos, store.get_migrated_manifest_entries(archive.name)
+                    )
+                    if migrated is not None:
+                        _write_zip_manifest_cache(config, archive, fingerprint, len(infos), migrated)
+                        entries.extend(migrated)
+                        cache_hits += 1
+                        pb.step(sum(1 for entry in migrated if entry.ext.casefold() in MEDIA_EXTS))
+                        tool_label = "legacy manifest (fully validated and imported to state.db)"
+                        sizes = [info.file_size for info in infos]
+                        stat = archive.stat()
+                        archive_stats.append({
+                            "archive": archive.name, "tool": tool_label,
+                            "archive_bytes": stat.st_size, "file_count": len(infos),
+                            "uncompressed_bytes": sum(sizes), "inventory_sha256": fingerprint,
+                        })
+                        continue
                     rebuilt: list[ManifestEntry] = []
                     for info in infos:
                         manifest_entry = _manifest_entry_from_zip(config, archive, info)
@@ -1440,6 +2129,7 @@ def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple
         sample_repeated_filenames=dict(sorted(repeated.items(), key=lambda pair: len(pair[1]), reverse=True)[:15]),
         sample_json_paths=j_ex, sample_media_paths=m_ex,
     )
+    get_state_store(config.target_dir).save_manifest_snapshot(summary, entries)
     if archives:
         msg(
             f"Manifest inventory check: {cache_hits:,} ZIP part(s) reused, "
@@ -1540,32 +2230,37 @@ def _csv_value(row: dict, *names: str) -> str:
 
 
 def find_metadata_csvs(config: Config, extra_roots: Optional[list[Path]] = None) -> list[Path]:
-    """Find the canonical metadata.csv (and numbered/variant copies) safely."""
-    roots = [config.target_dir] + (extra_roots or [])
+    """Find separately downloaded metadata.csv files at the selected root only.
+
+    Takeout ZIPs and extracted Takeout subfolders are not searched for metadata.csv;
+    the user downloads this inventory separately beside the archives.
+    """
+    # Google Takeout metadata.csv is downloaded separately into the selected target root.
+    # Ignore extra_roots deliberately; never search extracted Takeout folders or ZIPs.
+    roots = [config.target_dir]
     seen_roots, seen_files, found = set(), set(), []
     for root in roots:
-        if not root.exists():
+        if not root.is_dir():
             continue
         root_key = str(root.resolve()).casefold()
         if root_key in seen_roots:
             continue
         seen_roots.add(root_key)
-        for dp, dirs, files in walk(root):
-            dirs[:] = [d for d in dirs if d.casefold() not in
-                       ("gtmo_reports", "json", "duplicates") and
-                       (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
-            for filename in files:
-                low = filename.casefold()
-                # Canonical name is metadata.csv; retain support for Windows copies
-                # such as metadata (1).csv and tool-generated metadata_*.csv.
-                if not (low == METADATA_CSV_NAME or
-                        (low.startswith("metadata") and low.endswith(".csv"))):
-                    continue
-                path = dp / filename
-                key = str(path.resolve()).casefold()
-                if key not in seen_files:
-                    seen_files.add(key)
-                    found.append(path)
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for path in children:
+            if not path.is_file():
+                continue
+            low = path.name.casefold()
+            if not (low == METADATA_CSV_NAME or
+                    (low.startswith("metadata") and low.endswith(".csv"))):
+                continue
+            key = str(path.resolve()).casefold()
+            if key not in seen_files:
+                seen_files.add(key)
+                found.append(path)
     return sorted(found, key=lambda path: str(path).casefold())
 
 
@@ -1631,44 +2326,33 @@ def deduplicate_identical_metadata_inventories(
 def load_metadata_records(
     config: Config, extra_roots: Optional[list[Path]] = None
 ) -> tuple[list[MetadataRecord], list[Path]]:
-    """Read physical metadata.csv files from the target and selected extra roots."""
+    """Read separately downloaded metadata.csv files; reuse parsed rows only on SHA match."""
     records: list[MetadataRecord] = []
     csv_files = find_metadata_csvs(config, extra_roots)
+    store = get_state_store(config.target_dir)
     for csv_path in csv_files:
         try:
+            digest = _sha256_path(csv_path)
+            cached = store.load_metadata_cache(csv_path, digest)
+            if cached is not None:
+                records.extend(cached)
+                continue
             with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
                 try:
                     source = csv_path.relative_to(config.target_dir).as_posix()
                 except ValueError:
                     source = str(csv_path)
-                records.extend(parse_metadata_stream(stream, source))
+                parsed = parse_metadata_stream(stream, source)
+            store.save_metadata_cache(csv_path, digest, parsed)
+            records.extend(parsed)
         except (OSError, csv.Error, UnicodeError) as exc:
             msg(f"metadata.csv read warning ({csv_path.name}): {exc}", "warning")
     return records, csv_files
 
 
 def load_archived_metadata_records(archives: list[Path]) -> tuple[list[MetadataRecord], int]:
-    """Read metadata.csv members directly from ZIPs during preflight, without extracting."""
-    records, count = [], 0
-    for archive in archives:
-        try:
-            with zipfile.ZipFile(archive, "r") as zf:
-                members = [member for member in zf.infolist() if not member.is_dir()
-                           and member.filename.replace("\\", "/").rsplit("/", 1)[-1].casefold().startswith("metadata")
-                           and member.filename.casefold().endswith(".csv")
-                           and safe_member_path(member.filename) is not None]
-                for member in members:
-                    try:
-                        with zf.open(member, "r") as binary:
-                            with io.TextIOWrapper(binary, encoding="utf-8-sig", errors="replace", newline="") as stream:
-                                source = f"{archive.name}!/{member.filename}"
-                                records.extend(parse_metadata_stream(stream, source))
-                                count += 1
-                    except (OSError, csv.Error, UnicodeError, RuntimeError) as exc:
-                        msg(f"metadata.csv read warning ({archive.name} :: {member.filename}): {exc}", "warning")
-        except (OSError, zipfile.BadZipFile) as exc:
-            msg(f"Cannot read metadata.csv members in {archive.name}: {exc}", "warning")
-    return records, count
+    """Compatibility shim: metadata.csv is downloaded separately, never read from ZIPs."""
+    return [], 0
 
 
 def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
@@ -1767,51 +2451,44 @@ class RecoveryCheckpoint:
 
     def __init__(self, target_dir: Path):
         self.target_dir = target_dir.resolve()
-        self.path = self.target_dir / REPORT_DIR_NAME / CHECKPOINT_NAME
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.store = get_state_store(self.target_dir)
+        self.path = self.store.path
         self.data = self._load()
         self.current_run: Optional[dict] = None
 
     def _load(self) -> dict:
-        if self.path.is_file():
+        data = self.store.get_json("recovery_checkpoint")
+        if isinstance(data, dict) and data.get("schema") == CHECKPOINT_SCHEMA:
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if (data.get("schema") == CHECKPOINT_SCHEMA
-                        and str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold()):
+                if str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold():
+                    return data
+            except (OSError, TypeError, ValueError):
+                pass
+        # Transitional fallback for a legacy checkpoint not yet imported.
+        legacy = self.target_dir / REPORT_DIR_NAME / CHECKPOINT_NAME
+        if legacy.is_file():
+            try:
+                data = json.loads(legacy.read_text(encoding="utf-8"))
+                if data.get("schema") == CHECKPOINT_SCHEMA and str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold():
                     return data
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
-        return {
-            "schema": CHECKPOINT_SCHEMA,
-            "app_version": VER,
-            "target_dir": str(self.target_dir),
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "last_run": None,
-            "previous_run": None,
-        }
+        return {"schema": CHECKPOINT_SCHEMA, "app_version": VER,
+                "target_dir": str(self.target_dir),
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "last_run": None, "previous_run": None}
 
     def save(self) -> None:
         self.data["app_version"] = VER
         self.data["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
-        fd, tmp_name = tempfile.mkstemp(prefix=".gtmo_checkpoint_", suffix=".tmp", dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, self.path)
-        finally:
-            try:
-                Path(tmp_name).unlink(missing_ok=True)
-            except OSError:
-                pass
+        self.store.set_json("recovery_checkpoint", self.data)
 
     def begin_run(self, workflow: str) -> None:
         previous = self.data.get("last_run")
         if previous:
             self.data["previous_run"] = previous
         self.current_run = {
+            "run_id": hashlib.sha256(f"{datetime.now().isoformat()}|{workflow}|{os.getpid()}".encode()).hexdigest()[:24],
             "workflow": workflow,
             "status": "in_progress",
             "started_at": datetime.now().isoformat(timespec="seconds"),
@@ -1831,6 +2508,9 @@ class RecoveryCheckpoint:
             "status": "in_progress",
             "started_at": datetime.now().isoformat(timespec="seconds"),
         }
+        self.store.record_stage(self.current_run["run_id"], self.current_run["workflow"], name,
+                                "in_progress", self.current_run["stages"][name],
+                                self.current_run.get("started_at"))
         self.save()
 
     def stage_completed(self, name: str) -> None:
@@ -1838,6 +2518,8 @@ class RecoveryCheckpoint:
             return
         item = self.current_run["stages"].setdefault(name, {})
         item.update({"status": "completed", "finished_at": datetime.now().isoformat(timespec="seconds")})
+        self.store.record_stage(self.current_run["run_id"], self.current_run["workflow"], name,
+                                "completed", item, self.current_run.get("started_at"))
         self.save()
 
     def stage_failed(self, name: str, error: str) -> None:
@@ -1846,6 +2528,8 @@ class RecoveryCheckpoint:
         item = self.current_run["stages"].setdefault(name, {})
         item.update({"status": "interrupted_or_failed", "error": str(error)[:1200],
                      "updated_at": datetime.now().isoformat(timespec="seconds")})
+        self.store.record_stage(self.current_run["run_id"], self.current_run["workflow"], name,
+                                "interrupted_or_failed", item, self.current_run.get("started_at"))
         self.save()
 
     def archive_progress(self, archive: Path, **details) -> None:
@@ -1854,6 +2538,7 @@ class RecoveryCheckpoint:
         existing = self.current_run["archives"].setdefault(archive.name, {})
         existing.update(details)
         existing["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        self.store.record_archive_progress(archive, **existing)
         self.save()
 
     def finish_run(self, status: str = "completed") -> None:
@@ -1861,6 +2546,7 @@ class RecoveryCheckpoint:
             return
         self.current_run["status"] = status
         self.current_run["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        self.store.finish_run(self.current_run.get("run_id", ""), status)
         self.save()
 
 
@@ -1994,7 +2680,7 @@ def inspect_target_structure(target_dir: Path) -> dict:
     takeout_dirs = sorted((p for p in target_dir.iterdir() if p.is_dir() and
                            (p.name.casefold() == "takeout" or p.name.casefold().startswith("takeout-"))),
                           key=lambda p: p.name.casefold())
-    ignored = {"json", REPORT_DIR_NAME.casefold(), "duplicates", "bin"}
+    ignored = {"json", REPORT_DIR_NAME.casefold(), "duplicates", "bin", "manifest_cache"}
     albums = []
     for folder in target_dir.iterdir():
         if not folder.is_dir() or folder.name.casefold() in ignored or folder.name.casefold().startswith(("_stage_", "takeout")):
@@ -2006,11 +2692,12 @@ def inspect_target_structure(target_dir: Path) -> dict:
         if count:
             albums.append((folder.name, count))
     metadata_files = []
-    for root in [target_dir, *takeout_dirs]:
-        try:
-            metadata_files.extend(p for p in root.rglob("metadata.csv") if p.is_file() and "_stage_" not in str(p))
-        except OSError:
-            pass
+    try:
+        metadata_files = [p for p in target_dir.iterdir()
+                          if p.is_file() and (p.name.casefold() == METADATA_CSV_NAME or
+                                             (p.name.casefold().startswith("metadata") and p.suffix.casefold() == ".csv"))]
+    except OSError:
+        metadata_files = []
     json_root = target_dir / "json"
     archived_json = 0
     if json_root.is_dir():
@@ -2018,22 +2705,24 @@ def inspect_target_structure(target_dir: Path) -> dict:
             archived_json = sum(1 for p in json_root.rglob("*.json") if p.is_file())
         except OSError:
             pass
-    report_dir = target_dir / REPORT_DIR_NAME
-    checkpoint_path = report_dir / CHECKPOINT_NAME
-    checkpoint = None
-    if checkpoint_path.is_file():
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            checkpoint = {"invalid": True}
+    report_dir = target_dir / REPORT_DIR_NAME  # legacy-only location
+    store = get_state_store(target_dir)
+    checkpoint = store.get_json("recovery_checkpoint")
+    if not checkpoint:
+        checkpoint_path = report_dir / CHECKPOINT_NAME
+        if checkpoint_path.is_file():
+            try:
+                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                checkpoint = {"invalid": True}
     return {
         "archives": archives, "groups": groups, "stage_dirs": stage_dirs,
         "takeout_dirs": takeout_dirs, "albums": sorted(albums, key=lambda x: x[0].casefold()),
         "metadata_files": sorted(set(metadata_files)), "archived_json": archived_json,
-        "report_dir_exists": report_dir.is_dir(), "audit_exists": (report_dir / "GTMO_Audit.csv").is_file(),
-        "summary_exists": (report_dir / "GTMO_Summary.txt").is_file(),
-        "manifest_cache_count": sum(1 for p in (report_dir / MANIFEST_CACHE_DIR_NAME).glob("*.json") if p.is_file())
-            if (report_dir / MANIFEST_CACHE_DIR_NAME).is_dir() else 0,
+        "report_dir_exists": report_dir.is_dir(), "state_db_exists": store.path.is_file(),
+        "audit_exists": (target_dir / AUDIT_FILE_NAME).is_file(),
+        "summary_exists": (target_dir / SUMMARY_FILE_NAME).is_file(),
+        "manifest_cache_count": store.count_rows("manifest_cache"),
         "checkpoint": checkpoint,
     }
 
@@ -2047,7 +2736,7 @@ def show_recovery_assessment(target_dir: Path) -> None:
         return
     has_evidence = bool(state["archives"] or state["stage_dirs"] or state["takeout_dirs"] or
                         state["albums"] or state["metadata_files"] or state["archived_json"] or
-                        state["report_dir_exists"])
+                        state["report_dir_exists"] or state.get("state_db_exists"))
     if not has_evidence:
         return
     groups = state["groups"]
@@ -2059,7 +2748,8 @@ def show_recovery_assessment(target_dir: Path) -> None:
     say(f"    Staging folders: {stage_count:,}")
     say(f"    Flattened album folders: {len(state['albums']):,} ({album_count:,} direct media files)")
     say(f"    metadata.csv files detected: {len(state['metadata_files']):,}")
-    say(f"    Cached ZIP inventories: {state.get('manifest_cache_count', 0):,}")
+    say(f"    Cached ZIP inventories in state.db: {state.get('manifest_cache_count', 0):,}")
+    say(f"    Central state database: {'present' if state.get('state_db_exists') else 'not yet created'}")
     say(f"    Archived JSON sidecars: {state['archived_json']:,}")
     say(f"    Previous audit/summary: {'yes' if state['audit_exists'] and state['summary_exists'] else 'not both present'}")
     checkpoint = state.get("checkpoint") or {}
@@ -2098,6 +2788,7 @@ def extract_archives(
     GTMO embedded metadata updates; later date/readback stages verify those outputs.
     """
     staging_dirs: list[Path] = []
+    store = get_state_store(config.target_dir)
     album_filter = config.album_filter.strip().casefold() if config.album_filter else None
     archive_groups = group_takeout_archives(archives)
     group_by_archive = {path.name: group["group"] for group in archive_groups for path in group["archives"]}
@@ -2139,6 +2830,15 @@ def extract_archives(
             for root in roots:
                 if root.is_dir() and root not in staging_dirs:
                     staging_dirs.append(root)
+
+            pending_db_entries: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
+
+            def queue_extraction_entry(member_name: str, member_size: int, member_crc: int,
+                                       status: str, output_path: Optional[Path]) -> None:
+                pending_db_entries.append((archive, member_name, member_size, member_crc, status, output_path))
+                if len(pending_db_entries) >= 25:
+                    store.record_extraction_entries(pending_db_entries)
+                    pending_db_entries.clear()
 
             with zipfile.ZipFile(archive, "r") as zf:
                 members = [member for member in zf.infolist() if not member.is_dir()]
@@ -2190,6 +2890,8 @@ def extract_archives(
                             except OSError as exc:
                                 raise RuntimeError(f"Cannot replace incomplete staged file {dest}: {exc}") from exc
                     if staged_match:
+                        queue_extraction_entry(member.filename, member.file_size, member.CRC,
+                                                "verified_in_staging", next((root / rel for root in roots if (root / rel).is_file() and _file_matches_zip_member(root / rel, member)), None))
                         if recovery and index % 25 == 0:
                             recovery.archive_progress(
                                 archive, group=group_by_archive.get(archive.name, archive.stem),
@@ -2200,11 +2902,15 @@ def extract_archives(
                             )
                         continue
 
+                    if rel.name.casefold() == METADATA_CSV_NAME:
+                        # The authoritative Google Photos metadata.csv is downloaded separately
+                        # into the selected target root; archive members are never used for it.
+                        continue
                     ext = rel.suffix.casefold()
-                    relevant = ext in MEDIA_EXTS or ext == ".json" or Path(rel.name).name.casefold() == "metadata.csv"
+                    relevant = ext in MEDIA_EXTS or ext == ".json"
                     # If earlier processing already flattened the album tree and no staged
                     # copy remains, unrelated Takeout documents are no longer pipeline inputs.
-                    # Media/JSON/metadata entries remain individually accounted for.
+                    # Media and JSON sidecars remain individually accounted for; metadata.csv is external.
                     if has_prior_layout and not relevant:
                         continue
 
@@ -2215,6 +2921,9 @@ def extract_archives(
                     if final_candidates:
                         exact = next((candidate for candidate in final_candidates
                                       if _file_matches_zip_member(candidate, member)), None)
+                        queue_extraction_entry(member.filename, member.file_size, member.CRC,
+                                                "present_in_final_output" if exact else "preserved_post_metadata_change",
+                                                exact or final_candidates[0])
                         final_present += 1
                         if exact:
                             verified += 1
@@ -2258,6 +2967,8 @@ def extract_archives(
                         raise
                     extracted += 1
                     total_extracted += 1
+                    queue_extraction_entry(member.filename, member.file_size, member.CRC,
+                                            "extracted_and_crc_verified", dest)
 
                     if recovery and (index % 25 == 0 or index == len(members)):
                         recovery.archive_progress(
@@ -2267,6 +2978,10 @@ def extract_archives(
                             existing_outputs=final_present, repaired_entries=repaired,
                             current_member=member.filename,
                         )
+
+            if pending_db_entries:
+                store.record_extraction_entries(pending_db_entries)
+                pending_db_entries.clear()
 
             total_verified += verified
             total_final_present += final_present
@@ -2993,28 +3708,9 @@ def build_list_rows(manifest_rows: list[ManifestEntry], csv_map: dict, album_fil
 
 
 def write_list_csv(config: Config, rows: list[ListRow]) -> None:
-    config.report_dir.mkdir(parents=True, exist_ok=True)
-    with config.list_csv.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=[
-            "item_id", "needs_attention", "status", "date_source", "target_date",
-            "current_date", "name", "ext", "album", "archive", "rel_path",
-            "staged_path", "sidecar_path", "size", "crc", "notes",
-        ])
-        writer.writeheader()
-        for r in rows:
-            writer.writerow({
-                "item_id": r.item_id,
-                "needs_attention": "yes" if r.needs_attention else "no",
-                "status": r.status,
-                "date_source": r.date_source,
-                "target_date": r.target_date.strftime("%Y:%m:%d %H:%M:%S") if r.target_date else "",
-                "current_date": r.current_date.strftime("%Y:%m:%d %H:%M:%S") if r.current_date else "",
-                "name": r.name, "ext": r.ext, "album": r.album, "archive": r.archive,
-                "rel_path": r.rel_path, "staged_path": r.staged_path,
-                "sidecar_path": r.sidecar_path,
-                "size": "" if r.size is None else str(r.size),
-                "crc": r.crc, "notes": r.notes,
-            })
+    """Compatibility name: persist the working list centrally in state.db."""
+    fingerprint = _worklist_fingerprint([], [], config.album_filter) + ":legacy-write"
+    get_state_store(config.target_dir).save_worklist(fingerprint, rows)
 
 
 def update_list_csv(config: Config, items: list[MediaItem], rows: list[ListRow]) -> None:
@@ -3078,7 +3774,7 @@ def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: st
 def write_preflight_summary(config: Config, stats: RunStats) -> Path:
     """Write the single preview summary; the detailed audit is created after LIVE."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
-    path = config.report_dir / "GTMO_Summary.txt"
+    path = config.report_dir / SUMMARY_FILE_NAME
     lines = [
         f"{APP} {VER} — FULL TAKEOUT DRY PREVIEW",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
@@ -3090,7 +3786,7 @@ def write_preflight_summary(config: Config, stats: RunStats) -> Path:
         f"Media entries inventoried: {stats.source_media:,}",
         f"JSON sidecars inventoried: {stats.jsons:,}",
         f"metadata.csv files outside ZIPs: {stats.metadata_csv_files:,}",
-        f"metadata.csv files inside ZIPs: {stats.metadata_csv_in_archives:,}",
+        f"metadata.csv source: separately downloaded file(s) only",
         f"metadata.csv media rows read: {stats.metadata_rows:,}",
         f"metadata.csv media rows with valid dates: {stats.metadata_dated_rows:,}",
         f"Dates identified from metadata.csv: {stats.from_csv:,}",
@@ -3099,7 +3795,7 @@ def write_preflight_summary(config: Config, stats: RunStats) -> Path:
         f"Additional files awaiting JSON/embedded date checks during LIVE: {stats.unresolved:,}",
         "",
         "No media files have been changed.",
-        "The row-level GTMO_Audit.csv is generated after LIVE processing.",
+        "The row-level audit.csv is generated after LIVE processing.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -3109,13 +3805,13 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
     is_preview = label.startswith("DRY")
     say(f"\n{INDENT}{C}{B}Summary ({label}):{R}")
     if is_preview:
-        say(f"{INDENT}{D}Preflight reads metadata.csv inside ZIPs without extracting media; media extraction is reserved for LIVE.{R}")
+        say(f"{INDENT}{D}Preflight reads the separately downloaded metadata.csv; media extraction is reserved for LIVE.{R}")
         pbul([
             ("Target folder", str(config.target_dir)),
             ("Takeout ZIP archives", f"{stats.zips:,}"),
             ("Media entries in ZIPs/folders", f"{stats.source_media:,}"),
             ("metadata.csv files found outside ZIPs", f"{stats.metadata_csv_files:,}"),
-            ("metadata.csv files inside ZIPs", f"{stats.metadata_csv_in_archives:,}"),
+            ("metadata.csv inside ZIPs", "not searched; downloaded separately"),
             ("Takeout export groups", f"{stats.takeout_groups:,}"),
             ("Missing numbered ZIP parts detected", f"{stats.missing_takeout_parts:,}"),
             ("metadata.csv media rows read now", f"{stats.metadata_rows:,}"),
@@ -3137,7 +3833,7 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
             f"{INDENT}{D}  Additional files may be resolved by JSON/embedded-date checks during LIVE: "
             f"{stats.unresolved:,}. The projection is conservative, not a guarantee.{R}"
         )
-        pbul([("Reports folder", str(config.report_dir))])
+        pbul([("State database", str(config.state_db))])
         return
 
     pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
@@ -3173,7 +3869,7 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
         ("Filesystem modification-time failures", f"{stats.filesystem_modified_failed:,}"),
         ("Windows creation-time failures", f"{stats.filesystem_created_failed:,}"),
         ("JSON sidecars moved", f"{stats.cleaned_jsons:,}"),
-        ("Detailed audit and summary", str(config.report_dir)),
+        ("Audit file", str(config.report_dir / AUDIT_FILE_NAME)),
     ])
 
 
@@ -3253,7 +3949,7 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                         synced: int = 0, json_moved: int = 0) -> tuple[Path, Path]:
     """Write per-file results for matching, EXIF write/readback, and OS dates."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
-    report_path = config.report_dir / "date_repair_report.csv"
+    report_path = config.report_dir / AUDIT_FILE_NAME
     fields = [
         "filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
         "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_date_fields_before",
@@ -3320,7 +4016,7 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                 "error_detail": item.error_detail,
             })
 
-    summary_path = config.report_dir / "date_repair_summary.txt"
+    summary_path = config.report_dir / SUMMARY_FILE_NAME
     resolved = sum(1 for item in plan.items if item.capture_dt)
     unresolved = len(plan.items) - resolved
     write_failures = sum(1 for item in plan.items if item.metadata_write_status in ("failed", "unavailable"))
@@ -3337,7 +4033,7 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
         f"metadata.csv rows read: {len(plan.metadata_records):,}",
         f"Dated metadata.csv rows: {plan.dated_csv_rows:,}",
         f"Exact duplicate metadata.csv inventories ignored: {plan.metadata_csv_duplicate_copies:,}",
-        f"metadata.csv files inside ZIPs read without extraction: {plan.metadata_csv_in_archives:,}",
+        f"metadata.csv in ZIPs: not searched (downloaded separately)",
         "",
         f"Dates resolved: {resolved:,}",
         f"Dates unresolved: {unresolved:,}",
@@ -3413,7 +4109,7 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
             ("JSON sidecars moved into ./json", f"{json_moved:,}"),
             ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
         ])
-    pbul([("Detailed audit and summary", str(config.report_dir))])
+    pbul([("Audit file", str(config.report_dir / AUDIT_FILE_NAME))])
 
 
 def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
@@ -3554,7 +4250,7 @@ def write_unified_audit(
         record.item.norm_orig_path: record for record in (android_records or [])
     }
     matched_items: set[str] = set()
-    report_path = config.report_dir / "GTMO_Audit.csv"
+    report_path = config.report_dir / AUDIT_FILE_NAME
     fields = [
         "app_version", "run_mode", "inventory_source", "metadata_file", "csv_row", "filename", "album",
         "size_bytes", "expected_metadata_date", "resolved_capture_date", "date_source",
@@ -3752,7 +4448,7 @@ def write_metadata_accounting(
         if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
         and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) > 2.0
     )
-    summary_path = config.report_dir / "GTMO_Summary.txt"
+    summary_path = config.report_dir / SUMMARY_FILE_NAME
     lines = [
         f"{APP} {VER} — {label}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
@@ -3856,9 +4552,9 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
             if group["missing_parts_between_found"]:
                 missing = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
                 msg(f"Missing ZIP part number(s) in {group['group']}: {missing}", "warning")
-    msg("Reading metadata.csv from folders and ZIPs", "stage")
+    msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
     records, metadata_files = load_metadata_records(config)
-    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    archived_records, archive_csv_count = ([], 0)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     csv_map, csv_dated_rows = index_metadata_records(records)
@@ -3877,12 +4573,148 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
     stats.metadata_dated_rows = csv_dated_rows
 
 
+def _worklist_fingerprint(manifest_rows: list[ManifestEntry], metadata_files: list[Path],
+                          album_filter: Optional[str]) -> str:
+    """Fingerprint the exact inputs that determine list.csv/worklist content."""
+    manifest_digest = _manifest_entries_digest([entry.__dict__ for entry in manifest_rows])
+    metadata = []
+    for path in sorted(metadata_files, key=lambda p: str(p).casefold()):
+        try:
+            metadata.append((str(path.resolve()).casefold(), path.stat().st_size, _sha256_path(path)))
+        except OSError:
+            metadata.append((str(path), -1, "missing"))
+    payload = {"manifest": manifest_digest, "metadata": metadata,
+               "album_filter": (album_filter or "").strip().casefold()}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_legacy_worklist_datetime(value) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return parse_taken_dt(text)
+
+
+def _promote_legacy_worklist(
+    store: StateStore, manifest_rows: list[ManifestEntry], csv_map: dict,
+    fingerprint: str, album_filter: Optional[str],
+) -> Optional[list[ListRow]]:
+    """Reuse an old list.csv only when every row agrees with current manifest and date inputs."""
+    legacy = store.load_legacy_work_items()
+    if not legacy:
+        return None
+    norm_filter = album_filter.strip().casefold() if album_filter else None
+    expected = [entry for entry in manifest_rows
+                if not entry.is_json and (entry.ext or "").casefold() in MEDIA_EXTS
+                and (not norm_filter or (entry.album or "Unsorted").strip().casefold() == norm_filter)]
+    if len(legacy) != len(expected):
+        return None
+
+    expected_map = defaultdict(list)
+    for entry in expected:
+        key = (entry.archive.casefold(), entry.path.casefold(), entry.name.casefold())
+        expected_map[key].append(entry)
+
+    promoted: list[ListRow] = []
+    seen = Counter()
+    for data in legacy:
+        archive = str(data.get("archive", "")).strip()
+        rel_path = str(data.get("rel_path", data.get("path", ""))).replace("\\", "/").strip()
+        name = str(data.get("name", "")).strip()
+        key = (archive.casefold(), rel_path.casefold(), name.casefold())
+        candidates = expected_map.get(key, [])
+        if not candidates:
+            return None
+        entry = candidates[0]
+        seen[key] += 1
+        if seen[key] > len(candidates):
+            return None
+
+        try:
+            size = int(data.get("size")) if str(data.get("size", "")).strip() else None
+        except (TypeError, ValueError):
+            return None
+        ext = str(data.get("ext", "")).casefold().strip()
+        album = str(data.get("album", "Unsorted")).strip() or "Unsorted"
+        crc = str(data.get("crc", "")).strip().upper()
+        if size != entry.size or ext != entry.ext.casefold() or album.casefold() != (entry.album or "Unsorted").casefold():
+            return None
+        if entry.crc and crc != entry.crc.upper():
+            return None
+
+        expected_date = lookup_csv_date(csv_map, entry.name, entry.size, entry.album)
+        expected_source = "csv" if expected_date else ""
+        if expected_date is None:
+            expected_date = extract_filename_date(entry.name)
+            expected_source = "fn" if expected_date else "json_pending"
+        saved_date = _parse_legacy_worklist_datetime(data.get("target_date"))
+        saved_source = str(data.get("date_source", "")).casefold().strip()
+        if saved_source != expected_source:
+            return None
+        if (saved_date is None) != (expected_date is None):
+            return None
+        if saved_date is not None and expected_date is not None:
+            if saved_date.replace(tzinfo=None) != expected_date.replace(tzinfo=None):
+                return None
+
+        needs_attention_raw = str(data.get("needs_attention", "")).strip().casefold()
+        needs_attention = needs_attention_raw in {"1", "true", "yes", "y", "on"}
+        if needs_attention != (expected_date is None):
+            return None
+        try:
+            item_id = int(data.get("item_id", len(promoted) + 1))
+        except (TypeError, ValueError):
+            item_id = len(promoted) + 1
+        promoted.append(ListRow(
+            item_id=item_id, needs_attention=needs_attention,
+            status=str(data.get("status", "needs_check" if expected_date else "missing_date")),
+            date_source=expected_source, target_date=expected_date,
+            current_date=_parse_legacy_worklist_datetime(data.get("current_date")),
+            name=entry.name, ext=entry.ext.casefold(), album=entry.album or "Unsorted",
+            archive=entry.archive, rel_path=entry.path,
+            staged_path=str(data.get("staged_path", "")),
+            sidecar_path=str(data.get("sidecar_path", "")),
+            size=entry.size, crc=entry.crc or "", notes=str(data.get("notes", "")),
+        ))
+
+    if len(promoted) != len(expected):
+        return None
+    promoted.sort(key=lambda row: (0 if row.needs_attention else 1, row.item_id))
+    store.save_worklist(fingerprint, promoted)
+    store.clear_legacy_work_items()
+    msg(f"Promoted and validated previous list.csv into state.db ({len(promoted):,} media rows)", "success")
+    return promoted
+
+
 def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
     msg("Building Takeout inventory", "stage")
     summary, manifest_rows = build_manifest(config, sevenzip)
-    list_rows = build_list_rows(manifest_rows, state["csv_map"], album_filter=config.album_filter)
+    worklist_key = _worklist_fingerprint(manifest_rows, state["metadata_files"], config.album_filter)
+    store = get_state_store(config.target_dir)
+    list_rows = store.load_worklist(worklist_key)
+    if list_rows is not None:
+        msg(f"Reusing validated work list from state.db ({len(list_rows):,} media rows)", "success")
+    else:
+        list_rows = _promote_legacy_worklist(
+            store, manifest_rows, state["csv_map"], worklist_key, config.album_filter
+        )
+        if list_rows is None:
+            msg("Building media work list (no matching validated work list in state.db)", "stage")
+            list_rows = build_list_rows(manifest_rows, state["csv_map"], album_filter=config.album_filter)
+            store.save_worklist(worklist_key, list_rows)
     stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
     stats.jsons = sum(1 for row in manifest_rows if row.is_json)
     stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
@@ -3949,6 +4781,30 @@ def _block_discover_media(ctx: PipelineContext) -> None:
     stats.nested_media = len(items) - stats.root_media
 
 
+def _record_item_operation(items: list[MediaItem], operation: str, status_getter) -> None:
+    if not items:
+        return
+    store = _STATE_STORE or get_state_store((items[0].orig_path.parent if items[0].orig_path else Path.cwd()))
+    pending = []
+    for item in items:
+        key_path = item.orig_path or item.path
+        if not key_path:
+            continue
+        try:
+            key = str(key_path.resolve()).casefold()
+        except OSError:
+            key = str(key_path).casefold()
+        details = {"path": str(item.path or item.orig_path), "name": item.name,
+                   "size": item.size, "error_code": item.error_code,
+                   "error_detail": item.error_detail[:500] if item.error_detail else ""}
+        pending.append((key, operation, str(status_getter(item)), details))
+        if len(pending) >= 250:
+            store.record_operations(pending)
+            pending.clear()
+    if pending:
+        store.record_operations(pending)
+
+
 def _block_organize_media(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     items = state["items"]
@@ -3959,14 +4815,15 @@ def _block_organize_media(ctx: PipelineContext) -> None:
     stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
     state["json_index"] = JSONIndex(config.target_dir, state["scan_roots"])
     state["active_items"] = [it for it in items if it.path and it.flattened_ok]
+    _record_item_operation(items, "organize", lambda item: "complete" if item.path and item.flattened_ok else "needs_attention")
 
 
 def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     config, state = ctx.config, ctx.state
-    msg("Reading metadata.csv from folders and ZIPs", "stage")
+    msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
     records, metadata_files = load_metadata_records(config)
     archives = discover_archives(config.target_dir)
-    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    archived_records, archive_csv_count = ([], 0)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
@@ -4074,6 +4931,7 @@ def _block_write_embedded_metadata(ctx: PipelineContext) -> None:
                     failed.add(key)
                 mark_item_error(item, ERR_METADATA_WRITE, "ExifTool is unavailable; embedded metadata was not written.")
     state["failed_paths"] = failed
+    _record_item_operation(resolved, "embedded_metadata_write", lambda item: item.metadata_write_status)
 
 
 def _block_verify_embedded_metadata(ctx: PipelineContext) -> None:
@@ -4094,6 +4952,7 @@ def _block_verify_embedded_metadata(ctx: PipelineContext) -> None:
         1 for item in resolved if item.metadata_write_status in ("failed", "unavailable")
     )
     stats.metadata_verify_failed = sum(1 for item in resolved if item.metadata_verify_status == "failed")
+    _record_item_operation(resolved, "embedded_metadata_verify", lambda item: item.metadata_verify_status)
 
 
 def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
@@ -4105,6 +4964,7 @@ def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
     resolved = ctx.state.get("resolved_items", [])
     ctx.stats.filesystem_modified_failed = sum(1 for item in resolved if item.filesystem_modified_status == "failed")
     ctx.stats.filesystem_created_failed = sum(1 for item in resolved if item.filesystem_created_status == "failed")
+    _record_item_operation(resolved, "windows_timestamps", lambda item: "verified" if item.synced_ok else "needs_attention")
 
 
 def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
@@ -4115,6 +4975,8 @@ def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
     )
     state["json_moved"] = moved
     stats.cleaned_jsons = moved
+    _record_item_operation(state.get("resolved_items", []), "json_sidecar_archive",
+                           lambda item: "archived" if item.sidecar_archived else "not_applicable_or_retained")
 
 
 def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
@@ -4159,7 +5021,7 @@ def _block_write_full_reports(ctx: PipelineContext) -> None:
     msg("Writing consolidated audit and summary", "stage")
     stats.skipped = sum(1 for item in items if item.error_code != 0)
     summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats, "FULL PROCESSING")
-    msg(f"Summary and row-level audit written to {config.report_dir}", "success")
+    msg(f"Audit and summary written to {config.report_dir}", "success")
     cleanup_staging(config, state.get("staging_dirs", []))
 
 
@@ -4170,7 +5032,7 @@ def _block_write_repair_reports(ctx: PipelineContext) -> None:
     summary_path = write_metadata_accounting(config, plan.metadata_records, plan.items, stats, "DATE REPAIR")
     print_repair_summary(config, plan, "LIVE", stats.metadata_written,
                          stats.metadata_unchanged, stats.synced, stats.cleaned_jsons)
-    msg(f"Consolidated summary and audit written to {config.report_dir}", "success")
+    msg(f"Consolidated audit and summary written to {config.report_dir}", "success")
 
 
 # ----- Android / ADB transfer workflow -----
@@ -4472,7 +5334,7 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
     retained = sum(1 for record in eligible if record.source_delete_status != "deleted_after_verification")
     failed = sum(1 for record in eligible if record.error or record.transfer_status in ("failed", "destination_collision"))
     unknown_dates = sum(1 for record in plan.records if not record.item.capture_dt)
-    summary_path = source_dir / REPORT_DIR_NAME / "GTMO_Summary.txt"
+    summary_path = source_dir / SUMMARY_FILE_NAME
     cutoff_text = plan.cutoff_date.isoformat() if plan.cutoff_date else "No date limit"
     lines = [
         f"{APP} {VER} — ANDROID TRANSFER {mode}",
@@ -4532,7 +5394,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
             if key not in seen_archives:
                 seen_archives.add(key)
                 archives.append(archive)
-    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    archived_records, archive_csv_count = ([], 0)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
@@ -4638,9 +5500,21 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                     record.timestamp_status = "not_verified"
                 record.source_delete_status = "retained"
                 failed_record = record
-                progress.step()
-                break
+            source_key_path = record.item.orig_path or record.item.path
+            if source_key_path:
+                try:
+                    source_key = str(source_key_path.resolve()).casefold()
+                except OSError:
+                    source_key = str(source_key_path).casefold()
+                get_state_store(plan.repair_plan.json_index.target_dir).record_operation(
+                    source_key, "android_transfer", record.transfer_status,
+                    {"destination": record.remote_path, "integrity": record.integrity_status,
+                     "timestamp": record.timestamp_status, "source_delete": record.source_delete_status,
+                     "error": record.error[:500] if record.error else ""},
+                )
             progress.step()
+            if failed_record:
+                break
         progress.done()
         plan.batches_completed += 1
         write_android_reports(plan, "LIVE")
@@ -4705,7 +5579,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
 def _block_android_write_reports(ctx: PipelineContext) -> None:
     plan: AndroidTransferPlan = ctx.state["android_plan"]
     write_android_reports(plan, "LIVE")
-    msg(f"Android transfer audit and summary updated in {plan.repair_plan.json_index.target_dir / REPORT_DIR_NAME}", "success")
+    msg(f"Android transfer audit and summary updated in {plan.repair_plan.json_index.target_dir}", "success")
 
 
 ANDROID_PREVIEW_WORKFLOW = WorkflowRecipe(
@@ -5069,7 +5943,7 @@ def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> N
         ("Batch size", f"{plan.initial_batch_size:,}"),
         ("Automatic transfer loop", "Yes" if plan.transfer_loop_enabled else "No — manual continuation"),
         ("Wait between batches", f"{plan.inter_batch_wait_seconds:,} seconds" if plan.transfer_loop_enabled else "Not applicable"),
-        ("Audit and summary", str(plan.repair_plan.json_index.target_dir / REPORT_DIR_NAME)),
+        ("Audit and summary", str(plan.repair_plan.json_index.target_dir)),
     ])
     if mode == "LIVE":
         pbul([
@@ -5305,7 +6179,7 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     
     # Read metadata.csv first so uncommon media extensions are recognized by the manifest.
     records, metadata_files = load_metadata_records(config)
-    archived_records, archive_csv_count = load_archived_metadata_records(discover_archives(config.target_dir))
+    archived_records, archive_csv_count = ([], 0)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     if duplicate_csv_copies:
@@ -5392,40 +6266,8 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
 
 
 def move_legacy_reports(config: Config) -> int:
-    """Move legacy v4.x report files out of the active 5.0 report area."""
-    legacy_names = {
-        MNF_JSON, MNF_CSV, MNF_TXT, LIST_CSV, DEFAULT_LOG_NAME,
-        "run_summary.txt", "metadata_accounting.csv", "date_repair_report.csv",
-        "date_repair_summary.txt", "reconcile_report.txt",
-    }
-    candidates = [
-        path for path in config.target_dir.iterdir()
-        if path.is_file() and (
-            path.name.casefold() in {name.casefold() for name in legacy_names}
-            or path.name.casefold().startswith("reconcile_report") and path.suffix.casefold() == ".txt"
-        )
-    ]
-    legacy_dir = config.report_dir / "legacy_v4"
-    if config.report_dir.exists():
-        candidates.extend(
-            path for path in config.report_dir.iterdir()
-            if path.is_file() and (
-                path.name.casefold() in {name.casefold() for name in legacy_names}
-                or path.name.casefold().startswith("reconcile_report")
-            )
-        )
-    if not candidates:
-        return 0
-    legacy_dir.mkdir(parents=True, exist_ok=True)
-    moved = 0
-    for source in candidates:
-        try:
-            destination = unique_dest(legacy_dir, source.name)
-            shutil.move(str(source), str(destination))
-            moved += 1
-        except OSError as exc:
-            msg(f"Could not archive legacy report {source.name}: {exc}", "warning")
-    return moved
+    """Deprecated: legacy artifacts are migrated into state.db by StateStore."""
+    return 0
 
 
 def main() -> None:
@@ -5435,9 +6277,13 @@ def main() -> None:
     say(f"  {D}{SUB}{R}\n")
 
     target_dir = prompt_target(Path(__file__).resolve().parent)
-    moved_reports = move_legacy_reports(Config(target_dir=target_dir))
-    if moved_reports:
-        msg(f"Archived {moved_reports:,} legacy report file(s) under {REPORT_DIR_NAME}/legacy_v4", "success")
+    store = get_state_store(target_dir)
+    migration = store.migrate_legacy()
+    if migration.get("imported") or migration.get("failed"):
+        if migration.get("failed") or migration.get("integrity") != "ok":
+            msg("Legacy state import was incomplete; original legacy files were retained for safety.", "warning")
+        else:
+            msg(f"Imported {migration['imported']:,} legacy state/report file(s) into state.db; removed {migration['removed']:,} redundant file(s).", "success")
     show_recovery_assessment(target_dir)
 
     say(f"\n  {C}{B}Choose a workflow{R}")
@@ -5539,7 +6385,7 @@ def main() -> None:
             msg("Checking metadata.csv files", "stage")
             cfg = Config(target_dir=target_dir)
             records, files = load_metadata_records(cfg)
-            archive_records, archive_count = load_archived_metadata_records(discover_archives(target_dir))
+            archive_records, archive_count = ([], 0)
             records.extend(archive_records)
             csv_map, total = index_metadata_records(records)
             msg(f"Found {len(files) + archive_count:,} metadata.csv file(s), {len(records):,} media rows, {total:,} dated rows", "success")
@@ -5552,15 +6398,14 @@ def main() -> None:
         if tool_mode == 2:
             cfg = Config(target_dir=target_dir)
             records, _ = load_metadata_records(cfg)
-            archived_records, _ = load_archived_metadata_records(discover_archives(target_dir))
-            records.extend(archived_records)
+            # metadata.csv is always downloaded separately; ZIPs are not searched for it.
             records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
             if duplicate_csv_copies:
                 msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
             msg("Building Takeout manifest", "stage")
             summary, entries = build_manifest(cfg, sevenzip)
             write_manifest_files(cfg, summary, entries)
-            msg(f"Optional manifest export written to {cfg.report_dir}", "success")
+            msg(f"Optional manifest export written to {cfg.target_dir}", "success")
             return
         if tool_mode == 3:
             album = input(f"  {C}?{R} Reconcile specific album [Enter for all]: ").strip() or None

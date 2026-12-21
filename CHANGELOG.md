@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.2.5
+- Introduce SQLite `StateStore` for persistent manifests, worklists, operation records and recovery metadata.
+- Add migration/promotion helpers for existing manifest and worklist data.
+
 ## 5.2.4
 - Count only media files in archive/folder manifest progress; JSON and other entries remain inventoried without inflating the media total.
 
