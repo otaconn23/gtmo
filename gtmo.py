@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.5"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.6"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -190,13 +190,13 @@ class LiveDashboard:
             from rich.panel import Panel
             from rich.table import Table
             from rich.text import Text
-            from rich.progress import Progress as RichProgress, BarColumn, TextColumn, TaskProgressColumn, MofNCompleteColumn, TimeRemainingColumn
+            from rich.progress import Progress as RichProgress, BarColumn, TextColumn, TaskProgressColumn, MofNCompleteColumn
             self.Console, self.Group, self.Panel, self.Table, self.Text = Console, Group, Panel, Table, Text
             self.console = Console()
             self.progress = RichProgress(
                 TextColumn("[bold]{task.description}", table_column=None),
                 BarColumn(bar_width=None), TaskProgressColumn(), MofNCompleteColumn(),
-                TimeRemainingColumn(), expand=True, console=self.console,
+                expand=True, console=self.console,
             )
             self.task_id = self.progress.add_task("Waiting for first stage", total=1)
             self.live = Live(self.render(), console=self.console, refresh_per_second=5, transient=False)
@@ -257,9 +257,25 @@ class LiveDashboard:
             grid.add_row(self.Text(self.path, style="dim"), self.Text("", style="dim"))
         if self.detail:
             grid.add_row(self.Text(self.detail, style="bold yellow", overflow="ellipsis"), self.Text("CURRENT FILE", style="dim"))
-        elapsed = fdur(time.monotonic() - self.started)
-        rate = self.current / max(0.1, time.monotonic() - self.progress_started) if hasattr(self, "progress_started") else 0
-        grid.add_row(self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} files/s"), self.Text(f"Elapsed {elapsed}", style="dim"))
+        elapsed_seconds = time.monotonic() - self.started
+        elapsed = fdur(elapsed_seconds)
+        progress_elapsed = max(0.0, time.monotonic() - getattr(self, "progress_started", time.monotonic()))
+        rate = self.current / max(0.1, progress_elapsed)
+        if self.total <= 0:
+            eta = "--"
+        elif self.current <= 0 or progress_elapsed <= 0:
+            eta = "Calculating…"
+        elif self.current >= self.total:
+            eta = "0s"
+        else:
+            # Use the same elapsed/current × remaining calculation that produced
+            # the working v5.3 estimate. Do not rely on Rich's sampled speed,
+            # which can display 00:00 when its internal sample window is empty.
+            eta = fdur(progress_elapsed / self.current * (self.total - self.current))
+        grid.add_row(
+            self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} files/s"),
+            self.Text(f"ETA {eta} · Elapsed {elapsed}", style="dim"),
+        )
         event_lines = []
         for kind, value in self.events:
             style = {"success": "green", "warning": "yellow", "error": "bold red"}[kind]

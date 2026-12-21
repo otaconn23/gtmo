@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.6
+- Replace sampled Rich time-remaining estimates with elapsed/completed-based ETA and explicit transfer throughput.
+- Keep ETA, rate and elapsed time stable in the live progress display.
+
 ## 5.6.5
 - Add an Android-only inventory snapshot so transfer planning skips unrelated Takeout CSV, JSON and archive metadata work.
 - Verify transferred files in batches rather than requiring a separate remote verification call for each file.
