@@ -87,8 +87,8 @@ class OfficialComponentInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             provider = OfficialComponentProvider(Path(folder))
             provider.target = PlatformTarget("windows", "x86_64")
-            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
-                "gtmo.infrastructure.publishers._fetch_bytes",
+            with patch("publish.shutil.which", return_value=None), patch(
+                "publish._fetch_bytes",
                 side_effect=[b"13.69", checksums, payload],
             ):
                 executable = provider.ensure_exiftool()
@@ -101,11 +101,11 @@ class OfficialComponentInstallTests(unittest.TestCase):
             self.assertTrue(executable.with_name("exiftool_files").joinpath("perl532.dll").is_file())
             self.assertFalse((executable.parents[1] / "unneeded").exists())
 
-            from gtmo.infrastructure.components import ComponentInstallError
+            from comps import ComponentInstallError
             with patch(
-                "gtmo.infrastructure.publishers._fetch_bytes",
+                "publish._fetch_bytes",
                 side_effect=ComponentInstallError("offline"),
-            ), patch("gtmo.infrastructure.publishers.shutil.which", return_value=None):
+            ), patch("publish.shutil.which", return_value=None):
                 offline_executable = provider.ensure_exiftool()
             self.assertEqual(offline_executable, executable)
 
@@ -131,15 +131,15 @@ class OfficialComponentInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             provider = OfficialComponentProvider(Path(folder))
             provider.target = PlatformTarget("windows", "x86_64")
-            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
-                "gtmo.infrastructure.publishers._fetch_bytes", return_value=xml
+            with patch("publish.shutil.which", return_value=None), patch(
+                "publish._fetch_bytes", return_value=xml
             ) as fetch:
                 with self.assertRaises(ComponentInstallError):
                     provider.ensure_adb(license_accepted=False)
                 self.assertEqual(fetch.call_count, 1)
 
-            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
-                "gtmo.infrastructure.publishers._fetch_bytes",
+            with patch("publish.shutil.which", return_value=None), patch(
+                "publish._fetch_bytes",
                 side_effect=[xml, archive_bytes],
             ):
                 adb = provider.ensure_adb(license_accepted=True)

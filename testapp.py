@@ -2,11 +2,11 @@ import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-from gtmo.application.cancellation import CancellationToken, WorkflowCancelled
-from gtmo.application.events import (
+from cancel import CancellationToken, WorkflowCancelled
+from events import (
     InteractionChoice,
     InteractionRequest,
     MessageEvent,
