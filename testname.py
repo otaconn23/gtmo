@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ALLOWED_DIRS = {".github", ".git"}
-ALLOWED_FILES = {".gitignore"}
+ALLOWED_FILES = {".gitignore", "README.md"}
 
 
 class NamingRulesTests(unittest.TestCase):
