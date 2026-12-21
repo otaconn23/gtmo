@@ -340,8 +340,9 @@ class LiveDashboard:
 
 class Progress:
     """Compact live progress bar with percent, count, ETA and elapsed time."""
-    def __init__(self, label: str, total: int):
+    def __init__(self, label: str, total: int, *, cancellable: bool = True):
         self.label, self.total, self.current = label, max(0, int(total)), 0
+        self.cancellable = cancellable
         self.detail = ""
         self.started = time.monotonic()
         self.last_draw = 0.0
@@ -394,16 +395,22 @@ class Progress:
         elif self.is_tty:
             self.draw(force=True)
 
+    def _stop_timer(self) -> None:
+        self.finished = True
+        self._timer_stop.set()
+        if self._timer_thread and self._timer_thread.is_alive() and self._timer_thread is not threading.current_thread():
+            self._timer_thread.join(timeout=1.2)
+
     def step(self, amount: int = 1) -> None:
         if self.total:
             self.current = min(self.total, self.current + amount)
             self.draw()
+        if self.cancellable and CANCEL_REQUESTED.is_set():
+            self._stop_timer()
+            raise WorkflowCancelled("Cancelled safely after the current item was completed.")
 
     def done(self) -> None:
-        self.finished = True
-        self._timer_stop.set()
-        if self._timer_thread and self._timer_thread.is_alive():
-            self._timer_thread.join(timeout=1.2)
+        self._stop_timer()
         if not self.total:
             if DASHBOARD:
                 DASHBOARD.finish_progress(self.label)
@@ -6023,7 +6030,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             ext_counts[(record.item.ext or Path(record.item.name).suffix).lower() or "[no ext]"] += 1
         ext_summary = ", ".join(f"{ext} {count:,}" for ext, count in sorted(ext_counts.items()))
         msg(f"Batch payload: {batch_bytes / (1024 ** 3):.2f} GiB across {len(batch):,} files · {ext_summary}", "info")
-        progress = Progress("ADB batch", len(batch))
+        progress = Progress("ADB batch", len(batch), cancellable=False)
         failed_record = None
         try:
             destination_checks = _inspect_remote_batch(plan, batch)
@@ -6063,7 +6070,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             1 for r in batch
             if r.transfer_status in ("pushed", "already_present") and not r.error
         )
-        verify_progress = Progress("Verifying batch", verify_candidates)
+        verify_progress = Progress("Verifying batch", verify_candidates, cancellable=False)
         verify_failure = _verify_android_transfer_batch(plan, batch, verify_progress)
         verify_progress.done()
         failed_record = failed_record or verify_failure

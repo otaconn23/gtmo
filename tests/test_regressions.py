@@ -102,5 +102,31 @@ class EngineCancellationTests(unittest.TestCase):
             GTMO.OPERATION_BLOCKS.pop("cancel-test-block", None)
 
 
+class ProgressCancellationTests(unittest.TestCase):
+    def test_progress_stops_at_safe_item_boundary(self):
+        GTMO.reset_cancel_request()
+        progress = GTMO.Progress("test", 4)
+        GTMO.request_cancel()
+        try:
+            with self.assertRaises(GTMO.WorkflowCancelled):
+                progress.step()
+            self.assertTrue(progress.finished)
+            self.assertTrue(progress._timer_stop.is_set())
+        finally:
+            GTMO.reset_cancel_request()
+
+    def test_android_batch_progress_defers_cancel_until_verification(self):
+        GTMO.reset_cancel_request()
+        progress = GTMO.Progress("ADB batch", 2, cancellable=False)
+        GTMO.request_cancel()
+        try:
+            progress.step()
+            self.assertEqual(progress.current, 1)
+            self.assertFalse(progress.finished)
+        finally:
+            progress.done()
+            GTMO.reset_cancel_request()
+
+
 if __name__ == "__main__":
     unittest.main()
