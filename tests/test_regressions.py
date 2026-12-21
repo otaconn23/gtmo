@@ -80,5 +80,27 @@ class AndroidBatchVerificationTests(unittest.TestCase):
             temp.cleanup()
 
 
+
+class EngineCancellationTests(unittest.TestCase):
+    def test_cancellation_is_observed_before_the_next_operation_block(self):
+        class Config:
+            target_dir = Path("unused")
+
+        called = []
+        recipe = GTMO.WorkflowRecipe("cancel-test", ("cancel-test-block",))
+        GTMO.OPERATION_BLOCKS["cancel-test-block"] = GTMO.OperationBlock(
+            "cancel-test-block", lambda context: called.append(True)
+        )
+        GTMO.reset_cancel_request()
+        GTMO.request_cancel()
+        try:
+            with self.assertRaises(GTMO.WorkflowCancelled):
+                GTMO.execute_workflow(GTMO.PipelineContext(Config(), "PREVIEW"), recipe)
+            self.assertEqual(called, [])
+        finally:
+            GTMO.reset_cancel_request()
+            GTMO.OPERATION_BLOCKS.pop("cancel-test-block", None)
+
+
 if __name__ == "__main__":
     unittest.main()

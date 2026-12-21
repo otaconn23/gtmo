@@ -61,6 +61,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional, Protocol
 
+from gtmo.application.cancellation import WorkflowCancelled
+
 APP_ROOT = Path(__file__).resolve().parents[2]
 
 _SOURCE_PACKAGE = Path(__file__).resolve().parents[1]
@@ -128,6 +130,16 @@ C, G, Y, RD, BL, W = "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[34m",
 
 DASHBOARD = None
 PLAIN_MODE = "--plain" in sys.argv
+CANCEL_REQUESTED = threading.Event()
+
+
+def request_cancel() -> None:
+    """Request cancellation at the next safe workflow or batch boundary."""
+    CANCEL_REQUESTED.set()
+
+
+def reset_cancel_request() -> None:
+    CANCEL_REQUESTED.clear()
 
 
 def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
@@ -4473,6 +4485,10 @@ def execute_workflow(context: PipelineContext, recipe: WorkflowRecipe) -> Pipeli
                 "warning",
             )
     for block_name in recipe.blocks:
+        if CANCEL_REQUESTED.is_set():
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise WorkflowCancelled("Cancelled safely at a workflow-stage boundary.")
         block = OPERATION_BLOCKS.get(block_name)
         if block is None:
             raise RuntimeError(f"Workflow '{recipe.name}' references unknown block '{block_name}'.")
@@ -4480,12 +4496,20 @@ def execute_workflow(context: PipelineContext, recipe: WorkflowRecipe) -> Pipeli
             recovery.stage_started(block_name)
         try:
             block.handler(context)
+        except WorkflowCancelled:
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise
         except Exception as exc:
             if recovery:
                 recovery.stage_failed(block_name, str(exc))
             raise RuntimeError(f"Workflow '{recipe.name}' stopped in block '{block_name}': {exc}") from exc
         if recovery:
             recovery.stage_completed(block_name)
+        if CANCEL_REQUESTED.is_set():
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise WorkflowCancelled("Cancelled safely after the current workflow stage.")
     if recovery:
         recovery.finish_run("completed")
     return context
@@ -5984,6 +6008,10 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         return
 
     while pending:
+        if CANCEL_REQUESTED.is_set():
+            plan.stopped_reason = "paused by user at a safe batch boundary"
+            msg(plan.stopped_reason, "warning")
+            break
         batch = pending[:batch_size]
         msg(
             f"Starting Android batch {plan.batches_completed + 1:,} "
