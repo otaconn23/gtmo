@@ -100,7 +100,7 @@ class OfficialComponentInstallTests(unittest.TestCase):
             self.assertTrue(executable.with_name("exiftool_files").joinpath("perl532.dll").is_file())
             self.assertFalse((executable.parents[1] / "unneeded").exists())
 
-            from comps import ComponentInstallError
+            from tools import ComponentInstallError
             with patch(
                 "tools._fetch_bytes",
                 side_effect=ComponentInstallError("offline"),
@@ -114,6 +114,7 @@ class OfficialComponentInstallTests(unittest.TestCase):
             archive.writestr("platform-tools/adb.exe", b"adb")
             archive.writestr("platform-tools/AdbWinApi.dll", b"api")
             archive.writestr("platform-tools/AdbWinUsbApi.dll", b"usb")
+            archive.writestr("platform-tools/NOTICE.txt", b"Apache License 2.0 third-party notices")
             archive.writestr("platform-tools/source.properties", b"unused")
         archive_bytes = payload.getvalue()
         checksum = hashlib.sha1(archive_bytes).hexdigest()
