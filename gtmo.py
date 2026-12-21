@@ -29,6 +29,8 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - One root-level SQLite state database with legacy migration
 - Root-level consolidated audit.csv and summary.txt (no reports subfolder)
 - Interactive CLI with prompts (no flags required)
+- Recoverable ADB server reconnects and consolidated per-file device checks
+- Batch media-scan requests and continuously refreshed elapsed-time display
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
 import zipfile
 import zlib
 import sqlite3
@@ -82,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.5.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.0"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -95,6 +98,9 @@ AUDIT_FILE_NAME = "audit.csv"
 SUMMARY_FILE_NAME = "summary.txt"
 INDENT = "  "
 PROGRESS_LABEL_WIDTH = 30
+ADB_RECOVERY_ATTEMPTS = 3
+ADB_RECOVERY_WAIT_SECONDS = (1, 2, 4)
+ADB_MEDIA_SCAN_CHUNK = 20
 
 # ANSI terminal styling, restored from the original v2.14 interface.
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
@@ -274,11 +280,22 @@ class Progress:
         self.last_draw = 0.0
         self.finished = self.total == 0
         self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) or os.name == "nt"
+        self._timer_stop = threading.Event()
+        self._timer_thread = None
         if DASHBOARD:
             DASHBOARD.progress_started = self.started
             DASHBOARD.start_progress(label, self.total)
         elif self.total:
             self.draw(force=True)
+            if self.is_tty:
+                self._timer_thread = threading.Thread(target=self._clock_loop, daemon=True)
+                self._timer_thread.start()
+
+    def _clock_loop(self) -> None:
+        """Refresh elapsed time even while a long operation emits no progress events."""
+        while not self._timer_stop.wait(1.0):
+            if not self.finished:
+                self.draw(force=True)
 
     def draw(self, force: bool = False) -> None:
         if DASHBOARD:
@@ -305,13 +322,15 @@ class Progress:
             self.draw()
 
     def done(self) -> None:
+        self.finished = True
+        self._timer_stop.set()
+        if self._timer_thread and self._timer_thread.is_alive():
+            self._timer_thread.join(timeout=1.2)
         if not self.total:
-            self.finished = True
             if DASHBOARD:
                 DASHBOARD.finish_progress(self.label)
             return
         self.current = self.total
-        self.finished = True
         self.draw(force=True)
         if DASHBOARD:
             DASHBOARD.finish_progress(self.label)
@@ -4612,7 +4631,7 @@ def verify_written_metadata(
     if not written:
         return set()
 
-    msg("Verifying every embedded date field", "stage")
+    msg("Verify dates", "stage")
     pb = Progress("Reading back embedded date fields", len(written))
     if hasattr(exiftool, "read_date_fields"):
         actual_by_path = exiftool.read_date_fields(
@@ -5556,7 +5575,7 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
             if group["missing_parts_between_found"]:
                 missing = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
                 msg(f"Missing ZIP part number(s) in {group['group']}: {missing}", "warning")
-    msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
+    msg("Read metadata.csv", "stage")
     records, metadata_files = load_metadata_records(config)
     if config.album_filter:
         selected = [record for record in records
@@ -5710,7 +5729,7 @@ def _promote_legacy_worklist(
 def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
-    msg("Building Takeout inventory", "stage")
+    msg("Scan Takeout", "stage")
     summary, manifest_rows = build_manifest(config, sevenzip)
     worklist_key = _worklist_fingerprint(manifest_rows, state["metadata_files"], config.album_filter)
     store = get_state_store(config.target_dir)
@@ -5722,7 +5741,7 @@ def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
             store, manifest_rows, state["csv_map"], worklist_key, config.album_filter
         )
         if list_rows is None:
-            msg("Building or resuming media work list (incremental SQLite checkpoints enabled)", "stage")
+            msg("Build worklist", "stage")
             list_rows = build_list_rows(
                 manifest_rows, state["csv_map"], album_filter=config.album_filter,
                 state_store=store, fingerprint=worklist_key, batch_size=250,
@@ -5779,7 +5798,7 @@ def _block_validate_full_plan(ctx: PipelineContext) -> None:
 def _block_extract_archives(ctx: PipelineContext) -> None:
     config = ctx.config
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
-    msg("Extracting Takeout archives", "stage")
+    msg("Extract media", "stage")
     ctx.state["staging_dirs"] = extract_archives(
         config, sevenzip, ctx.state["archives"], ctx.state.get("recovery"),
         csv_map=ctx.state.get("csv_map"),
@@ -5789,7 +5808,7 @@ def _block_extract_archives(ctx: PipelineContext) -> None:
 def _block_discover_media(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     scan_roots = [config.target_dir] + state.get("staging_dirs", [])
-    msg("Discovering media and JSON sidecars", "stage")
+    msg("Find media + JSON", "stage")
     items, json_count = discover_media(config, scan_roots)
     msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
     state.update({"scan_roots": scan_roots, "items": items, "json_count": json_count})
@@ -5868,9 +5887,9 @@ def _block_organize_media(ctx: PipelineContext) -> None:
         stats.dups_dir = stats.dups_del = stats.renamed = 0
         msg(f"Reusing completed organization for {len(items):,} existing media files; skipping duplicate hashing and flattening.", "success")
     else:
-        msg("Checking same-size files for duplicate content", "stage")
+        msg("Check duplicates", "stage")
         hash_same_size(items, config.workers, config.hash_chunk_mb)
-        msg("Flattening media into album folders", "stage")
+        msg("Organize albums", "stage")
         kept, dups_dir, dups_del, renamed = flatten_items(config, items, config.duplicate_mode)
         stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
     state["json_index"] = JSONIndex(config.target_dir, state["scan_roots"])
@@ -5888,7 +5907,7 @@ def _block_organize_media(ctx: PipelineContext) -> None:
 
 def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     config, state = ctx.config, ctx.state
-    msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
+    msg("Read metadata.csv", "stage")
     records, metadata_files = load_metadata_records(config)
     archives = discover_archives(config.target_dir)
     archive_csv_count = 0
@@ -5896,7 +5915,7 @@ def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     # Date-repair uses the complete separately downloaded metadata.csv inventory.
     # Media selection is applied independently, avoiding stale Android-only state.
     csv_map, dated_rows = index_metadata_records(records)
-    msg("Discovering remaining media and JSON sidecars", "stage")
+    msg("Find remaining media", "stage")
     items, json_count = discover_media(config, [config.target_dir])
     if not items:
         raise RuntimeError("No existing media files were found in the selected target folder.")
@@ -6095,7 +6114,7 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
 def _block_resolve_dates(ctx: PipelineContext) -> None:
     state, stats = ctx.state, ctx.stats
     items = state.get("active_items", state.get("items", []))
-    msg("Resolving capture dates: metadata.csv → filename → JSON → embedded EXIF", "stage")
+    msg("Resolve dates", "stage")
     stats.from_csv, stats.from_fn, stats.from_json, stats.from_exif, stats.unresolved = resolve_dates(
         items, state["csv_map"], state["json_index"], state.get("embedded_dates", {})
     )
@@ -6156,7 +6175,7 @@ def _block_verify_embedded_metadata(ctx: PipelineContext) -> None:
 
 
 def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
-    msg("Synchronizing filesystem timestamps independently of embedded metadata results", "stage")
+    msg("Sync file dates", "stage")
     synced, modified_synced = sync_filesystem_timestamps(ctx.state.get("resolved_items", []))
     ctx.state["synced_count"] = synced
     ctx.state["modified_synced_count"] = modified_synced
@@ -6260,7 +6279,7 @@ def cleanup_staging(config: Config, staging_dirs: list[Path]) -> int:
 def _block_write_full_reports(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
     items = state["items"]
-    msg("Writing consolidated audit and summary", "stage")
+    msg("Write reports", "stage")
     stats.skipped = sum(1 for item in items if item.error_code != 0)
     summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats, "FULL PROCESSING")
     msg(f"Audit and summary written to {config.report_dir}", "success")
@@ -6279,14 +6298,78 @@ def _block_write_repair_reports(ctx: PipelineContext) -> None:
 
 # ----- Android / ADB transfer workflow -----
 
-def adb_run(adb_path: Path, serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
-    """Run one ADB command against the explicitly selected Android device."""
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    return subprocess.run(
-        [str(adb_path), "-s", serial, *map(str, args)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout, creationflags=flags,
+def _adb_connection_lost(result: subprocess.CompletedProcess) -> bool:
+    detail = f"{result.stdout or ''}\n{result.stderr or ''}".casefold()
+    markers = (
+        "cannot connect to daemon", "cannot connect to server", "daemon still not running",
+        "failed to start daemon", "connection refused", "connection attempt failed",
+        "cannot connect to 127.0.0.1:5037", "server is out of date", "device offline",
+        "no devices/emulators found", "transport error", "device not found",
     )
+    return result.returncode != 0 and any(marker in detail for marker in markers)
+
+
+def _restart_adb_server(adb_path: Path, serial: str) -> tuple[bool, str]:
+    """Restart the host ADB server and wait for the same authorized device."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    base = [str(adb_path)]
+    try:
+        subprocess.run(base + ["kill-server"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=20, creationflags=flags)
+        start = subprocess.run(base + ["start-server"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30, creationflags=flags)
+        if start.returncode != 0:
+            return False, (start.stderr or start.stdout or "ADB server did not restart.").strip()
+        last_state = "device not listed"
+        for delay in (0, 1, 2, 3, 4, 5, 7):
+            if delay:
+                time.sleep(delay)
+            devices = subprocess.run(base + ["devices", "-l"], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=20, creationflags=flags)
+            if devices.returncode != 0:
+                last_state = (devices.stderr or devices.stdout or "device enumeration failed").strip()
+                continue
+            for line in devices.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == serial:
+                    if parts[1] == "device":
+                        return True, ""
+                    last_state = f"device state is {parts[1]}"
+                    break
+        return False, f"ADB server restarted, but {serial} did not return as ready ({last_state})."
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Could not restart ADB server: {exc}"
+
+
+def adb_run(adb_path: Path, serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    """Run an ADB command, recovering only recognized host/device connection failures."""
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    command = [str(adb_path), "-s", serial, *map(str, args)]
+    last = None
+    for attempt in range(ADB_RECOVERY_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, creationflags=flags,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            return subprocess.CompletedProcess(command, 124, stdout, (stderr + "\nADB command timed out.").strip())
+        last = result
+        if result.returncode == 0 or not _adb_connection_lost(result):
+            return result
+        if attempt + 1 >= ADB_RECOVERY_ATTEMPTS:
+            break
+        msg(f"ADB connection lost; restarting server ({attempt + 1}/{ADB_RECOVERY_ATTEMPTS - 1})", "warning")
+        recovered, detail = _restart_adb_server(adb_path, serial)
+        if not recovered:
+            return subprocess.CompletedProcess(
+                command, 1, result.stdout or "",
+                f"{(result.stderr or result.stdout or 'ADB connection lost').strip()}\n{detail}",
+            )
+        time.sleep(ADB_RECOVERY_WAIT_SECONDS[min(attempt, len(ADB_RECOVERY_WAIT_SECONDS) - 1)])
+    return last
 
 
 def adb_shell(adb_path: Path, serial: str, command: str, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -6390,38 +6473,42 @@ def normalize_android_destination(raw: str) -> str:
     return normalized.rstrip("/")
 
 
-def _remote_file_exists(plan: AndroidTransferPlan, remote_path: str) -> bool:
+def _inspect_remote_file(plan: AndroidTransferPlan, remote_path: str) -> Optional[tuple[int, str]]:
+    """Create the parent and inspect existence, size and hash in one device round-trip."""
     quoted = shlex.quote(remote_path)
-    proc = adb_shell(
-        plan.adb_path, plan.device_serial,
-        f"if [ -f {quoted} ]; then printf EXISTS; else printf MISSING; fi",
+    parent = shlex.quote(str(PurePosixPath(remote_path).parent))
+    command = (
+        f"mkdir -p {parent} && if [ -f {quoted} ]; then "
+        f"printf 'GTMO_EXISTS\\n'; printf 'GTMO_SIZE='; wc -c < {quoted}; "
+        f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
     )
+    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=180)
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Could not inspect the Android destination.").strip())
-    return "EXISTS" in proc.stdout
+        raise RuntimeError((proc.stderr or proc.stdout or "Could not inspect Android destination.").strip())
+    if "GTMO_MISSING" in proc.stdout:
+        return None
+    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
+    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
+    if "GTMO_EXISTS" not in proc.stdout or not size_match or not hash_match:
+        raise RuntimeError(f"Android returned an incomplete destination inspection for {remote_path}.")
+    return int(size_match.group(1)), hash_match.group(1).lower()
 
 
-def _remote_size(plan: AndroidTransferPlan, remote_path: str) -> int:
+def _verify_remote_file(plan: AndroidTransferPlan, remote_path: str) -> tuple[int, str]:
+    """Read remote size and SHA-256 together after push."""
     quoted = shlex.quote(remote_path)
-    proc = adb_shell(plan.adb_path, plan.device_serial, f"wc -c < {quoted}")
+    command = (
+        f"if [ -f {quoted} ]; then printf 'GTMO_SIZE='; wc -c < {quoted}; "
+        f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
+    )
+    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=240)
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Could not read remote file size.").strip())
-    match = re.search(r"\d+", proc.stdout)
-    if not match:
-        raise RuntimeError(f"Android returned an unreadable size for {remote_path}.")
-    return int(match.group(0))
-
-
-def _remote_sha256(plan: AndroidTransferPlan, remote_path: str) -> str:
-    quoted = shlex.quote(remote_path)
-    proc = adb_shell(plan.adb_path, plan.device_serial, f"sha256sum {quoted}", timeout=180)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Android SHA-256 verification failed.").strip())
-    match = re.search(r"\b([0-9a-fA-F]{64})\b", proc.stdout)
-    if not match:
-        raise RuntimeError(f"Android did not return a SHA-256 digest for {remote_path}.")
-    return match.group(1).lower()
-
+        raise RuntimeError((proc.stderr or proc.stdout or "Android file verification failed.").strip())
+    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
+    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
+    if not size_match or not hash_match:
+        raise RuntimeError(f"Android returned incomplete verification for {remote_path}.")
+    return int(size_match.group(1)), hash_match.group(1).lower()
 
 def _expected_remote_datetime(item: MediaItem) -> datetime:
     """Use GTMO's resolved capture date, falling back to the source file mtime."""
@@ -6442,19 +6529,13 @@ def _set_and_verify_android_timestamp(plan: AndroidTransferPlan, record: Android
     quoted_date = shlex.quote(iso_value)
     quoted_path = shlex.quote(record.remote_path)
     record.timestamp_expected = iso_value
-    set_proc = adb_shell(
+    timestamp_proc = adb_shell(
         plan.adb_path, plan.device_serial,
-        f"touch -m -d {quoted_date} {quoted_path}",
+        f"touch -m -d {quoted_date} {quoted_path} && printf 'GTMO_MTIME=' && stat -c %Y {quoted_path}",
     )
-    if set_proc.returncode != 0:
-        raise RuntimeError((set_proc.stderr or set_proc.stdout or "Android could not set the file modification time.").strip())
-    stat_proc = adb_shell(
-        plan.adb_path, plan.device_serial,
-        f"stat -c %Y {quoted_path}",
-    )
-    if stat_proc.returncode != 0:
-        raise RuntimeError((stat_proc.stderr or stat_proc.stdout or "Android timestamp read-back failed.").strip())
-    match = re.search(r"(?m)^\s*(\d{9,12})\s*$", stat_proc.stdout)
+    if timestamp_proc.returncode != 0:
+        raise RuntimeError((timestamp_proc.stderr or timestamp_proc.stdout or "Android timestamp set/read-back failed.").strip())
+    match = re.search(r"(?m)^GTMO_MTIME=(\d{9,12})\s*$", timestamp_proc.stdout)
     if not match:
         raise RuntimeError(f"Android returned an unreadable timestamp for {record.remote_path}.")
     actual_epoch = int(match.group(1))
@@ -6466,20 +6547,26 @@ def _set_and_verify_android_timestamp(plan: AndroidTransferPlan, record: Android
     record.timestamp_status = "verified"
 
 
-def _request_android_media_scan(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
-    """Request a best-effort file-level media scan on Android."""
+def _request_android_media_scans(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> None:
+    """Queue best-effort media scans in chunks, avoiding one ADB process per file."""
     from urllib.parse import quote
-    uri = "file://" + quote(record.remote_path, safe="/")
-    command = (
-        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
-        f"-d {shlex.quote(uri)}"
-    )
-    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=30)
-    record.media_scan_status = "request_sent" if proc.returncode == 0 else "request_failed"
-
+    pending = [r for r in records if r.media_scan_status == "queued"]
+    for offset in range(0, len(pending), ADB_MEDIA_SCAN_CHUNK):
+        chunk = pending[offset:offset + ADB_MEDIA_SCAN_CHUNK]
+        commands = []
+        for record in chunk:
+            uri = "file://" + quote(record.remote_path, safe="/")
+            commands.append(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                f"-d {shlex.quote(uri)} >/dev/null 2>&1"
+            )
+        proc = adb_shell(plan.adb_path, plan.device_serial, " ; ".join(commands), timeout=120)
+        status = "request_sent" if proc.returncode == 0 else "request_failed"
+        for record in chunk:
+            record.media_scan_status = status
 
 def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
-    """Push one item, verify its content and timestamp, then remove the local source."""
+    """Transfer, verify content and timestamp, then safely remove the local source."""
     item = record.item
     if not item.path or not item.path.is_file():
         raise RuntimeError("Local source file no longer exists.")
@@ -6494,31 +6581,16 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
     if (before.st_size, before.st_mtime_ns) != (after_hash.st_size, after_hash.st_mtime_ns):
         raise RuntimeError("Local source changed while its SHA-256 digest was being calculated.")
 
-    remote_dir = str(PurePosixPath(record.remote_path).parent)
-    mkdir_proc = adb_shell(
-        plan.adb_path, plan.device_serial,
-        f"mkdir -p {shlex.quote(remote_dir)}",
-    )
-    if mkdir_proc.returncode != 0:
-        raise RuntimeError((mkdir_proc.stderr or mkdir_proc.stdout or f"Could not create {remote_dir}.").strip())
-
-    existed = _remote_file_exists(plan, record.remote_path)
-    if existed:
-        remote_size = _remote_size(plan, record.remote_path)
-        if remote_size != before.st_size:
+    existing = _inspect_remote_file(plan, record.remote_path)
+    if existing:
+        remote_size, remote_hash = existing
+        if remote_size != before.st_size or remote_hash != record.local_sha256:
             record.transfer_status = "destination_collision"
             raise RuntimeError(
-                f"A different file already exists at {record.remote_path} (size {remote_size:,}; "
-                f"source {before.st_size:,}). It was not overwritten."
-            )
-        existing_hash = _remote_sha256(plan, record.remote_path)
-        if existing_hash != record.local_sha256:
-            record.transfer_status = "destination_collision"
-            raise RuntimeError(
-                f"A different file already exists at {record.remote_path}. It was not overwritten."
+                f"A different file already exists at {record.remote_path}; it was not overwritten."
             )
         record.transfer_status = "already_present"
-        record.remote_sha256 = existing_hash
+        record.remote_sha256 = remote_hash
         record.integrity_status = "verified"
     else:
         push_proc = adb_run(
@@ -6530,13 +6602,12 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
             detail = (push_proc.stderr or push_proc.stdout or "adb push failed.").strip()
             raise RuntimeError(detail[-1200:])
         record.transfer_status = "pushed"
-        remote_size = _remote_size(plan, record.remote_path)
+        remote_size, record.remote_sha256 = _verify_remote_file(plan, record.remote_path)
         if remote_size != before.st_size:
             record.integrity_status = "failed"
             raise RuntimeError(
                 f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}."
             )
-        record.remote_sha256 = _remote_sha256(plan, record.remote_path)
         if record.remote_sha256 != record.local_sha256:
             record.integrity_status = "failed"
             raise RuntimeError("Remote SHA-256 does not match the local source file.")
@@ -6546,16 +6617,13 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
     if record.integrity_status != "verified" or record.timestamp_status != "verified":
         raise RuntimeError("Remote integrity and timestamp verification did not both succeed.")
 
-    # Indexing is best-effort and does not override the content/timestamp safety checks.
-    _request_android_media_scan(plan, record)
-
-    # Recheck the source before deletion so a changed file is never removed after a stale push.
+    # Scan is deferred and grouped at batch level; it is not a deletion prerequisite.
+    record.media_scan_status = "queued"
     final_stat = item.path.stat()
     if (final_stat.st_size, final_stat.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
         raise RuntimeError("Local source changed after transfer; source retained for safety.")
     item.path.unlink()
     record.source_delete_status = "deleted_after_verification"
-
 
 def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
     """Persist transfer results for all selected media, including unmatched extras."""
@@ -6617,7 +6685,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     config, state, stats = ctx.config, ctx.state, ctx.stats
     metadata_root = state.get("android_metadata_root", config.target_dir)
     source_roots = list(dict.fromkeys(path.resolve() for path in (state.get("android_source_roots") or [config.target_dir])))
-    msg("Loading Android source and Google Photos metadata inventory", "stage")
+    msg("Load Android inventory", "stage")
     records, metadata_files = load_metadata_records(config)
     archives = discover_archives(config.target_dir)
     records, duplicate_copies = deduplicate_identical_metadata_inventories(records)
@@ -6634,7 +6702,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
             records = subset
     if not source_roots or any(not path.is_dir() for path in source_roots):
         raise RuntimeError("One or more selected Android album folders no longer exist.")
-    msg("Discovering every media file in the selected folder(s), including files absent from metadata.csv", "stage")
+    msg("Find media files", "stage")
     items, json_count = discover_media(config, source_roots)
     if not items:
         raise RuntimeError("No supported media files were found in the selected Android album folder(s).")
@@ -6726,7 +6794,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             f"Starting Android batch {plan.batches_completed + 1:,} "
             f"({len(batch):,} files; {len(pending):,} eligible files remaining)", "stage"
         )
-        progress = Progress("ADB transfer batch", len(batch))
+        progress = Progress("ADB batch", len(batch))
         failed_record = None
         for record in batch:
             try:
@@ -6756,6 +6824,9 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             progress.step()
             if failed_record:
                 break
+        _request_android_media_scans(
+            plan, [r for r in batch if r.integrity_status == "verified" and r.timestamp_status == "verified"]
+        )
         progress.done()
         plan.batches_completed += 1
         write_android_reports(plan, "LIVE")
@@ -6790,7 +6861,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                     msg("Transfer paused. Verified batches remain complete; unprocessed source files are intact.", "warning")
                     return
             else:
-                msg("No inter-batch wait configured; starting the next batch.", "stage")
+                msg("Next batch", "stage")
             # Automatic mode reuses the configured batch size and continues without another prompt.
             continue
 
@@ -7556,7 +7627,7 @@ def main() -> None:
                 find_exiftool(), tool_type="exiftool",
             )
         else:
-            msg("No date cutoff selected; skipping embedded-date scanning for this ADB-only transfer.", "info")
+            msg("No cutoff; skipping date scan.", "info")
         cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
         try:
             plan = run_android_preview(
@@ -7603,7 +7674,7 @@ def main() -> None:
         say("    [3] Reconcile albums (CSV vs manifest)")
         tool_mode = prompt_int("choice", 1, "1/2/3")
         if tool_mode == 1:
-            msg("Checking metadata.csv files", "stage")
+            msg("Check metadata.csv", "stage")
             cfg = Config(target_dir=target_dir)
             records, files = load_metadata_records(cfg)
             archive_records, archive_count = ([], 0)
@@ -7623,7 +7694,7 @@ def main() -> None:
             records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
             if duplicate_csv_copies:
                 msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
-            msg("Building Takeout manifest", "stage")
+            msg("Scan archives", "stage")
             summary, entries = build_manifest(cfg, sevenzip)
             write_manifest_files(cfg, summary, entries)
             msg(f"Optional manifest export written to {cfg.target_dir}", "success")

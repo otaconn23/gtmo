@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.0
+- Add ADB connection-loss detection, server restart/reconnect attempts and remote file inspection/verification.
+- Batch Android media-scan requests and keep elapsed-time display updating during long operations.
+
 ## 5.5.0
 - Introduce stable `mediaKey`/`dedupKey` identities and separate media accounting from Google Photos metadata matching.
 - Account for additional/unmatched media and associated, archived and unassociated JSON sidecars.
