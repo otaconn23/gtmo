@@ -76,6 +76,20 @@ def _version_parts(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
+def _child(element, name: str):
+    for child in list(element):
+        if child.tag.rsplit("}", 1)[-1] == name:
+            return child
+    return None
+
+
+def _children(element, name: str):
+    return [
+        child for child in list(element)
+        if child.tag.rsplit("}", 1)[-1] == name
+    ]
+
+
 def _select_sdk_platform_tools(xml_bytes: bytes, host_os: str) -> tuple[str, str, str]:
     try:
         root = ET.fromstring(xml_bytes)
@@ -86,27 +100,33 @@ def _select_sdk_platform_tools(xml_bytes: bytes, host_os: str) -> tuple[str, str
     for element in root.iter():
         if element.tag.rsplit("}", 1)[-1] != "remotePackage" or element.attrib.get("path") != "platform-tools":
             continue
-        revision = element.find("./revision")
+        revision = _child(element, "revision")
         if revision is None:
             continue
         try:
             parts = []
             for key in ("major", "minor", "micro"):
-                node = revision.find(key)
+                node = _child(revision, key)
                 parts.append(int(node.text) if node is not None and node.text else 0)
             version = ".".join(str(value) for value in parts)
         except (TypeError, ValueError):
             continue
-        channel = element.find("./channelRef")
+        channel = _child(element, "channelRef")
         channel_name = channel.attrib.get("ref", "") if channel is not None else "channel-0"
         if channel_name not in ("", "channel-0"):
             continue
-        for archive in element.findall("./archives/archive"):
-            os_node = archive.find("./host-os")
+        archives_node = _child(element, "archives")
+        if archives_node is None:
+            continue
+        for archive in _children(archives_node, "archive"):
+            os_node = _child(archive, "host-os")
             if os_node is None or os_node.text != host_os:
                 continue
-            checksum = archive.find("./complete/checksum")
-            url_node = archive.find("./complete/url")
+            complete = _child(archive, "complete")
+            if complete is None:
+                continue
+            checksum = _child(complete, "checksum")
+            url_node = _child(complete, "url")
             if checksum is None or url_node is None or not url_node.text:
                 continue
             checksum_type = (checksum.attrib.get("type") or "").casefold().replace("-", "")
@@ -257,6 +277,10 @@ class OfficialComponentProvider:
         self._remember_latest("exiftool", version)
         return installation.executable_path
 
+    def find_cached_adb(self) -> Optional[Path]:
+        cached = self._cached_latest("android-platform-tools")
+        return cached.executable_path if cached else None
+
     def ensure_adb(self, *, license_accepted: bool = False) -> Path:
         existing = shutil.which("adb.exe") or shutil.which("adb")
         if existing:
@@ -276,9 +300,13 @@ class OfficialComponentProvider:
 
         installed = self.manager.find_installed("android-platform-tools", version)
         if installed and installed.target == self.target.key:
-            if not license_accepted:
-                return installed.executable_path
+            self._remember_latest("android-platform-tools", version)
             return installed.executable_path
+        if not license_accepted:
+            raise ComponentInstallError(
+                f"The {ANDROID_LICENSE_NAME} must be accepted before GTMO downloads Platform-Tools. "
+                f"Review: {ANDROID_LICENSE_URL}"
+            )
 
         archive_bytes = _fetch_bytes(url, ANDROID_HOSTS, 256 * 1024 * 1024)
         if _sha1(archive_bytes) != trusted_sha1:
