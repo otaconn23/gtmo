@@ -6120,7 +6120,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                         time.sleep(1)
                         delay_progress.step()
                     delay_progress.done()
-                except KeyboardInterrupt:
+                except (KeyboardInterrupt, WorkflowCancelled):
                     delay_progress.done()
                     plan.stopped_reason = "paused by user during inter-batch wait; remaining source files are intact"
                     write_android_reports(plan, "LIVE")

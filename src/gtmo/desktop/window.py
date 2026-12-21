@@ -403,7 +403,6 @@ class MainWindow(QMainWindow):
         if workflow == "android" and restore_options:
             self._form_widgets["destination"].setText(restore_options.get("destination", "/sdcard/DCIM"))
             self._form_widgets["batch"].setValue(int(restore_options.get("batch_size", 100)))
-            self._form_widgets["loop"].setChecked(bool(restore_options.get("transfer_loop", True)))
             self._form_widgets["wait"].setValue(int(restore_options.get("inter_batch_wait_seconds", 15)))
             cutoff = restore_options.get("cutoff")
             if cutoff:
@@ -417,8 +416,6 @@ class MainWindow(QMainWindow):
         self._form_widgets["batch"] = QSpinBox()
         self._form_widgets["batch"].setRange(1, 500)
         self._form_widgets["batch"].setValue(100)
-        self._form_widgets["loop"] = QCheckBox("Continue automatically through all batches")
-        self._form_widgets["loop"].setChecked(True)
         self._form_widgets["wait"] = QSpinBox()
         self._form_widgets["wait"].setRange(0, 3600)
         self._form_widgets["wait"].setValue(15)
@@ -438,7 +435,7 @@ class MainWindow(QMainWindow):
         form.addRow("Android device", device_row)
         form.addRow("Destination", self._form_widgets["destination"])
         form.addRow("Batch size", self._form_widgets["batch"])
-        form.addRow("Transfer loop", self._form_widgets["loop"])
+        form.addRow("Transfer mode", QLabel("Automatic batches with verification"))
         form.addRow("Wait between batches (sec)", self._form_widgets["wait"])
         cutoff_row = QHBoxLayout()
         cutoff_row.addWidget(self._form_widgets["cutoff_enabled"])
@@ -504,7 +501,7 @@ class MainWindow(QMainWindow):
                 "device_serial": serial,
                 "destination": destination,
                 "batch_size": self._form_widgets["batch"].value(),
-                "transfer_loop": self._form_widgets["loop"].isChecked(),
+                "transfer_loop": True,
                 "inter_batch_wait_seconds": self._form_widgets["wait"].value(),
                 "cutoff": cutoff,
                 "metadata_root": folder,
