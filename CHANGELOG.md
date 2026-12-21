@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.6
+- Add a flattened-album index and use metadata CSV expected sizes during matching.
+
 ## 5.3.5
 - Resolve album identity from directory components to improve matching of flattened media.
 

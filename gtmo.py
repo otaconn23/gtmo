@@ -83,8 +83,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.5"
-SUB = "Validates, reuses and repairs prior work; resumes interrupted Takeout processing and ADB transfers."
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.6"
+SUB = "Maps existing flattened album outputs directly, validates existing files, and extracts only missing entries."
 
 MNF_JSON = "manifest_export.json"
 MNF_CSV = "manifest_export.csv"
@@ -120,9 +120,6 @@ MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
 
 DASHBOARD = None
 PLAIN_MODE = "--plain" in sys.argv
-
-# One recursive target-folder snapshot is shared by startup recovery inspection and extraction.
-_FINAL_OUTPUT_INDEX_CACHE: dict[str, "FinalOutputIndex"] = {}
 
 
 def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
@@ -2914,6 +2911,27 @@ def _fingerprint_cache_key(archive: Path, member: zipfile.ZipInfo) -> tuple[str,
     return _archive_key(archive), member.filename
 
 
+def _csv_expected_sizes(csv_map: Optional[dict], filename: str, album: Optional[str]) -> set[int]:
+    """Return only unambiguous metadata.csv byte sizes for this media file."""
+    if not csv_map:
+        return set()
+    candidates = csv_map.get((filename or "").casefold(), [])
+    if not candidates:
+        return set()
+    normalize = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    album_key = normalize(album or "")
+    selected = candidates
+    if len(candidates) > 1 and album_key:
+        album_matches = [row for row in candidates if normalize(row[2]) == album_key]
+        if album_matches:
+            selected = album_matches
+    sizes = {int(row[1]) for row in selected if len(row) > 1 and row[1] is not None and int(row[1]) > 0}
+    # Never choose among conflicting sizes for a repeated filename.
+    if len(candidates) > 1 and len(sizes) != 1:
+        return set()
+    return sizes
+
+
 def _verify_existing_member(
     store: StateStore,
     cache: dict[tuple[str, str], dict],
@@ -2924,6 +2942,7 @@ def _verify_existing_member(
     *,
     allow_fingerprint: bool = True,
     stat_record: Optional[dict] = None,
+    expected_sizes: Optional[set[int]] = None,
 ) -> str:
     """Fast first-pass check of existing output files.
 
@@ -2954,27 +2973,35 @@ def _verify_existing_member(
     expected_crc = f"{member.CRC:08X}"
     observed_size = stat_record["observed_size"]
     cached = cache.get(key)
+    csv_sizes = expected_sizes or set()
 
     if (cached and cached.get("expected_size") == member.file_size
             and str(cached.get("expected_crc32", "")).upper() == expected_crc
             and _same_cached_file(cached, path, stat_record)):
         cached_status = cached.get("validation_status")
-        if cached_status in (
-            "zip_crc_verified", "metadata_structurally_verified", "size_match_fast",
-            "size_mismatch_preserved"
-        ):
+        reusable = (
+            cached_status in ("zip_crc_verified", "metadata_structurally_verified")
+            or (cached_status == "size_match_fast" and observed_size == int(member.file_size))
+            or (cached_status == "metadata_size_match_fast" and observed_size in csv_sizes)
+        )
+        if reusable:
             # Reuse the saved stat signature; no file-content read is required.
             if str(cached.get("output_path", "")).casefold() != str(path).casefold():
                 cached["output_path"] = str(path)
                 pending_saves.append(dict(cached))
             return "verified"
-        if cached_status in ("needs_structural_validation", "validation_inconclusive"):
-            return cached_status
+        if cached_status in ("needs_structural_validation", "validation_inconclusive", "size_mismatch_preserved"):
+            return "needs_structural_validation"
 
     # Legacy, already-flattened media: size match is the fast acceptance test.
     # Save a stat-only signature now; do not read GBs of existing media to hash it.
     if is_media:
-        status = "size_match_fast" if observed_size == int(member.file_size) else "needs_structural_validation"
+        if observed_size == int(member.file_size):
+            status = "size_match_fast"
+        elif observed_size in csv_sizes:
+            status = "metadata_size_match_fast"
+        else:
+            status = "needs_structural_validation"
         record = {
             "archive_key": archive_key, "member_name": member_name,
             "output_path": str(path), **stat_record,
@@ -2987,7 +3014,7 @@ def _verify_existing_member(
         }
         cache[key] = record
         pending_saves.append(dict(record))
-        return "verified" if status == "size_match_fast" else status
+        return "verified" if status in ("size_match_fast", "metadata_size_match_fast") else status
 
     # JSON sidecars are small and immutable. Size match screens them cheaply;
     # calculate CRC only for sidecars so equal-length corruption is detectable.
@@ -3085,345 +3112,223 @@ def _member_album_keys(rel: Path) -> list[str]:
     return [album.casefold()] if album else []
 
 
-class FinalOutputIndex:
-    """One recursive snapshot of the target tree, including every layout level.
+class FlattenedAlbumIndex:
+    """Index only GTMO's known final layout: target/<album>/<file>.
 
-    The scan records file sizes/stat signatures once. ZIP-entry matching then
-    uses in-memory dictionaries; it does not walk the folder tree or call
-    Path.is_file()/stat() for every ZIP member.
+    This is deliberately not a recursive filesystem index. It enumerates the
+    direct children of each album folder and stores paths by exact basename.
+    File stats are fetched lazily only for ZIP entries that need checking.
     """
-    _PRUNED_COMPONENTS = {
+    _RESERVED = {
         "json", "gtmo_reports", "bin", "manifest_cache", "__pycache__",
-        ".git", ".venv", "venv",
+        ".git", ".venv", "venv", "duplicates",
     }
-    _NON_ALBUM_COMPONENTS = _PRUNED_COMPONENTS | {"duplicates"}
 
     def __init__(self, target_dir: Path):
         self.target_dir = target_dir.resolve()
-        self.media: dict[tuple[str, str], dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
-        self.media_global: dict[tuple[str, str], list[Path]] = defaultdict(list)
-        self.media_by_filename: dict[str, list[Path]] = defaultdict(list)
-        self.media_stat: dict[str, dict] = {}
+        self.album_dirs: dict[str, Path] = {}
+        self.wrapper_dirs: list[Path] = []
+        self.media: dict[tuple[str, str], list[Path]] = defaultdict(list)
+        self.media_by_stem: dict[tuple[str, str, str], list[Path]] = defaultdict(list)
+        self.json_by_filename: dict[str, list[Path]] = defaultdict(list)
         self.file_stat: dict[str, dict] = {}
-        self.by_relative_path: dict[str, Path] = {}
-        # Suffix index maps archive-relative tails such as "Album A/photo.jpg"
-        # to existing files regardless of outer wrappers (Quota, Takeout, etc.).
-        self.by_path_suffix: dict[tuple[str, ...], list[Path]] = defaultdict(list)
-        self.json: dict[str, list[Path]] = defaultdict(list)
-        self.album_counts: Counter[str] = Counter()
         self.stage_dirs: list[Path] = []
-        self.stage_files: dict[str, dict[str, Path]] = defaultdict(dict)
-        self.takeout_media_paths: set[str] = set()
         self.takeout_dirs: list[Path] = []
         self.metadata_files: list[Path] = []
+        self.album_counts: Counter[str] = Counter()
         self.archived_json_count = 0
         self.scan_errors: list[str] = []
 
-        def path_key(path: Path) -> str:
-            return os.path.normcase(os.path.abspath(str(path))).casefold()
+        try:
+            with os.scandir(self.target_dir) as root_entries:
+                entries = list(root_entries)
+        except OSError as exc:
+            self.scan_errors.append(str(exc))
+            entries = []
 
-        def add_stat(path: Path, st) -> dict:
-            record = {
-                "observed_size": int(st.st_size),
-                "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
-                "ctime_ns": int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000))),
-                "st_dev": int(getattr(st, "st_dev", 0) or 0),
-                "st_ino": int(getattr(st, "st_ino", 0) or 0),
-            }
-            self.file_stat[path_key(path)] = record
+        for entry in entries:
+            path = Path(entry.path)
+            low = entry.name.casefold()
             try:
-                rel = path.relative_to(self.target_dir).as_posix().casefold()
-                self.by_relative_path[rel] = path
-            except ValueError:
-                pass
-            return record
+                if entry.is_file(follow_symlinks=False):
+                    if low == METADATA_CSV_NAME or (low.startswith("metadata") and low.endswith(".csv")):
+                        self.metadata_files.append(path)
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if low.startswith("_stage_"):
+                    self.stage_dirs.append(path)
+                    continue
+                if low == "takeout" or low.startswith("takeout-"):
+                    self.takeout_dirs.append(path)
+                    continue
+                if low == "json":
+                    # Sidecars are archived flat in this directory.
+                    try:
+                        with os.scandir(path) as json_entries:
+                            for json_entry in json_entries:
+                                if json_entry.is_file(follow_symlinks=False) and json_entry.name.casefold().endswith(".json"):
+                                    self.json_by_filename[json_entry.name.casefold()].append(Path(json_entry.path))
+                                    self.archived_json_count += 1
+                    except OSError as exc:
+                        self.scan_errors.append(f"{path}: {exc}")
+                    continue
+                if low in self._RESERVED:
+                    continue
 
-        def register_json(path: Path, st=None, archived: bool = False) -> None:
-            try:
-                if st is None:
-                    st = path.stat()
-                add_stat(path, st)
-                self.json[path.stem.casefold()].append(path)
-                if archived:
-                    self.archived_json_count += 1
+                # A direct child folder is the album folder produced by flatten_items.
+                self.album_dirs[low] = path
+                # Only classify a directory as an old extraction wrapper when it
+                # actually contains a Takeout/Google Photos subtree. Album folders
+                # are never probed as wrappers for every archive entry.
+                try:
+                    if (path / "Takeout").is_dir() or (path / "Google Photos").is_dir():
+                        self.wrapper_dirs.append(path)
+                except OSError:
+                    pass
+                with os.scandir(path) as album_entries:
+                    children = list(album_entries)
+                for child in children:
+                    child_path = Path(child.path)
+                    if child.is_file(follow_symlinks=False) and child_path.suffix.casefold() in MEDIA_EXTS:
+                        filename_key = child.name.casefold()
+                        ext_key = child_path.suffix.casefold()
+                        stem_key = child_path.stem.casefold()
+                        self.media[(low, filename_key)].append(child_path)
+                        self.media_by_stem[(low, ext_key, stem_key)].append(child_path)
+                        numbered = re.fullmatch(r"(.+)_\d+", stem_key)
+                        if numbered:
+                            self.media_by_stem[(low, ext_key, numbered.group(1))].append(child_path)
+                        self.album_counts[entry.name] += 1
+                    elif child.is_dir(follow_symlinks=False) and child.name.casefold() == "duplicates":
+                        try:
+                            with os.scandir(child_path) as dup_entries:
+                                for dup in dup_entries:
+                                    dup_path = Path(dup.path)
+                                    if dup.is_file(follow_symlinks=False) and dup_path.suffix.casefold() in MEDIA_EXTS:
+                                        filename_key = dup.name.casefold()
+                                        ext_key = dup_path.suffix.casefold()
+                                        stem_key = dup_path.stem.casefold()
+                                        self.media[(low, filename_key)].append(dup_path)
+                                        self.media_by_stem[(low, ext_key, stem_key)].append(dup_path)
+                                        numbered = re.fullmatch(r"(.+)_\d+", stem_key)
+                                        if numbered:
+                                            self.media_by_stem[(low, ext_key, numbered.group(1))].append(dup_path)
+                                        self.album_counts[entry.name] += 1
+                        except OSError as exc:
+                            self.scan_errors.append(f"{child_path}: {exc}")
             except OSError as exc:
                 self.scan_errors.append(f"{path}: {exc}")
 
-        # One walk discovers media, adjacent sidecars, metadata, Takeout and
-        # staging folders at every nesting level. Stage folders are recorded
-        # and then pruned from the final-output index; extraction indexes them
-        # separately through their existing roots.
-        try:
-            for base, dirs, files in walk(self.target_dir):
-                rel_base = base.relative_to(self.target_dir) if base != self.target_dir else Path()
-                components = [part for part in rel_base.parts if part and part != "."]
-                for dirname in list(dirs):
-                    child = base / dirname
-                    low = dirname.casefold()
-                    if low.startswith("_stage_"):
-                        self.stage_dirs.append(child)
-                    elif low == "takeout" or low.startswith("takeout-"):
-                        self.takeout_dirs.append(child)
-                # Traverse stage folders once too, but index their contents separately
-                # so interrupted staged entries can be found by a dictionary lookup.
-                dirs[:] = [name for name in dirs if name.casefold() not in self._PRUNED_COMPONENTS]
-
-                stage_positions = [i for i, part in enumerate(components) if part.casefold().startswith("_stage_")]
-                stage_root = None
-                stage_rel_parts: list[str] = []
-                if stage_positions:
-                    stage_pos = stage_positions[0]
-                    stage_root = self.target_dir.joinpath(*components[:stage_pos + 1])
-                    stage_rel_parts = components[stage_pos + 1:]
-
-                canonical_album = _album_from_directory_components(components)
-                album_keys = [canonical_album.casefold()] if canonical_album else ["unsorted"]
-                direct_media = 0
-                for filename in files:
-                    path = base / filename
-                    ext = path.suffix.casefold()
-                    if path.name.casefold() == METADATA_CSV_NAME or (
-                        path.name.casefold().startswith("metadata") and ext == ".csv"
-                    ):
-                        self.metadata_files.append(path)
-                    is_media = ext in MEDIA_EXTS
-                    is_json = ext == ".json"
-                    is_partial = filename.casefold().endswith(".partial")
-                    if not (is_media or is_json or (stage_root is not None and is_partial)):
-                        continue
-                    try:
-                        st = path.stat()
-                    except OSError as exc:
-                        self.scan_errors.append(f"{path}: {exc}")
-                        continue
-                    if not stat_module.S_ISREG(st.st_mode):
-                        continue
-                    stat_record = add_stat(path, st)
-                    if stage_root is not None:
-                        rel_parts = [*stage_rel_parts, filename]
-                        stage_key = path_key(stage_root)
-                        stage_rel_key = Path(*rel_parts).as_posix().casefold()
-                        self.stage_files[stage_key][stage_rel_key] = path
-                        continue
-                    if is_json:
-                        self.json[path.stem.casefold()].append(path)
-                        continue
-                    if not is_media:
-                        continue
-                    direct_media += 1
-                    path_key_value = path_key(path)
-                    self.media_stat[path_key_value] = stat_record
-                    if any(part.casefold() == "takeout" or part.casefold().startswith("takeout-")
-                           for part in (*components, path.name)):
-                        self.takeout_media_paths.add(path_key_value)
-                    stem = path.stem.casefold()
-                    self.media_global[(ext, stem)].append(path)
-                    self.media_by_filename[path.name.casefold()].append(path)
-                    try:
-                        relative_parts = tuple(part.casefold() for part in path.relative_to(self.target_dir).parts)
-                        # Two or more components are useful: album/file, wrapper/album/file, etc.
-                        for suffix_length in range(2, min(len(relative_parts), 8) + 1):
-                            self.by_path_suffix[relative_parts[-suffix_length:]].append(path)
-                    except ValueError:
-                        pass
-                    keys = album_keys or ["unsorted"]
-                    for album_key in keys:
-                        self.media[(album_key, ext)][stem].append(path)
-                if direct_media and components:
-                    if base.name.casefold() not in self._NON_ALBUM_COMPONENTS:
-                        self.album_counts[base.name] += direct_media
-        except OSError as exc:
-            self.scan_errors.append(str(exc))
-
-        # Archived sidecars in /json are intentionally indexed separately.
-        json_root = self.target_dir / "json"
-        if json_root.is_dir():
-            try:
-                for base, dirs, files in walk(json_root):
-                    dirs[:] = [name for name in dirs if not name.casefold().startswith("_stage_")]
-                    for filename in files:
-                        if filename.casefold().endswith(".json"):
-                            register_json(base / filename, archived=True)
-            except OSError as exc:
-                self.scan_errors.append(str(exc))
-
-        self._media_variants = {
-            key: self._with_numbered_variants(stems) for key, stems in self.media.items()
-        }
-        global_by_ext: dict[str, dict[str, list[Path]]] = defaultdict(dict)
-        for (ext, stem), paths in self.media_global.items():
-            global_by_ext[ext][stem] = paths
-        self._media_global_variants = {
-            ext: self._with_numbered_variants(stems)
-            for ext, stems in global_by_ext.items()
-        }
-        self._json_variants = self._with_numbered_variants(self.json)
-        self.stage_dirs = sorted(set(self.stage_dirs), key=lambda p: str(p).casefold())
-        self.takeout_dirs = sorted(set(self.takeout_dirs), key=lambda p: str(p).casefold())
-        self.metadata_files = sorted(set(self.metadata_files), key=lambda p: str(p).casefold())
-
-    @staticmethod
-    def _with_numbered_variants(stems: dict[str, list[Path]]) -> dict[str, list[Path]]:
-        result: dict[str, list[Path]] = defaultdict(list)
-        for stem, paths in stems.items():
-            result[stem].extend(paths)
-            match = re.fullmatch(r"(.+)_\d+", stem)
-            if match:
-                result[match.group(1)].extend(paths)
-        return {key: list(dict.fromkeys(paths)) for key, paths in result.items()}
+        self.stage_dirs.sort(key=lambda p: str(p).casefold())
+        self.takeout_dirs.sort(key=lambda p: str(p).casefold())
+        self.metadata_files.sort(key=lambda p: str(p).casefold())
 
     def stat_for(self, path: Path) -> Optional[dict]:
         key = os.path.normcase(os.path.abspath(str(path))).casefold()
-        return self.file_stat.get(key)
-
-    def find_relative(self, rel: Path) -> Optional[Path]:
-        return self.by_relative_path.get(rel.as_posix().casefold())
+        cached = self.file_stat.get(key)
+        if cached is not None:
+            return cached
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        record = {
+            "observed_size": int(st.st_size),
+            "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+            "ctime_ns": int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000))),
+            "st_dev": int(getattr(st, "st_dev", 0) or 0),
+            "st_ino": int(getattr(st, "st_ino", 0) or 0),
+        }
+        self.file_stat[key] = record
+        return record
 
     def find_stage_file(self, stage_root: Path, rel: Path) -> Optional[Path]:
-        key = os.path.normcase(os.path.abspath(str(stage_root))).casefold()
-        return self.stage_files.get(key, {}).get(rel.as_posix().casefold())
+        candidate = stage_root / rel
+        try:
+            return candidate if candidate.is_file() else None
+        except OSError:
+            return None
 
-    def is_original_takeout_media(self, path: Path) -> bool:
-        key = os.path.normcase(os.path.abspath(str(path))).casefold()
-        return key in self.takeout_media_paths
-
-    def find_media(self, album_keys: list[str], ext: str, stem: str, expected_size: Optional[int] = None) -> list[Path]:
-        found: list[Path] = []
-        seen: set[str] = set()
-        # Prefer the deepest (most specific) album component. Outer wrappers
-        # such as "Quota (2)" or "Google Photos" are less specific and should
-        # never win over the actual album folder when names collide.
-        for album in reversed(album_keys):
-            matches = self._media_variants.get((album.casefold(), ext.casefold()), {}).get(stem.casefold(), [])
-            album_matches: list[Path] = []
-            for path in matches:
-                key = os.path.normcase(os.path.abspath(str(path))).casefold()
-                if key not in seen:
-                    seen.add(key)
-                    album_matches.append(path)
-            if album_matches:
-                if expected_size is not None:
-                    exact_size = [path for path in album_matches
-                                  if (self.stat_for(path) or {}).get("observed_size") == expected_size]
-                    if exact_size:
-                        return exact_size
-                return album_matches
-        if found:
-            return found
-        # A global fallback is safe only when a unique candidate can be identified.
-        global_matches = self._media_global_variants.get(ext.casefold(), {}).get(stem.casefold(), [])
-        global_matches = list(dict.fromkeys(global_matches))
-        if len(global_matches) == 1:
-            return global_matches
+    def find_media(self, album: str, filename: str, expected_size: Optional[int] = None) -> list[Path]:
+        album_key = (album or "Unsorted").casefold()
+        exact = list(self.media.get((album_key, filename.casefold()), []))
+        if exact:
+            return exact
+        stem, ext = Path(filename).stem.casefold(), Path(filename).suffix.casefold()
+        variants = list(dict.fromkeys(self.media_by_stem.get((album_key, ext, stem), [])))
+        if len(variants) == 1:
+            return variants
         if expected_size is not None:
-            size_matches = [path for path in global_matches
-                            if (self.stat_for(path) or {}).get("observed_size") == expected_size]
-            if len(size_matches) == 1:
-                return size_matches
+            sized = [path for path in variants if (self.stat_for(path) or {}).get("observed_size") == expected_size]
+            if len(sized) == 1:
+                return sized
         return []
 
-    def find_relative_suffix(self, rel: Path, expected_size: Optional[int] = None) -> list[Path]:
-        """Find extracted/flattened files by the longest matching path tail.
-
-        This bridges the three on-disk layouts used across GTMO runs:
-        archive-relative extraction, nested staging/extraction wrappers, and
-        flattened target/<album>/<filename> output. Outer folders do not need
-        to match for the album + filename suffix to identify the same file.
-        """
-        parts = tuple(part.casefold() for part in rel.parts)
-        for start in range(max(0, len(parts) - 7), len(parts) - 1):
-            key = parts[start:]
-            if len(key) < 2:
-                continue
-            matches = list(dict.fromkeys(self.by_path_suffix.get(key, [])))
-            if not matches:
-                continue
-            if len(matches) == 1:
-                return matches
-            if expected_size is not None:
-                size_matches = [path for path in matches
-                                if (self.stat_for(path) or {}).get("observed_size") == expected_size]
-                if len(size_matches) == 1:
-                    return size_matches
-            # Keep searching shorter tails; a less-specific suffix may resolve
-            # the candidate by size or uniqueness.
-        return []
-
-    def find_media_by_filename(self, filename: str, expected_size: Optional[int] = None) -> list[Path]:
-        """Last-resort lookup across every indexed album using the exact basename."""
-        matches = list(dict.fromkeys(self.media_by_filename.get(Path(filename).name.casefold(), [])))
-        if len(matches) <= 1:
-            return matches
-        if expected_size is not None:
-            size_matches = [path for path in matches
-                            if (self.stat_for(path) or {}).get("observed_size") == expected_size]
-            if len(size_matches) == 1:
-                return size_matches
-        return []
-
-    def find_json(self, stem: str) -> list[Path]:
-        return list(self._json_variants.get(stem.casefold(), []))
-
-def _get_final_output_index(target_dir: Path, *, refresh: bool = False) -> FinalOutputIndex:
-    key = os.path.normcase(os.path.abspath(str(target_dir))).casefold()
-    if refresh or key not in _FINAL_OUTPUT_INDEX_CACHE:
-        _FINAL_OUTPUT_INDEX_CACHE[key] = FinalOutputIndex(target_dir)
-    return _FINAL_OUTPUT_INDEX_CACHE[key]
-
+    def find_json(self, filename: str) -> list[Path]:
+        return list(self.json_by_filename.get(filename.casefold(), []))
 
 def _matching_final_candidates(
     target_dir: Path, stage_hint: Path, rel: Path, member: zipfile.ZipInfo,
-    final_index: Optional[FinalOutputIndex] = None,
+    final_index: Optional[FlattenedAlbumIndex] = None,
 ) -> list[Path]:
-    """Locate an archive entry across extracted and flattened target layouts.
+    """Find an existing item in its expected flattened album before staging.
 
-    Search order is deliberately aligned with the file's lifecycle:
-      1. Exact archive-relative path in the target.
-      2. Same relative path beneath any wrapper, using suffix matching.
-      3. Canonical flattened album + filename (same album rule as flatten_items).
-      4. Unique filename anywhere in the indexed target.
-
-    Staging directories are checked separately by extract_archives() before
-    this function is called. This function therefore handles both old raw
-    extraction trees and final flattened album folders without re-walking disk.
+    For a ZIP path Takeout/Google Photos/<Album>/.../file.jpg, flatten_items
+    writes target/<Album>/file.jpg. The first album folder under Google Photos
+    is authoritative; the deeper original subfolders are intentionally dropped.
     """
-    if final_index is None:
-        direct = target_dir / rel
-        return [direct] if direct.is_file() else []
+    parts = list(rel.parts)
+    google_index = next((i for i, value in enumerate(parts)
+                         if value.casefold() == "google photos"), None)
+    album = parts[google_index + 1] if google_index is not None and google_index + 1 < len(parts) else None
+    if album is None:
+        album_keys = _member_album_keys(rel)
+        album = album_keys[0] if album_keys else "Unsorted"
 
     candidates: list[Path] = []
-    direct = final_index.find_relative(rel)
-    if direct is not None:
-        candidates.append(direct)
-
     ext = rel.suffix.casefold()
     if ext in MEDIA_EXTS:
-        # First find the same archive path underneath outer wrappers such as
-        # Quota/Quota (2), then match the canonical flattened album folder.
-        candidates.extend(final_index.find_relative_suffix(rel, member.file_size))
-
-        expected_album = detect_album(target_dir, stage_hint / rel)
-        album_keys = [expected_album.casefold()] if expected_album else _member_album_keys(rel)
-        candidates.extend(final_index.find_media(album_keys, ext, rel.stem, member.file_size))
-
-        # Google Photos media filenames are normally unique. Accept a global
-        # exact-basename match only if unique (or uniquely disambiguated by size).
-        if not candidates:
-            candidates.extend(final_index.find_media_by_filename(rel.name, member.file_size))
+        album_dir = (final_index.album_dirs.get(album.casefold()) if final_index else None)
+        if album_dir is None:
+            # Resolve case-insensitively on the filesystem without scanning the tree.
+            try:
+                with os.scandir(target_dir) as root_entries:
+                    album_dir = next((Path(entry.path) for entry in root_entries
+                                      if entry.is_dir(follow_symlinks=False)
+                                      and entry.name.casefold() == album.casefold()), None)
+            except OSError:
+                album_dir = None
+        if album_dir is not None and final_index is not None:
+            candidates.extend(final_index.find_media(album, rel.name, member.file_size))
+        elif album_dir is not None:
+            candidates.append(album_dir / rel.name)
     elif ext == ".json":
-        candidates.extend(final_index.find_json(rel.stem))
+        if final_index is not None:
+            candidates.extend(final_index.find_json(rel.name))
+        archived = target_dir / "json" / rel.name
+        candidates.append(archived)
+        album_dir = final_index.album_dirs.get(album.casefold()) if final_index else (target_dir / album)
+        if album_dir is not None:
+            candidates.append(album_dir / rel.name)
+
+    # Previous unflattened layouts are checked only at their expected archive-relative
+    # location and beneath known direct wrapper folders; no recursive file crawl.
+    raw = target_dir / rel
+    candidates.append(raw)
+    if final_index is not None:
+        for wrapper in final_index.wrapper_dirs:
+            candidates.append(wrapper / rel)
 
     unique: dict[str, Path] = {}
     for candidate in candidates:
-        key = os.path.normcase(os.path.abspath(str(candidate))).casefold()
-        unique[key] = candidate
+        unique[os.path.normcase(os.path.abspath(str(candidate))).casefold()] = candidate
     return list(unique.values())
 
 def inspect_target_structure(target_dir: Path) -> dict:
-    """Infer the existing pipeline stage from one shared recursive target snapshot."""
+    """Perform a root-only startup assessment; media contents are checked later."""
     archives = discover_archives(target_dir)
     groups = group_takeout_archives(archives)
-    index = _get_final_output_index(target_dir)
     report_dir = target_dir / REPORT_DIR_NAME  # legacy-only location
     store = get_state_store(target_dir)
     checkpoint = store.get_json("recovery_checkpoint")
@@ -3434,19 +3339,49 @@ def inspect_target_structure(target_dir: Path) -> dict:
                 checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 checkpoint = {"invalid": True}
+
+    stage_dirs: list[Path] = []
+    takeout_dirs: list[Path] = []
+    metadata_files: list[Path] = []
+    potential_albums: list[tuple[str, int]] = []
+    archived_json = -1
+    scan_errors: list[str] = []
+    try:
+        with os.scandir(target_dir) as root_entries:
+            for entry in root_entries:
+                try:
+                    low = entry.name.casefold()
+                    if entry.is_file(follow_symlinks=False):
+                        if low == METADATA_CSV_NAME or (low.startswith("metadata") and low.endswith(".csv")):
+                            metadata_files.append(Path(entry.path))
+                    elif entry.is_dir(follow_symlinks=False):
+                        path = Path(entry.path)
+                        if low.startswith("_stage_"):
+                            stage_dirs.append(path)
+                        elif low == "takeout" or low.startswith("takeout-"):
+                            takeout_dirs.append(path)
+                        elif low == "json":
+                            # Presence is enough for startup; don't enumerate thousands of sidecars here.
+                            archived_json = -1
+                        elif low not in FlattenedAlbumIndex._RESERVED:
+                            # Directory names are enough to infer likely album output folders.
+                            potential_albums.append((entry.name, -1))
+                except OSError as exc:
+                    scan_errors.append(f"{entry.path}: {exc}")
+    except OSError as exc:
+        scan_errors.append(str(exc))
+
     return {
-        "archives": archives, "groups": groups, "stage_dirs": index.stage_dirs,
-        "takeout_dirs": index.takeout_dirs,
-        "albums": sorted(index.album_counts.items(), key=lambda x: x[0].casefold()),
-        "metadata_files": index.metadata_files, "archived_json": index.archived_json_count,
+        "archives": archives, "groups": groups, "stage_dirs": stage_dirs,
+        "takeout_dirs": takeout_dirs,
+        "albums": sorted(potential_albums, key=lambda x: x[0].casefold()),
+        "metadata_files": metadata_files, "archived_json": archived_json,
         "report_dir_exists": report_dir.is_dir(), "state_db_exists": store.path.is_file(),
         "audit_exists": (target_dir / AUDIT_FILE_NAME).is_file(),
         "summary_exists": (target_dir / SUMMARY_FILE_NAME).is_file(),
         "manifest_cache_count": store.count_rows("manifest_cache"),
-        "checkpoint": checkpoint, "scan_errors": index.scan_errors,
-        "final_output_index": index,
+        "checkpoint": checkpoint, "scan_errors": scan_errors,
     }
-
 
 def show_recovery_assessment(target_dir: Path) -> None:
     """Brief startup diagnosis; actual decisions are made by per-file verification."""
@@ -3456,22 +3391,22 @@ def show_recovery_assessment(target_dir: Path) -> None:
         msg(f"Recovery scan could not inspect the target folder: {exc}", "warning")
         return
     has_evidence = bool(state["archives"] or state["stage_dirs"] or state["takeout_dirs"] or
-                        state["albums"] or state["metadata_files"] or state["archived_json"] or
+                        state["albums"] or state["metadata_files"] or state["archived_json"] == -1 or
                         state["report_dir_exists"] or state.get("state_db_exists"))
     if not has_evidence:
         return
     groups = state["groups"]
     stage_count = len(state["stage_dirs"])
-    album_count = sum(count for _, count in state["albums"])
+    album_count = len(state["albums"])
     say(f"\n  {C}{B}TARGET STRUCTURE / RECOVERY CHECK{R}")
     say(f"    Takeout ZIP parts: {len(state['archives']):,} across {len(groups):,} export group(s)")
     say(f"    Existing extracted Takeout folders: {len(state['takeout_dirs']):,}")
     say(f"    Staging folders: {stage_count:,}")
-    say(f"    Flattened album folders: {len(state['albums']):,} ({album_count:,} direct media files)")
+    say(f"    Potential flattened album folders: {album_count:,} (contents checked only during workflow)")
     say(f"    metadata.csv files detected: {len(state['metadata_files']):,}")
     say(f"    Cached ZIP inventories in state.db: {state.get('manifest_cache_count', 0):,}")
     say(f"    Central state database: {'present' if state.get('state_db_exists') else 'not yet created'}")
-    say(f"    Archived JSON sidecars: {state['archived_json']:,}")
+    say(f"    Archived JSON folder: {'present' if state['archived_json'] == -1 else 'not present'}")
     say(f"    Previous audit/summary: {'yes' if state['audit_exists'] and state['summary_exists'] else 'not both present'}")
     checkpoint = state.get("checkpoint") or {}
     last_run = checkpoint.get("last_run") or {}
@@ -3493,7 +3428,7 @@ def show_recovery_assessment(target_dir: Path) -> None:
         if len(group["archives"]) > 1:
             parts = ", ".join(f"{n:03d}" for n in group["parts"])
             msg(f"Recognized one Takeout export with {len(group['archives'])} ZIP parts ({parts}); parts remain separate archives.", "info")
-    msg("GTMO will verify existing files and resume missing work; folder names alone will never mark a stage complete.", "info")
+    msg("GTMO checks target/<album>/<file> first, then staging and raw extraction paths; only missing entries are extracted.", "info")
 
 
 # ----- Stage 3: Extract -----
@@ -3605,13 +3540,14 @@ def _exiftool_validate_media(config: Config, paths: list[Path]) -> dict[str, Opt
 def extract_archives(
     config: Config, sevenzip: Optional[SevenZip], archives: list[Path],
     recovery: Optional[RecoveryCheckpoint] = None,
+    csv_map: Optional[dict] = None,
 ) -> list[Path]:
     """Quickly reconcile ZIP inventory against every existing target layout.
 
-    The target tree is indexed once. Each archive central directory is loaded once.
-    Existing media are screened by archive member name, the most-specific
-    matching album path and expected uncompressed size. A single recursive
-    filesystem snapshot supplies all existing paths and stat data. No full
+    The flattened album layout is indexed once at target/<album>/<file>.
+    Each archive central directory is loaded once. Existing media are resolved
+    by the exact album derived from Takeout/Google Photos/<album>/ and basename.
+    The target tree is not recursively crawled. No full
     SHA/CRC read is performed for matching-size legacy media. Flattened media
     with a different size is preserved for the date/metadata workflow; only
     missing files are extracted to .partial and verified during that stream.
@@ -3622,10 +3558,9 @@ def extract_archives(
     archive_groups = group_takeout_archives(archives)
     group_by_archive = {path.name: group["group"] for group in archive_groups for path in group["archives"]}
 
-    # One recursive scan identifies all possible existing layouts, including
-    # nested Takeout folders, wrapper folders such as "Quota (2)", album folders,
-    # archived JSON, and staging directories at any depth.
-    final_output_index = _get_final_output_index(config.target_dir)
+    # Index only the expected flattened layout: target/<album>/<file>.
+    # This replaces the earlier recursive crawl of the entire target tree.
+    final_output_index = FlattenedAlbumIndex(config.target_dir)
     has_prior_layout = bool(final_output_index.media or final_output_index.stage_dirs
                             or final_output_index.takeout_dirs)
 
@@ -3651,8 +3586,7 @@ def extract_archives(
         except (OSError, zipfile.BadZipFile) as exc:
             raise RuntimeError(f"Cannot read Takeout archive {archive.name}: {exc}") from exc
 
-    # Discover old v5.1 staging folders and current persistent stage folders at
-    # every nesting level. Nonexistent staging roots are removed from the per-file path.
+    # Discover persistent and older stage roots directly under the selected target.
     stage_map: dict[str, list[Path]] = {}
     stable_map: dict[str, Path] = {}
     for archive in archives:
@@ -3674,7 +3608,7 @@ def extract_archives(
     fingerprint_cache = store.load_extraction_fingerprints()
     pending_fingerprint_saves: list[dict] = []
     pending_db_entries: list[tuple[Path, str, int, int, str, Optional[Path]]] = []
-    pb = Progress("Quick-checking existing media / JSON by name and size", total_relevant)
+    pb = Progress("Checking expected album outputs by name and size", total_relevant)
 
     # Counters distinguish files accepted by fast size/stat checks from files
     # requiring structural validation, extraction, or preservation as unknown.
@@ -3703,6 +3637,7 @@ def extract_archives(
             roots = stage_map[archive.name]
             stable = stable_map[archive.name]
             archive_reused = archive_structural = archive_pending = archive_repaired = 0
+            archive_flattened = archive_staged = archive_raw = 0
 
             def queue_entry(member: zipfile.ZipInfo, status: str, output_path: Optional[Path]) -> None:
                 pending_db_entries.append((archive, member.filename, member.file_size, member.CRC, status, output_path))
@@ -3721,8 +3656,9 @@ def extract_archives(
                 if rel is None or rel.name.casefold() == METADATA_CSV_NAME:
                     continue
                 ext = rel.suffix.casefold()
+                album_keys = _member_album_keys(rel)
                 relevant = ext in MEDIA_EXTS or ext == ".json"
-                if album_filter and ext in MEDIA_EXTS and album_filter not in _member_album_keys(rel):
+                if album_filter and ext in MEDIA_EXTS and album_filter not in album_keys:
                     continue
                 if relevant:
                     pb.step()
@@ -3740,17 +3676,24 @@ def extract_archives(
                 candidates = _matching_final_candidates(
                     config.target_dir, stable, rel, member, final_output_index
                 )
-                candidates.sort(key=final_output_index.is_original_takeout_media)
                 chosen: Optional[Path] = None
                 chosen_status = ""
                 pending_json_candidate: Optional[Path] = None
                 for candidate in candidates:
                     stat_record = final_output_index.stat_for(candidate)
                     if stat_record is None:
-                        continue
+                        try:
+                            stat_record = _path_stat_record(candidate)
+                        except OSError:
+                            continue
+                    expected_csv_sizes = (
+                        _csv_expected_sizes(csv_map, rel.name, album_keys[0] if album_keys else "Unsorted")
+                        if ext in MEDIA_EXTS else set()
+                    )
                     result = _verify_existing_member(
                         store, fingerprint_cache, pending_fingerprint_saves,
                         archive, member, candidate, stat_record=stat_record,
+                        expected_sizes=expected_csv_sizes,
                     )
                     if result == "verified":
                         chosen, chosen_status = candidate, "verified"
@@ -3759,16 +3702,21 @@ def extract_archives(
                         # Size changes are expected after embedded date writes.
                         # Verify these rare candidates with ExifTool after the
                         # quick inventory pass rather than re-extracting them.
-                        _set_fingerprint_validation(
-                            fingerprint_cache, pending_fingerprint_saves, archive, member,
-                            candidate, "size_mismatch_preserved",
-                        )
                         chosen, chosen_status = candidate, "size_mismatch_preserved"
                         break
                     if ext == ".json" and result == "invalid":
                         pending_json_candidate = candidate
 
                 if chosen is not None and chosen_status in ("verified", "size_mismatch_preserved"):
+                    album_name = album_keys[0] if album_keys else "unsorted"
+                    album_dir = final_output_index.album_dirs.get(album_name.casefold())
+                    if album_dir is not None and (
+                        chosen.parent == album_dir or
+                        (chosen.parent.name.casefold() == "duplicates" and chosen.parent.parent == album_dir)
+                    ):
+                        archive_flattened += 1
+                    else:
+                        archive_raw += 1
                     # The final/raw output already exists. Any same-member stage
                     # copy and interrupted .partial are redundant; remove them so
                     # media discovery cannot process both copies and flatten a
@@ -3787,8 +3735,6 @@ def extract_archives(
                                     raise RuntimeError(
                                         f"Cannot remove redundant staging copy {redundant}: {exc}"
                                     ) from exc
-                    total_reused += 1
-                    archive_reused += 1
                     if chosen_status == "size_mismatch_preserved":
                         total_structural_candidates += 1
                         archive_structural += 1
@@ -3797,6 +3743,8 @@ def extract_archives(
                         )
                         queue_entry(member, "pending_final_structural_validation", chosen)
                     else:
+                        total_reused += 1
+                        archive_reused += 1
                         queue_entry(member, "present_in_existing_target_size_or_crc_verified", chosen)
                     continue
 
@@ -3818,7 +3766,10 @@ def extract_archives(
                         continue
                     staged_stat = final_output_index.stat_for(staged)
                     if staged_stat is None:
-                        continue
+                        try:
+                            staged_stat = _path_stat_record(staged)
+                        except OSError:
+                            continue
                     result = _verify_existing_member(
                         store, fingerprint_cache, pending_fingerprint_saves,
                         archive, member, staged, stat_record=staged_stat,
@@ -3841,6 +3792,7 @@ def extract_archives(
                 if staged_match_path is not None:
                     total_reused += 1
                     archive_reused += 1
+                    archive_staged += 1
                     queue_entry(member, "present_in_staging_size_or_crc_verified", staged_match_path)
                     continue
 
@@ -3878,8 +3830,9 @@ def extract_archives(
                     stage_dirs=[str(path) for path in roots],
                 )
             msg(
-                f"{archive.name}: {archive_reused:,} existing files matched quickly, "
-                f"{archive_structural:,} need structural checks, {archive_pending:,} missing entries, "
+                f"{archive.name}: {archive_flattened:,} found in flattened album folders, "
+                f"{archive_staged:,} found in staging, {archive_raw:,} found in raw extraction paths, "
+                f"{archive_structural:,} need structural checks, {archive_pending:,} genuinely missing, "
                 f"{archive_repaired:,} interrupted/invalid staging files repaired.",
                 "success",
             )
@@ -3896,7 +3849,7 @@ def extract_archives(
             except Exception:
                 pass
         pb.done()
-        raise RuntimeError(f"Quick existing-file verification stopped safely: {exc}") from exc
+        raise RuntimeError(f"Existing album/staging verification stopped safely: {exc}") from exc
 
     # Verify only the exceptional media whose size differs from the ZIP entry.
     # Matching-size existing media do not go through ExifTool or a full-content hash.
@@ -3931,6 +3884,10 @@ def extract_archives(
                 total_reused += 1
             else:
                 total_unverified += 1
+                _set_fingerprint_validation(
+                    fingerprint_cache, pending_fingerprint_saves, archive_path, member,
+                    candidate, "validation_inconclusive",
+                )
                 store.record_extraction_entry(archive_path, member.filename, member.file_size, member.CRC,
                                               "preserved_but_structural_validation_inconclusive", candidate)
                 msg(f"Could not independently validate {candidate.name}; preserved original and flagged it.", "warning")
@@ -3953,7 +3910,19 @@ def extract_archives(
     # Extract only missing/invalid entries. The extraction stream computes SHA-256
     # and CRC32 while writing the .partial file, so no reread is needed afterward.
     if pending_extractions:
-        msg(f"Extracting {len(pending_extractions):,} genuinely missing archive entries", "stage")
+        missing_examples = []
+        for archive_path, member_name, _ in pending_extractions[:5]:
+            rel_missing = safe_member_path(member_name)
+            if rel_missing is None:
+                continue
+            album_keys_missing = _member_album_keys(rel_missing)
+            album_missing = album_keys_missing[0] if album_keys_missing else "Unsorted"
+            missing_examples.append(str(config.target_dir / album_missing / rel_missing.name))
+        msg(
+            f"Extracting {len(pending_extractions):,} genuinely missing archive entries. "
+            f"Expected flattened path examples: {' | '.join(missing_examples)}",
+            "stage",
+        )
         extraction_pb = Progress("Extracting missing files", len(pending_extractions))
         by_archive: dict[Path, list[tuple[str, Path]]] = defaultdict(list)
         for archive_path, member_name, dest_path in pending_extractions:
@@ -4030,13 +3999,8 @@ def extract_archives(
     audit_accounted = total_reused + total_extracted_relevant + total_unverified
     audit_ok = audit_accounted == audit_expected and total_unverified == 0
     pb.done()
-    # Extraction may have created or repaired files; invalidate the preflight
-    # snapshot so the next stage/run sees the actual post-extraction structure.
-    _FINAL_OUTPUT_INDEX_CACHE.pop(
-        os.path.normcase(os.path.abspath(str(config.target_dir))).casefold(), None
-    )
     msg(
-        f"Quick completeness check: {audit_accounted:,}/{audit_expected:,} media/JSON entries accounted for; "
+        f"Album/staging reconciliation: {audit_accounted:,}/{audit_expected:,} media/JSON entries accounted for; "
         f"{total_reused:,} reused, {total_extracted:,} extracted, {total_repaired:,} repaired, "
         f"{total_unverified:,} preserved but unverified. No second full-file audit was run.",
         "success" if audit_ok else "warning",
@@ -5871,7 +5835,10 @@ def _block_extract_archives(ctx: PipelineContext) -> None:
     config = ctx.config
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
     msg("Extracting Takeout archives", "stage")
-    ctx.state["staging_dirs"] = extract_archives(config, sevenzip, ctx.state["archives"], ctx.state.get("recovery"))
+    ctx.state["staging_dirs"] = extract_archives(
+        config, sevenzip, ctx.state["archives"], ctx.state.get("recovery"),
+        csv_map=ctx.state.get("csv_map"),
+    )
 
 
 def _block_discover_media(ctx: PipelineContext) -> None:
