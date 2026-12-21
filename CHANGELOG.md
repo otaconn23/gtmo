@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.7
+- Consolidate transfer progress, file counts, throughput, ETA and elapsed time in the live-run panel.
+- Keep the active batch and transfer progress together in one compact view.
+
 ## 5.6.6
 - Replace sampled Rich time-remaining estimates with elapsed/completed-based ETA and explicit transfer throughput.
 - Keep ETA, rate and elapsed time stable in the live progress display.

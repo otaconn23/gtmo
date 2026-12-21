@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.6"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.7"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -174,6 +174,7 @@ class LiveDashboard:
         self.stage = "Starting"
         self.events = []
         self.completed = []
+        self.batch_number = None
         self.path = ""
         self.detail = ""
         self.started = time.monotonic()
@@ -213,6 +214,9 @@ class LiveDashboard:
     def message(self, text: str, kind: str) -> None:
         if kind == "stage":
             self.stage = text
+            match = re.search(r"Starting Android batch\\s+(\\d+)", text, re.IGNORECASE)
+            if match:
+                self.batch_number = int(match.group(1))
             if " RUN — " in text:
                 self.path = text.split(" RUN — ", 1)[1]
         if kind in ("success", "warning", "error"):
@@ -234,7 +238,7 @@ class LiveDashboard:
         self.refresh()
 
     def finish_progress(self, label: str) -> None:
-        if label:
+        if label and label.casefold() != "adb batch":
             self.completed.append(label)
             self.completed = self.completed[-6:]
         self.refresh()
@@ -282,12 +286,19 @@ class LiveDashboard:
             event_lines.append(self.Text(value, style=style, overflow="ellipsis"))
         events = self.Group(*event_lines) if event_lines else self.Text("No warnings or completed stages yet", style="dim")
         stage_lines = [self.Text(f"✓ {name}", style="green") for name in self.completed]
-        stage_lines.append(self.Text(f"● {self.label}", style="bold cyan"))
+        if self.label.casefold() == "adb batch":
+            batch_label = f"ADB batch ({self.batch_number})" if self.batch_number else "ADB batch"
+            stage_lines.append(self.Text(f"● {batch_label}", style="bold cyan"))
+        else:
+            stage_lines.append(self.Text(f"● {self.label}", style="bold cyan"))
         stages = self.Group(*stage_lines)
+        # Keep the batch bar inside the live-run panel, directly beneath the
+        # processed/total + files-per-second + ETA row. This makes them one
+        # cohesive transfer display rather than two unrelated panels.
+        live_run = self.Group(grid, self.progress)
         return self.Group(
-            self.Panel(grid, border_style="cyan", title="[bold]GTMO LIVE RUN[/bold]"),
+            self.Panel(live_run, border_style="cyan", title="[bold]GTMO LIVE RUN[/bold]"),
             self.Panel(stages, border_style="green", title="[bold]Processing stages[/bold]"),
-            self.Panel(self.progress, border_style="blue", title=f"[bold]{self.label}[/bold]"),
             self.Panel(events, border_style="dim", title="[bold]Recent activity[/bold]"),
         )
 
