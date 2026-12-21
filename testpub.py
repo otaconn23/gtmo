@@ -86,8 +86,8 @@ class OfficialComponentInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             provider = OfficialComponentProvider(Path(folder))
             provider.target = PlatformTarget("windows", "x86_64")
-            with patch("publish.shutil.which", return_value=None), patch(
-                "publish._fetch_bytes",
+            with patch("tools.shutil.which", return_value=None), patch(
+                "tools._fetch_bytes",
                 side_effect=[b"13.69", checksums, payload],
             ):
                 executable = provider.ensure_exiftool()
@@ -102,9 +102,9 @@ class OfficialComponentInstallTests(unittest.TestCase):
 
             from comps import ComponentInstallError
             with patch(
-                "publish._fetch_bytes",
+                "tools._fetch_bytes",
                 side_effect=ComponentInstallError("offline"),
-            ), patch("publish.shutil.which", return_value=None):
+            ), patch("tools.shutil.which", return_value=None):
                 offline_executable = provider.ensure_exiftool()
             self.assertEqual(offline_executable, executable)
 
@@ -130,15 +130,15 @@ class OfficialComponentInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             provider = OfficialComponentProvider(Path(folder))
             provider.target = PlatformTarget("windows", "x86_64")
-            with patch("publish.shutil.which", return_value=None), patch(
-                "publish._fetch_bytes", return_value=xml
+            with patch("tools.shutil.which", return_value=None), patch(
+                "tools._fetch_bytes", return_value=xml
             ) as fetch:
                 with self.assertRaises(ComponentInstallError):
                     provider.ensure_adb(license_accepted=False)
                 self.assertEqual(fetch.call_count, 1)
 
-            with patch("publish.shutil.which", return_value=None), patch(
-                "publish._fetch_bytes",
+            with patch("tools.shutil.which", return_value=None), patch(
+                "tools._fetch_bytes",
                 side_effect=[xml, archive_bytes],
             ):
                 adb = provider.ensure_adb(license_accepted=True)

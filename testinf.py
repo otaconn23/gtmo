@@ -53,7 +53,7 @@ class PlatformDetectionTests(unittest.TestCase):
 class ProcessRunnerTests(unittest.TestCase):
     def test_process_uses_argument_vector_without_shell(self):
         completed = type("Completed", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
-        with patch("process.subprocess.run", return_value=completed) as run:
+        with patch("tools.subprocess.run", return_value=completed) as run:
             result = SubprocessRunner(PlatformTarget("linux", "x86_64")).run(["tool", "a b"], check=True)
         self.assertEqual(result, ProcessResult(("tool", "a b"), 0, "ok", ""))
         self.assertFalse(run.call_args.kwargs["shell"])
@@ -61,13 +61,13 @@ class ProcessRunnerTests(unittest.TestCase):
 
     def test_nonzero_exit_can_be_raised_as_structured_failure(self):
         completed = type("Completed", (), {"returncode": 7, "stdout": "", "stderr": "failed"})()
-        with patch("process.subprocess.run", return_value=completed):
+        with patch("tools.subprocess.run", return_value=completed):
             with self.assertRaises(ProcessFailure) as caught:
                 SubprocessRunner().run(["tool"], check=True)
         self.assertEqual(caught.exception.result.returncode, 7)
 
     def test_launch_failure_is_normalized(self):
-        with patch("process.subprocess.run", side_effect=FileNotFoundError("missing")):
+        with patch("tools.subprocess.run", side_effect=FileNotFoundError("missing")):
             with self.assertRaises(ProcessLaunchError):
                 SubprocessRunner().run(["missing-tool"])
 
@@ -173,7 +173,7 @@ class ComponentManagerTests(unittest.TestCase):
             base = Path(temp)
             archive_path = base / "release.zip"
             digest = self._archive(archive_path)
-            from comps import _sha1_file
+            from tools import _sha1_file
             sha1 = _sha1_file(archive_path)
 
             def downloader(url, destination, limit, hosts):

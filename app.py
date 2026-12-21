@@ -296,7 +296,8 @@ class MainWindow(QMainWindow):
         self._source_group.addButton(self._takeout_radio, 0)
         self._source_group.addButton(self._folder_radio, 1)
         last_mode = str(self.settings.value("source_mode", ""))
-        detected_mode = self._detect_source_mode(Path(self._home_folder_edit.text()).expanduser())
+        last_folder = str(self.settings.value("last_folder", ""))
+        detected_mode = self._detect_source_mode(Path(last_folder).expanduser()) if last_folder else None
         selected_mode = last_mode if last_mode in ("takeout", "folder") else (detected_mode or "folder")
         self._takeout_radio.setChecked(selected_mode == "takeout")
         self._folder_radio.setChecked(selected_mode == "folder")
@@ -312,7 +313,7 @@ class MainWindow(QMainWindow):
         self._update_source_hint()
 
         folder_row = QHBoxLayout()
-        self._home_folder_edit = QLineEdit(str(self.settings.value("last_folder", "")))
+        self._home_folder_edit = QLineEdit(last_folder)
         self._home_folder_edit.setPlaceholderText("Choose a folder")
         self._home_folder_edit.setClearButtonEnabled(True)
         browse = QPushButton("Browse…")
