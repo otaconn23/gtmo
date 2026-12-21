@@ -293,6 +293,13 @@ class ComponentManager:
             executable_path = directory.joinpath(*executable.parts)
             if not executable_path.is_file():
                 return None
+            required_files = metadata.get("required_files")
+            if not isinstance(required_files, list) or not required_files:
+                return None
+            for name in required_files:
+                relative = _safe_relative_path(name)
+                if not directory.joinpath(*relative.parts).is_file():
+                    return None
             return ComponentInstallation(component_id, version, directory, executable_path, digest, target, source_sha1.lower())
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             return None

@@ -267,5 +267,23 @@ class ComponentManagerTests(unittest.TestCase):
             self.assertTrue(installed.executable_path.is_file())
 
 
+    def test_installed_manifest_is_not_reused_when_required_companion_file_is_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive_path = base / "release.zip"
+            digest = self._archive(archive_path)
+
+            def downloader(url, destination, limit, hosts):
+                destination.write_bytes(archive_path.read_bytes())
+
+            manager = ComponentManager(
+                base / "managed", allowed_hosts=("dl.google.com",), downloader=downloader
+            )
+            artifact = self._artifact(digest)
+            installed = manager.install(artifact)
+            (installed.directory / "platform-tools" / "NOTICE.txt").unlink()
+            self.assertIsNone(manager.find_installed(artifact.component_id, artifact.version))
+
+
 if __name__ == "__main__":
     unittest.main()
