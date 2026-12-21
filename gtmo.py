@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.7"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.8"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -220,8 +220,15 @@ class LiveDashboard:
             if " RUN — " in text:
                 self.path = text.split(" RUN — ", 1)[1]
         if kind in ("success", "warning", "error"):
+            # Keep one live entry per severity. In particular, each completed
+            # Android batch replaces the previous success line instead of
+            # growing the Recent activity panel indefinitely. Warnings and
+            # errors remain visible alongside the latest success until another
+            # message of the same severity replaces them.
+            self.events = [(event_kind, event_text)
+                           for event_kind, event_text in self.events
+                           if event_kind != kind]
             self.events.append((kind, text))
-            self.events = self.events[-5:]
         self.refresh()
 
     def start_progress(self, label: str, total: int) -> None:

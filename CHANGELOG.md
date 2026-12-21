@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.6.8
+- Keep recent activity compact by updating the latest batch result instead of accumulating repeated completion messages.
+
 ## 5.6.7
 - Consolidate transfer progress, file counts, throughput, ETA and elapsed time in the live-run panel.
 - Keep the active batch and transfer progress together in one compact view.
