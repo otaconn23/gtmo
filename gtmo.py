@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.10"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.11"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -6790,8 +6790,6 @@ def _verify_android_transfer_batch(
                 f"else printf 'GTMO_MISSING_{index}\\n'; fi"
             )
         if commands:
-            if progress:
-                progress.set_detail(f"Verifying remote batch {base + 1:,}–{base + len(chunk):,}")
             proc = adb_shell(plan.adb_path, plan.device_serial, "; ".join(commands), timeout=240)
             output = proc.stdout or ""
             for offset, record in enumerate(chunk):
