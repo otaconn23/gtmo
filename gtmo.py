@@ -68,8 +68,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.6.0"
-SUB = "Unpacks Takeout exports, flattens folders, stamps true dates, and cleans duplicates."
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.7.0"
+SUB = "Organizes Takeout exports, repairs capture dates, and accounts for every media file."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
@@ -376,6 +376,9 @@ class MediaItem:
     flattened_ok: bool = True
     synced_ok: bool = True
     sidecar_path: Optional[Path] = None
+    csv_match: str = ""
+    csv_warning: str = ""
+    sidecar_archived: bool = False
 
     @property
     def media_type(self) -> str:
@@ -1302,48 +1305,86 @@ def load_archived_metadata_records(archives: list[Path]) -> tuple[list[MetadataR
     return records, count
 
 
-def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[datetime, Optional[int], str]]], int]:
+def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
+    """Index every media row by exact filename; separately count rows with usable dates."""
     by_name = defaultdict(list)
     dated_rows = 0
     for record in records:
-        if record.taken_dt:
-            by_name[record.name.casefold()].append((record.taken_dt, record.size, record.album))
-            dated_rows += 1
+        by_name[record.name.casefold()].append((record.taken_dt, record.size, record.album))
+        dated_rows += bool(record.taken_dt)
     return by_name, dated_rows
 
 
-def load_csv_index(config: Config, extra_roots: Optional[list[Path]] = None) -> tuple[dict[str, list[tuple[datetime, Optional[int], str]]], int]:
+def load_csv_index(config: Config, extra_roots: Optional[list[Path]] = None) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
     records, _ = load_metadata_records(config, extra_roots)
     return index_metadata_records(records)
 
 
+def lookup_csv_match(
+    csv_map: dict[str, list[tuple[Optional[datetime], Optional[int], str]]],
+    name: str,
+    size: Optional[int] = None,
+    album: Optional[str] = None,
+) -> tuple[Optional[datetime], str, str]:
+    """Match by filename first; use album/size only when filenames are not unique.
+
+    A unique filename is sufficient to identify its metadata.csv row. Album and
+    size disagreements are recorded as warnings, not allowed to discard its date.
+    Repeated filenames must be disambiguated rather than taking the first row.
+    """
+    candidates = csv_map.get((name or "").casefold(), [])
+    if not candidates:
+        return None, "no_filename_match", ""
+
+    norm = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    album_key = norm(album or "")
+
+    def result(candidate, method: str, force_warning: str = ""):
+        dt, csv_size, csv_album = candidate
+        warnings = []
+        if force_warning:
+            warnings.append(force_warning)
+        if size is not None and csv_size is not None and size != csv_size:
+            warnings.append(f"file size differs (media {size:,}; CSV {csv_size:,} bytes)")
+        if album_key and csv_album and norm(csv_album) != album_key:
+            warnings.append(f"album differs (media '{album or ''}'; CSV '{csv_album}')")
+        if dt is None:
+            return None, f"{method}_without_date", "; ".join(warnings)
+        return dt, method, "; ".join(warnings)
+
+    # This is the key v4.7 change: one exact filename row wins even if the
+    # secondary album or size fields disagree.
+    if len(candidates) == 1:
+        return result(candidates[0], "unique_filename")
+
+    # Duplicate filenames: prefer a unique album match, then use size to
+    # distinguish multiple entries within that album.
+    album_matches = [c for c in candidates if album_key and norm(c[2]) == album_key]
+    if len(album_matches) == 1:
+        return result(album_matches[0], "filename+album")
+    if len(album_matches) > 1:
+        exact_size = [c for c in album_matches if size is not None and c[1] == size]
+        if len(exact_size) == 1:
+            return result(exact_size[0], "filename+album+size")
+        return None, "ambiguous", "multiple CSV rows share this filename and album; size did not uniquely identify one"
+
+    # No album match: a unique exact size can still identify the row.
+    exact_size = [c for c in candidates if size is not None and c[1] == size]
+    if len(exact_size) == 1:
+        return result(exact_size[0], "filename+size", "no CSV album matched the media album" if album_key else "")
+    if len(exact_size) > 1:
+        return None, "ambiguous", "multiple CSV rows share this filename and size"
+    return None, "ambiguous", "multiple CSV rows share this filename; album/size did not uniquely identify one"
+
+
 def lookup_csv_date(
-    csv_map: dict[str, list[tuple[datetime, Optional[int], str]]],
+    csv_map: dict[str, list[tuple[Optional[datetime], Optional[int], str]]],
     name: str,
     size: Optional[int] = None,
     album: Optional[str] = None,
 ) -> Optional[datetime]:
-    """Prefer exact album+size; avoid guessing among ambiguous same-name rows."""
-    candidates = csv_map.get((name or "").casefold())
-    if not candidates:
-        return None
-    norm = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
-    album_key = norm(album or "")
-    album_matches = [(dt, c_size, c_album) for dt, c_size, c_album in candidates
-                     if album_key and norm(c_album) == album_key]
-    if album_matches:
-        exact = [dt for dt, c_size, _ in album_matches if size is not None and c_size == size]
-        if exact:
-            return exact[0]
-        if len(album_matches) == 1 and (size is None or album_matches[0][1] is None):
-            return album_matches[0][0]
-        return None
-    exact_size = [dt for dt, c_size, _ in candidates if size is not None and c_size == size]
-    if len(exact_size) == 1:
-        return exact_size[0]
-    if not album_key and len(candidates) == 1:
-        return candidates[0][0]
-    return None
+    """Compatibility wrapper used by manifest/list generation."""
+    return lookup_csv_match(csv_map, name, size, album)[0]
 
 
 # ----- Stage 3: Extract -----
@@ -1535,6 +1576,26 @@ class JSONIndex:
         return None
 
 
+@dataclass
+class RepairPlan:
+    """Reusable preview state for repairing dates without rerunning Takeout processing."""
+    items: list[MediaItem]
+    metadata_records: list[MetadataRecord]
+    csv_map: dict
+    json_index: JSONIndex
+    embedded_dates: dict[str, datetime]
+    metadata_files: list[Path]
+    archives: list[Path]
+    media_signatures: dict[str, tuple[int, int]]
+    metadata_signatures: dict[str, tuple[int, int]]
+    json_signatures: dict[str, tuple[int, int]]
+    archive_signatures: dict[str, tuple[int, int]]
+    metadata_csv_duplicate_copies: int = 0
+    metadata_csv_in_archives: int = 0
+    json_count: int = 0
+    dated_csv_rows: int = 0
+
+
 # ----- Stage 6: Flatten -----
 
 def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tuple[int, int, int, int]:
@@ -1616,8 +1677,10 @@ def resolve_dates(
     pb = Progress("Checking metadata.csv + names", len(items))
     for it in items:
         pb.step()
-        if dt := lookup_csv_date(csv_map, it.name, it.size, it.album):
-            it.capture_dt, it.date_source = dt, DateSource.CSV
+        dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, it.name, it.size, it.album)
+        it.csv_match, it.csv_warning = match_kind, match_warning
+        if dt_csv:
+            it.capture_dt, it.date_source = dt_csv, DateSource.CSV
             from_csv += 1
         elif dt := extract_filename_date(it.name):
             it.capture_dt, it.date_source = dt, DateSource.FILENAME
@@ -1708,11 +1771,13 @@ def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_ind
         synced += 1
         if move_json:
             sidecar = json_index.find(item.path, item.album, item.orig_path)
+            item.sidecar_path = sidecar
             if sidecar and sidecar.exists():
                 try:
                     json_dir.mkdir(parents=True, exist_ok=True)
                     dest = unique_dest(json_dir, sidecar.name)
                     shutil.move(str(sidecar), str(dest))
+                    item.sidecar_archived = True
                     moved += 1
                 except OSError as exc:
                     msg(f"JSON move warning ({sidecar.name}): {exc}", "warning")
@@ -1927,6 +1992,304 @@ def validate_run_plan(plan: RunPlan) -> None:
         raise RuntimeError("A Takeout ZIP changed after the preview. Run a new dry preview before LIVE.")
 
 
+def _path_signatures(paths: list[Path]) -> dict[str, tuple[int, int]]:
+    signatures = {}
+    for path in paths:
+        st = path.stat()
+        signatures[str(path.resolve()).casefold()] = (st.st_size, st.st_mtime_ns)
+    return signatures
+
+
+def build_repair_plan(config: Config, exiftool: ExifTool) -> RepairPlan:
+    """Inspect only media already in the target folder; never extract or flatten."""
+    msg("Reading metadata.csv from folders and ZIPs", "stage")
+    records, metadata_files = load_metadata_records(config)
+    archives = discover_archives(config.target_dir)
+    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    records.extend(archived_records)
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    csv_map, dated_rows = index_metadata_records(records)
+
+    msg("Discovering remaining media and JSON sidecars", "stage")
+    items, json_count = discover_media(config, [config.target_dir])
+    if not items:
+        raise RuntimeError("No existing media files were found in the selected target folder.")
+
+    json_index = JSONIndex(config.target_dir, [config.target_dir])
+    msg("Reading existing embedded dates", "stage")
+    read_pb = Progress("Reading embedded dates", len(items))
+    embedded_dates = exiftool.read_dates(
+        [item.path for item in items if item.path],
+        on_progress=lambda count: read_pb.step(count),
+    )
+    read_pb.done()
+
+    msg("Resolving dates: metadata.csv → filename → JSON → embedded tags", "stage")
+    resolve_dates(items, csv_map, json_index, embedded_dates)
+
+    return RepairPlan(
+        items=items,
+        metadata_records=records,
+        csv_map=csv_map,
+        json_index=json_index,
+        embedded_dates=embedded_dates,
+        metadata_files=metadata_files,
+        archives=archives,
+        media_signatures=_path_signatures([item.path for item in items if item.path]),
+        metadata_signatures=_path_signatures(metadata_files),
+        json_signatures=_path_signatures([path for paths in json_index.by_dir.values() for path in paths]),
+        archive_signatures=archive_signatures(archives),
+        metadata_csv_duplicate_copies=duplicate_csv_copies,
+        metadata_csv_in_archives=archive_csv_count,
+        json_count=json_count,
+        dated_csv_rows=dated_rows,
+    )
+
+
+def validate_repair_plan(config: Config, plan: RepairPlan) -> None:
+    """Ensure media, metadata.csv files, and ZIP sources have not changed since preview."""
+    current_media, _ = discover_media(config, [config.target_dir])
+    current_media_signatures = _path_signatures([item.path for item in current_media if item.path])
+    if current_media_signatures != plan.media_signatures:
+        raise RuntimeError("The media files changed after the repair preview. Run a new preview before LIVE.")
+    if _path_signatures(plan.metadata_files) != plan.metadata_signatures:
+        raise RuntimeError("A metadata.csv file changed after the repair preview. Run a new preview before LIVE.")
+    json_paths = [path for paths in plan.json_index.by_dir.values() for path in paths]
+    if _path_signatures(json_paths) != plan.json_signatures:
+        raise RuntimeError("A JSON sidecar changed after the repair preview. Run a new preview before LIVE.")
+    if archive_signatures(plan.archives) != plan.archive_signatures:
+        raise RuntimeError("A Takeout ZIP changed after the repair preview. Run a new preview before LIVE.")
+
+
+def _repair_preview_status(item: MediaItem, embedded_dates: dict[str, datetime], write_video: bool) -> str:
+    if not item.capture_dt:
+        return "unresolved"
+    if item.media_type == MediaType.VIDEO and not write_video:
+        return "filesystem_only_video_metadata_disabled"
+    existing = embedded_dates.get(item.norm_path)
+    if existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+        return "already_correct"
+    return "ready_to_write"
+
+
+def write_repair_report(config: Config, plan: RepairPlan, mode: str,
+                        failed_paths: Optional[set[str]] = None,
+                        metadata_written: int = 0, metadata_unchanged: int = 0,
+                        synced: int = 0, json_moved: int = 0) -> tuple[Path, Path]:
+    """Write a focused, row-by-row report for the remaining files only."""
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    failed_paths = failed_paths or set()
+    report_path = config.report_dir / "date_repair_report.csv"
+    fields = ["filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
+              "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_metadata_action",
+              "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code"]
+    counts = Counter()
+    with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for item in plan.items:
+            key = str(item.path.resolve()).casefold() if item.path else ""
+            existing = plan.embedded_dates.get(item.norm_path)
+            if mode == "PREVIEW":
+                action = _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata)
+                fs_status = "not_run"
+            elif not item.capture_dt:
+                action, fs_status = "no_date_found", "not_run"
+            elif key in failed_paths:
+                action, fs_status = "write_or_verification_failed", "not_synced"
+            elif item.media_type == MediaType.VIDEO and not config.write_video_metadata:
+                action = "embedded_video_metadata_not_requested"
+                fs_status = "synced" if item.synced_ok else "sync_failed"
+            elif existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+                action = "already_correct"
+                fs_status = "synced" if item.synced_ok else "sync_failed"
+            elif not item.synced_ok:
+                action, fs_status = "sync_failed", "failed"
+            else:
+                action = "written"
+                fs_status = "synced"
+            counts[action] += 1
+            writer.writerow({
+                "filename": item.name,
+                "album": item.album or "",
+                "size_bytes": "" if item.size is None else item.size,
+                "file_path": str(item.path or item.orig_path),
+                "resolved_date": item.capture_dt.isoformat(sep=" ") if item.capture_dt else "",
+                "date_source": item.date_source or "",
+                "metadata_csv_match": item.csv_match,
+                "csv_warning": item.csv_warning,
+                "embedded_date_before": existing.isoformat(sep=" ") if existing else "",
+                "embedded_metadata_action": action,
+                "filesystem_timestamp_status": fs_status,
+                "json_sidecar": str(item.sidecar_path) if item.sidecar_path else "",
+                "json_archived": "yes" if item.sidecar_archived else "no",
+                "error_code": item.error_code,
+            })
+
+    summary_path = config.report_dir / "date_repair_summary.txt"
+    resolved = sum(1 for item in plan.items if item.capture_dt)
+    unresolved = len(plan.items) - resolved
+    lines = [
+        f"{APP} {VER} — Date Repair {mode}",
+        f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Target: {config.target_dir}",
+        f"Media files scanned: {len(plan.items):,}",
+        f"metadata.csv rows read: {len(plan.metadata_records):,}",
+        f"Dated metadata.csv rows: {plan.dated_csv_rows:,}",
+        f"Exact duplicate metadata.csv inventories ignored: {plan.metadata_csv_duplicate_copies:,}",
+        f"metadata.csv files inside ZIPs read without extraction: {plan.metadata_csv_in_archives:,}",
+        "",
+        f"Dates resolved: {resolved:,}",
+        f"Dates unresolved: {unresolved:,}",
+        f"Resolved from metadata.csv: {sum(1 for i in plan.items if i.date_source == DateSource.CSV):,}",
+        f"Resolved from filename: {sum(1 for i in plan.items if i.date_source == DateSource.FILENAME):,}",
+        f"Resolved from JSON: {sum(1 for i in plan.items if i.date_source == DateSource.JSON):,}",
+        f"Resolved from embedded metadata: {sum(1 for i in plan.items if i.date_source == DateSource.EXIF):,}",
+        "",
+        f"Embedded metadata successfully written: {metadata_written:,}",
+        f"Embedded metadata already correct: {metadata_unchanged:,}",
+        f"Filesystem timestamps synchronized: {synced:,}",
+        f"JSON sidecars archived: {json_moved:,}",
+        f"Still unresolved after repair: {counts.get('no_date_found', unresolved):,}",
+        f"Write/verification failures: {counts.get('write_or_verification_failed', 0):,}",
+        f"Filesystem sync failures: {counts.get('sync_failed', 0):,}",
+        "",
+        f"Row-by-row report: {report_path}",
+    ]
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report_path, summary_path
+
+
+def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
+                         metadata_written: int = 0, metadata_unchanged: int = 0,
+                         synced: int = 0, json_moved: int = 0) -> None:
+    unresolved = sum(1 for item in plan.items if not item.capture_dt)
+    source_counts = [
+        ("Dates found in metadata.csv", sum(1 for i in plan.items if i.date_source == DateSource.CSV)),
+        ("Dates found in filenames", sum(1 for i in plan.items if i.date_source == DateSource.FILENAME)),
+        ("Dates found in JSON sidecars", sum(1 for i in plan.items if i.date_source == DateSource.JSON)),
+        ("Dates found in embedded metadata", sum(1 for i in plan.items if i.date_source == DateSource.EXIF)),
+    ]
+    say(f"\n{INDENT}{C}{B}Date repair summary ({mode}):{R}")
+    pbul([
+        ("Remaining media files scanned", f"{len(plan.items):,}"),
+        *[(label, f"{count:,}") for label, count in source_counts],
+        ("CSV matches with secondary-field warnings", f"{sum(1 for i in plan.items if i.csv_warning):,}"),
+        ("Ambiguous CSV filename matches", f"{sum(1 for i in plan.items if i.csv_match == 'ambiguous'):,}"),
+        ("Files still without a date", f"{unresolved:,}"),
+    ])
+    if mode == "DRY PREVIEW":
+        ready = sum(1 for item in plan.items
+                    if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "ready_to_write")
+        unchanged = sum(1 for item in plan.items
+                        if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "already_correct")
+        video_os_only = sum(1 for item in plan.items
+                            if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "filesystem_only_video_metadata_disabled")
+        pbul([
+            ("Ready for embedded metadata writing", f"{ready:,}"),
+            ("Embedded dates already correct", f"{unchanged:,}"),
+            ("Videos with embedded writing disabled", f"{video_os_only:,}"),
+        ])
+    else:
+        pbul([
+            ("Embedded metadata written and verified", f"{metadata_written:,}"),
+            ("Already-correct metadata left untouched", f"{metadata_unchanged:,}"),
+            ("Filesystem timestamps synchronized", f"{synced:,}"),
+            ("JSON sidecars moved into ./json", f"{json_moved:,}"),
+            ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
+        ])
+    pbul([("Repair reports", str(config.report_dir))])
+
+
+def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
+                    plan: Optional[RepairPlan] = None) -> RepairPlan:
+    """Dry preview or targeted date repair; deliberately skips full Takeout stages."""
+    label = "DRY PREVIEW" if is_dry else "LIVE"
+    if DASHBOARD:
+        DASHBOARD.message(f"DATE REPAIR {label} — {config.target_dir}", "stage")
+    else:
+        say(f"\n{INDENT}{C}{B}DATE REPAIR {label}{R} {D}— {config.target_dir}{R}")
+
+    if is_dry:
+        plan = build_repair_plan(config, exiftool)
+        write_repair_report(config, plan, "PREVIEW")
+        msg("Repair preview ready; no media files have been changed", "success")
+        return plan
+
+    if plan is None:
+        raise RuntimeError("LIVE date repair requires a completed dry-preview plan.")
+    validate_repair_plan(config, plan)
+    resolved = [item for item in plan.items if item.capture_dt]
+    msg("Applying resolved dates to remaining files", "stage")
+    failed_paths, metadata_written, metadata_unchanged = write_metadata(
+        resolved, exiftool, config.write_video_metadata, plan.embedded_dates
+    )
+
+    # Verify newly written dates with a fresh, batched ExifTool read before
+    # marking the repair successful or archiving its JSON sidecar.
+    to_verify = [item for item in resolved
+                 if item.media_type == MediaType.PHOTO or
+                 (item.media_type == MediaType.VIDEO and config.write_video_metadata)]
+    already_correct = {item.norm_path for item in to_verify
+                       if (existing := plan.embedded_dates.get(item.norm_path)) and
+                       abs((existing - item.capture_dt).total_seconds()) <= 2.0}
+    written_items = [item for item in to_verify if item.norm_path not in already_correct
+                     and str(item.path.resolve()).casefold() not in failed_paths]
+    if written_items:
+        msg("Verifying written embedded dates", "stage")
+        verify_pb = Progress("Verifying embedded dates", len(written_items))
+        verified_dates = exiftool.read_dates(
+            [item.path for item in written_items if item.path],
+            on_progress=lambda count: verify_pb.step(count),
+        )
+        verify_pb.done()
+        for item in written_items:
+            actual = verified_dates.get(item.norm_path)
+            if not actual or abs((actual - item.capture_dt).total_seconds()) > 2.0:
+                failed_paths.add(str(item.path.resolve()).casefold())
+    metadata_written = sum(
+        1 for item in written_items
+        if str(item.path.resolve()).casefold() not in failed_paths
+    )
+
+    msg("Synchronizing filesystem dates and archiving matching JSON sidecars", "stage")
+    synced, json_moved = sync_and_cleanup(
+        resolved, failed_paths, plan.json_index, config.target_dir, config.move_json
+    )
+    for item in resolved:
+        if str(item.path.resolve()).casefold() in failed_paths:
+            item.synced_ok = False
+            item.error_code = item.error_code or ERR_SYNC
+
+    stats = RunStats()
+    stats.skipped = sum(1 for item in plan.items if item.error_code != 0)
+    write_repair_report(config, plan, "LIVE", failed_paths, metadata_written,
+                        metadata_unchanged, synced, json_moved)
+    write_log(config, stats, plan.items, "DATE REPAIR")
+    print_repair_summary(config, plan, "LIVE", metadata_written,
+                         metadata_unchanged, synced, json_moved)
+    msg(f"Date repair report: {config.report_dir / 'date_repair_summary.txt'}", "success")
+    return plan
+
+
+def run_repair_with_ui(config: Config, exiftool: ExifTool, is_dry: bool,
+                       plan: Optional[RepairPlan] = None) -> RepairPlan:
+    """Use the same optional Rich dashboard for the targeted repair workflow."""
+    global DASHBOARD
+    if PLAIN_MODE:
+        return run_date_repair(config, exiftool, is_dry, plan)
+    ui = LiveDashboard()
+    with ui:
+        if ui.rich_ok:
+            DASHBOARD = ui
+        else:
+            msg("Rich is not installed or this is not an interactive terminal; using plain progress. Install with: pip install rich", "warning")
+        try:
+            return run_date_repair(config, exiftool, is_dry, plan)
+        finally:
+            DASHBOARD = None
+
+
 def is_final_output_file(item: MediaItem, target_dir: Path) -> bool:
     """True only for a media file that survived flattening outside temporary/report areas."""
     if not item.path or not item.path.is_file() or not item.flattened_ok:
@@ -1955,12 +2318,21 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
         by_name[name].append(idx)
 
     accounts = []
+    record_name_counts = Counter(record.name.casefold() for record in records)
     for record in records:
         name = record.name.casefold()
         album = norm_album(record.album)
         candidates = []
         kind = ""
-        if record.size is not None and album:
+        # Keep inventory accounting consistent with date resolution: when the
+        # filename occurs once in both inventories, secondary discrepancies
+        # must not turn that uniquely identifiable file into a missing row.
+        if record_name_counts[name] == 1:
+            unique_name = [i for i in by_name.get(name, []) if i in available]
+            if len(unique_name) == 1:
+                candidates = unique_name
+                kind = "unique filename"
+        if not candidates and record.size is not None and album:
             candidates = [i for i in exact.get((name, album, record.size), []) if i in available]
             if candidates:
                 kind = "exact name+album+size"
@@ -2607,10 +2979,11 @@ def main() -> None:
     say(f"\n  {C}{B}Choose a workflow{R}")
     say("    [1] Process all media — preview, then confirm LIVE (default)")
     say("    [2] Process one album — preview, then confirm LIVE")
-    say("    [3] Tools & reports")
-    mode = prompt_int("choice", 1, "1/2/3")
+    say(f"    [3] {G}Repair dates on remaining files — no re-extraction or flattening{R}")
+    say("    [4] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3/4")
 
-    if mode == 3:
+    if mode == 4:
         say(f"\n  {C}{B}Tools & reports{R}")
         say("    [1] Verify metadata.csv")
         say("    [2] Generate manifest")
@@ -2648,6 +3021,35 @@ def main() -> None:
             reconcile_albums(Config(target_dir=target_dir), sevenzip, album_filter=album)
             return
         msg("Unknown utility choice; cancelled.", "warning")
+        return
+
+    if mode == 3:
+        exiftool_path = prompt_path("ExifTool (required for embedded date repair)", find_exiftool(), tool_type="exiftool")
+        if not exiftool_path:
+            msg("Date repair requires ExifTool to write and verify embedded metadata. Nothing was changed.", "error")
+            return
+        log_mode, log_path = prompt_log(Config(target_dir=target_dir).default_log)
+        video_meta = prompt_bool("Embed video metadata (slower)?", default=False)
+        move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
+        cfg = Config(target_dir=target_dir, exiftool_path=exiftool_path,
+                     write_video_metadata=video_meta, log_mode=log_mode,
+                     log_path=log_path, move_json=move_json)
+        exiftool = ExifToolImpl(exiftool_path, chunk_size=cfg.chunk_size)
+        try:
+            plan = run_repair_with_ui(cfg, exiftool, is_dry=True)
+            print_repair_summary(cfg, plan, "DRY PREVIEW")
+        except Exception as exc:
+            msg(f"Date repair preview stopped: {exc}", "error")
+            return
+        if not prompt_bool("Proceed with LIVE date repair? Only existing media dates will be changed", default=False):
+            msg("Date repair not approved. Media files were not changed; preview reports were saved.", "success")
+            return
+        try:
+            run_repair_with_ui(cfg, exiftool, is_dry=False, plan=plan)
+        except Exception as exc:
+            msg(f"LIVE date repair stopped safely: {exc}", "error")
+            return
+        msg("Date repair finished.", "success")
         return
 
     if mode not in (1, 2):

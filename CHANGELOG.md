@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.7.0
+- Add a dedicated Date Repair workflow with preview plans, validation, summaries and repair reports.
+
 ## 4.6.0
 - Detect and consolidate identical metadata inventories to avoid repeated processing of equivalent CSV inputs.
 
