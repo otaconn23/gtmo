@@ -180,5 +180,38 @@ class ComponentManagerTests(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
+    def test_accepts_publisher_sha1_and_records_local_sha256(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive_path = base / "release.zip"
+            digest = self._archive(archive_path)
+            from gtmo.infrastructure.components import _sha1_file
+            sha1 = _sha1_file(archive_path)
+
+            def downloader(url, destination, limit, hosts):
+                destination.write_bytes(archive_path.read_bytes())
+
+            manager = ComponentManager(base / "managed", allowed_hosts=("dl.google.com",), downloader=downloader)
+            artifact = self._artifact(None, source_sha1=sha1)
+            installed = manager.install(artifact)
+            self.assertEqual(installed.artifact_sha256, digest)
+            self.assertEqual(installed.source_sha1, sha1)
+            self.assertEqual(manager.install(artifact), installed)
+
+    def test_rejects_mismatched_publisher_sha1(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive_path = base / "release.zip"
+            self._archive(archive_path)
+            manager = ComponentManager(
+                base / "managed", allowed_hosts=("dl.google.com",),
+                downloader=lambda url, destination, limit, hosts: destination.write_bytes(archive_path.read_bytes()),
+            )
+            artifact = self._artifact(None, source_sha1="0" * 40)
+            with self.assertRaises(ComponentInstallError):
+                manager.install(artifact)
+            self.assertFalse((base / "managed" / "android-platform-tools" / "37.0.1").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

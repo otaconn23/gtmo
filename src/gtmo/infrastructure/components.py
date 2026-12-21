@@ -29,6 +29,19 @@ _COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 
+
+def _host_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
+    normalized = (host or "").lower().rstrip(".")
+    for allowed in allowed_hosts:
+        value = allowed.lower().rstrip(".")
+        if value.startswith("."):
+            if normalized.endswith(value) and normalized != value[1:]:
+                return True
+        elif normalized == value:
+            return True
+    return False
+
+
 class _ApprovedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject unapproved redirect hops before urllib sends the next request."""
 
@@ -45,7 +58,7 @@ class _ApprovedRedirectHandler(urllib.request.HTTPRedirectHandler):
         host = (parsed.hostname or "").lower().rstrip(".")
         if (
             parsed.scheme.lower() != "https"
-            or host not in self.allowed_hosts
+            or not _host_allowed(host, self.allowed_hosts)
             or parsed.username
             or parsed.password
             or custom_port is not None
@@ -74,6 +87,8 @@ class ComponentArtifact:
     license_name: Optional[str] = None
     license_url: Optional[str] = None
     requires_license_acceptance: bool = False
+    source_sha1: Optional[str] = None
+    renames: tuple[tuple[str, str], ...] = ()
 
     def validate(self) -> None:
         if not _COMPONENT_RE.fullmatch(self.component_id):
@@ -82,8 +97,12 @@ class ComponentArtifact:
             raise ComponentInstallError("Invalid component version")
         if not self.target or not _COMPONENT_RE.fullmatch(self.target):
             raise ComponentInstallError("Invalid component platform target")
-        if not _SHA256_RE.fullmatch(self.sha256):
+        if self.sha256 is not None and not _SHA256_RE.fullmatch(self.sha256):
             raise ComponentInstallError("A valid SHA-256 digest is required")
+        if self.source_sha1 is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", self.source_sha1):
+            raise ComponentInstallError("A valid upstream SHA-1 checksum is required")
+        if self.sha256 is None and self.source_sha1 is None:
+            raise ComponentInstallError("A trusted upstream SHA-256 or SHA-1 checksum is required")
         if self.archive_format not in {"zip", "tar.gz"}:
             raise ComponentInstallError(f"Unsupported archive format: {self.archive_format}")
         parsed = urlparse(self.source_url)
@@ -101,6 +120,9 @@ class ComponentArtifact:
             raise ComponentInstallError("At least one required file must be declared")
         for value in (*self.include_paths, *self.required_files, self.executable):
             _safe_relative_path(value.rstrip("/"))
+        for source, destination in self.renames:
+            _safe_relative_path(source)
+            _safe_relative_path(destination)
         if self.executable not in self.required_files:
             raise ComponentInstallError("The executable must also be listed as a required file")
         if self.requires_license_acceptance and (not self.license_name or not self.license_url):
@@ -115,6 +137,7 @@ class ComponentInstallation:
     executable_path: Path
     artifact_sha256: str
     target: str
+    source_sha1: str = ""
 
 
 Downloader = Callable[[str, Path, int, tuple[str, ...]], None]
@@ -159,7 +182,11 @@ class ComponentManager:
 
         existing = self.find_installed(artifact.component_id, artifact.version)
         if existing is not None:
-            if existing.artifact_sha256.lower() != artifact.sha256.lower() or existing.target != artifact.target:
+            if (
+                (artifact.sha256 is not None and existing.artifact_sha256.lower() != artifact.sha256.lower())
+                or (artifact.source_sha1 is not None and existing.source_sha1.lower() != artifact.source_sha1.lower())
+                or existing.target != artifact.target
+            ):
                 raise ComponentInstallError("An installation with this version exists but does not match the requested artifact")
             missing = [name for name in artifact.required_files if not (existing.directory / Path(*PurePosixPath(name).parts)).is_file()]
             if missing:
@@ -180,12 +207,26 @@ class ComponentManager:
                 archive_path = work / ("component.zip" if artifact.archive_format == "zip" else "component.tar.gz")
                 self.downloader(artifact.source_url, archive_path, self.max_download_bytes, self.allowed_hosts)
                 actual_digest = _sha256_file(archive_path)
-                if actual_digest.lower() != artifact.sha256.lower():
+                actual_sha1 = _sha1_file(archive_path) if artifact.source_sha1 is not None else None
+                if artifact.sha256 is not None and actual_digest.lower() != artifact.sha256.lower():
                     raise ComponentInstallError("Downloaded component SHA-256 does not match the trusted release digest")
+                if artifact.source_sha1 is not None and actual_sha1.lower() != artifact.source_sha1.lower():
+                    raise ComponentInstallError("Downloaded component SHA-1 does not match the publisher's release metadata")
 
                 payload = work / "payload"
                 payload.mkdir()
                 extracted = self._extract_selected(archive_path, payload, artifact)
+                for source_name, destination_name in artifact.renames:
+                    if source_name not in extracted:
+                        raise ComponentInstallError(f"Release is missing the file to rename: {source_name}")
+                    source_path = payload.joinpath(*_safe_relative_path(source_name).parts)
+                    destination_path = payload.joinpath(*_safe_relative_path(destination_name).parts)
+                    destination_path.parent.mkdir(parents=True, exist_ok=True)
+                    if destination_path.exists():
+                        raise ComponentInstallError(f"Rename target already exists: {destination_name}")
+                    os.replace(source_path, destination_path)
+                    extracted.remove(source_name)
+                    extracted.add(destination_name)
                 missing = sorted(set(artifact.required_files) - extracted)
                 if missing:
                     raise ComponentInstallError(f"Release is missing required files: {', '.join(missing)}")
@@ -203,6 +244,7 @@ class ComponentManager:
                     "target": artifact.target,
                     "source_url": artifact.source_url,
                     "artifact_sha256": actual_digest.lower(),
+                    "source_sha1": actual_sha1.lower() if actual_sha1 else None,
                     "executable": artifact.executable,
                     "required_files": list(artifact.required_files),
                     "license_name": artifact.license_name,
@@ -222,8 +264,9 @@ class ComponentManager:
             artifact.version,
             install_dir,
             install_dir / Path(*PurePosixPath(artifact.executable).parts),
-            artifact.sha256.lower(),
+            actual_digest.lower(),
             artifact.target,
+            actual_sha1.lower() if actual_sha1 else "",
         )
 
     def find_installed(self, component_id: str, version: str) -> Optional[ComponentInstallation]:
@@ -241,20 +284,23 @@ class ComponentManager:
                 return None
             executable = _safe_relative_path(metadata["executable"])
             digest = metadata["artifact_sha256"]
+            source_sha1 = metadata.get("source_sha1") or ""
             target = metadata["target"]
             if not _SHA256_RE.fullmatch(digest):
+                return None
+            if source_sha1 and not re.fullmatch(r"[0-9a-fA-F]{40}", source_sha1):
                 return None
             executable_path = directory.joinpath(*executable.parts)
             if not executable_path.is_file():
                 return None
-            return ComponentInstallation(component_id, version, directory, executable_path, digest, target)
+            return ComponentInstallation(component_id, version, directory, executable_path, digest, target, source_sha1.lower())
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             return None
 
     def _validate_source(self, url: str) -> None:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower().rstrip(".")
-        if parsed.scheme.lower() != "https" or host not in self.allowed_hosts:
+        if parsed.scheme.lower() != "https" or not _host_allowed(host, self.allowed_hosts):
             raise ComponentInstallError(f"Component source is not on the approved HTTPS host list: {host or 'unknown'}")
 
     def _extract_selected(self, archive_path: Path, destination: Path, artifact: ComponentArtifact) -> set[str]:
@@ -365,6 +411,14 @@ def _copy_member(source, destination: Path) -> None:
         raise ComponentInstallError(f"Duplicate archive destination: {destination.name}")
     with source, destination.open("xb") as output:
         shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
+def _sha1_file(path: Path) -> str:
+    digest = hashlib.sha1()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _sha256_file(path: Path) -> str:
