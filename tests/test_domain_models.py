@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import gtmo.domain.models as models
+from gtmo.infrastructure.storage import StateStore as PackageStateStore
 
 SPEC = importlib.util.spec_from_file_location("gtmo_domain_extraction_test", ROOT / "gtmo.py")
 GTMO = importlib.util.module_from_spec(SPEC)
@@ -20,6 +21,7 @@ class DomainModelExtractionTests(unittest.TestCase):
         self.assertIs(GTMO.MediaItem, models.MediaItem)
         self.assertIs(GTMO.MetadataRecord, models.MetadataRecord)
         self.assertIs(GTMO.RunStats, models.RunStats)
+        self.assertIs(GTMO.StateStore, PackageStateStore)
 
     def test_media_sets_and_config_paths_remain_unchanged(self):
         self.assertIn(".jpg", models.PHOTO_EXTS)
