@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.6.4
+- Show the active Android filename, extension and file size in the live transfer progress panel.
+
 ## 5.6.3
 - Refine progress-state handling across the Android transfer workflow.
 

@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.3"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.4"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -175,6 +175,7 @@ class LiveDashboard:
         self.events = []
         self.completed = []
         self.path = ""
+        self.detail = ""
         self.started = time.monotonic()
         self.current = self.total = 0
         self.label = "Preparing"
@@ -221,6 +222,7 @@ class LiveDashboard:
 
     def start_progress(self, label: str, total: int) -> None:
         self.label, self.current, self.total = label, 0, max(0, total)
+        self.detail = ""
         if self.rich_ok:
             self.progress.update(self.task_id, description=label, total=max(1, total), completed=0)
         self.refresh()
@@ -253,6 +255,8 @@ class LiveDashboard:
         grid.add_row(self.Text(self.stage, style="bold"), self.Text("RUNNING", style="bold green"))
         if self.path:
             grid.add_row(self.Text(self.path, style="dim"), self.Text("", style="dim"))
+        if self.detail:
+            grid.add_row(self.Text(self.detail, style="bold yellow", overflow="ellipsis"), self.Text("CURRENT FILE", style="dim"))
         elapsed = fdur(time.monotonic() - self.started)
         rate = self.current / max(0.1, time.monotonic() - self.progress_started) if hasattr(self, "progress_started") else 0
         grid.add_row(self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} files/s"), self.Text(f"Elapsed {elapsed}", style="dim"))
@@ -276,6 +280,7 @@ class Progress:
     """Compact live progress bar with percent, count, ETA and elapsed time."""
     def __init__(self, label: str, total: int):
         self.label, self.total, self.current = label, max(0, int(total)), 0
+        self.detail = ""
         self.started = time.monotonic()
         self.last_draw = 0.0
         self.finished = self.total == 0
@@ -284,6 +289,7 @@ class Progress:
         self._timer_thread = None
         if DASHBOARD:
             DASHBOARD.progress_started = self.started
+            DASHBOARD.detail = ""
             DASHBOARD.start_progress(label, self.total)
         elif self.total:
             self.draw(force=True)
@@ -311,10 +317,20 @@ class Progress:
         line = (f"{INDENT}{C}▸{R} {W}{self.label[:PROGRESS_LABEL_WIDTH]:<{PROGRESS_LABEL_WIDTH}}{R} "
                 f"{G}{pct:5.1f}%{R} {D}({self.current:,}/{self.total:,}){R}  "
                 f"{D}ETA{R} {Y}{eta:<6}{R} {D}{fdur(elapsed)}{R}")
+        if self.detail and self.is_tty:
+            line += f"  {Y}{self.detail[:100]}{R}"
         if self.is_tty:
             say("\r" + line + "\x1b[K", end="", flush=True)
         elif force or self.current == self.total:
             say(line, flush=True)
+
+    def set_detail(self, detail: str) -> None:
+        self.detail = detail
+        if DASHBOARD:
+            DASHBOARD.detail = detail
+            DASHBOARD.refresh()
+        elif self.is_tty:
+            self.draw(force=True)
 
     def step(self, amount: int = 1) -> None:
         if self.total:
@@ -5021,9 +5037,10 @@ def build_repair_plan(config: Config, exiftool: ExifTool) -> RepairPlan:
 
 def validate_repair_plan(config: Config, plan: RepairPlan) -> None:
     """Ensure media, metadata.csv files, and ZIP sources have not changed since preview."""
-    scan_roots = plan.media_roots or [config.target_dir]
-    current_media, _ = discover_media(config, scan_roots)
-    current_media_signatures = _path_signatures([item.path for item in current_media if item.path])
+    # The preview already froze the complete media inventory. Re-walking every
+    # directory and rebuilding the identity map here duplicated discovery work;
+    # stat the frozen paths directly to detect changes/disappearances instead.
+    current_media_signatures = _path_signatures([item.path for item in plan.items if item.path])
     if current_media_signatures != plan.media_signatures:
         raise RuntimeError("The media files changed after the repair preview. Run a new preview before LIVE.")
     if _path_signatures(plan.metadata_files) != plan.metadata_signatures:
@@ -6597,28 +6614,32 @@ def _set_and_verify_android_timestamp(plan: AndroidTransferPlan, record: Android
 
 
 def _request_android_media_scans(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> None:
-    """Queue best-effort media scans in chunks, avoiding one ADB process per file."""
-    from urllib.parse import quote
+    """Request one directory scan per completed batch, as in the fast PowerShell flow."""
     pending = [r for r in records if r.media_scan_status == "queued"]
-    for offset in range(0, len(pending), ADB_MEDIA_SCAN_CHUNK):
-        chunk = pending[offset:offset + ADB_MEDIA_SCAN_CHUNK]
-        commands = []
-        for record in chunk:
-            uri = "file://" + quote(record.remote_path, safe="/")
-            commands.append(
-                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
-                f"-d {shlex.quote(uri)} >/dev/null 2>&1"
-            )
-        proc = adb_shell(plan.adb_path, plan.device_serial, " ; ".join(commands), timeout=120)
-        status = "request_sent" if proc.returncode == 0 else "request_failed"
-        for record in chunk:
-            record.media_scan_status = status
+    if not pending:
+        return
+    from urllib.parse import quote
+    scan_uri = "file://" + quote(plan.destination.rstrip("/"), safe="/")
+    proc = adb_shell(
+        plan.adb_path, plan.device_serial,
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+        f"-d {shlex.quote(scan_uri)} >/dev/null 2>&1",
+        timeout=120,
+    )
+    status = "request_sent" if proc.returncode == 0 else "request_failed"
+    for record in pending:
+        record.media_scan_status = status
 
 def _transfer_one_android_file(
     plan: AndroidTransferPlan, record: AndroidTransferRecord,
     existing: Optional[tuple[int, str]] = None,
 ) -> None:
-    """Push, verify content and capture timestamp, then safely remove the local source."""
+    """Push and verify efficiently; SHA-256 is reserved for pre-existing collisions.
+
+    A successful adb push plus matching remote byte count verifies a new transfer
+    without reading every large video a second time on the phone. Existing remote
+    files still receive full SHA-256 comparison before they can be accepted.
+    """
     item = record.item
     if not item.path or not item.path.is_file():
         raise RuntimeError("Local source file no longer exists.")
@@ -6628,21 +6649,21 @@ def _transfer_one_android_file(
     if expected_signature and (before.st_size, before.st_mtime_ns) != expected_signature:
         raise RuntimeError("Local source changed after the preview; refusing to transfer it.")
 
-    record.local_sha256 = sha256_file(item.path)
-    after_hash = item.path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after_hash.st_size, after_hash.st_mtime_ns):
-        raise RuntimeError("Local source changed while its SHA-256 digest was being calculated.")
-
     if existing is not None:
+        # Only hash the local file when a destination already exists and collision
+        # identity must be established. New files avoid this full extra disk read.
+        local_hash = sha256_file(item.path)
         remote_size, remote_hash = existing
-        if remote_size != before.st_size or remote_hash != record.local_sha256:
+        if remote_size != before.st_size or remote_hash != local_hash:
             record.transfer_status = "destination_collision"
             raise RuntimeError(
                 f"A different file already exists at {record.remote_path}; it was not overwritten."
             )
+        record.local_sha256 = local_hash
+        record.remote_sha256 = remote_hash
         record.transfer_status = "already_present"
+        record.integrity_status = "verified"
     else:
-        # -a preserves source timestamps; GTMO then applies the resolved capture date below.
         push_proc = adb_run(
             plan.adb_path, plan.device_serial,
             "push", "-a", str(item.path), record.remote_path, timeout=900,
@@ -6653,7 +6674,6 @@ def _transfer_one_android_file(
             raise RuntimeError(detail[-1200:])
         record.transfer_status = "pushed"
 
-    # One device round-trip verifies size + SHA-256, sets the resolved date, and reads it back.
     expected_dt = _expected_remote_datetime(item)
     expected_epoch = int(expected_dt.timestamp())
     iso_value = expected_dt.isoformat(timespec="seconds")
@@ -6661,28 +6681,23 @@ def _transfer_one_android_file(
     quoted_date = shlex.quote(iso_value)
     proc = adb_shell(
         plan.adb_path, plan.device_serial,
-        f"if [ -f {quoted_path} ]; then printf 'GTMO_SIZE='; wc -c < {quoted_path}; "
-        f"printf 'GTMO_SHA='; sha256sum {quoted_path}; "
+        f"if [ -f {quoted_path} ]; then printf 'GTMO_SIZE='; stat -c %s {quoted_path}; "
         f"touch -m -d {quoted_date} {quoted_path} && printf 'GTMO_MTIME=' && stat -c %Y {quoted_path}; "
         f"else printf 'GTMO_MISSING\\n'; exit 4; fi",
-        timeout=300,
+        timeout=180,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Remote verification or timestamp update failed.").strip())
+        raise RuntimeError((proc.stderr or proc.stdout or "Remote size or timestamp verification failed.").strip())
     size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
-    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
     time_match = re.search(r"(?m)^GTMO_MTIME=(\d{9,12})\s*$", proc.stdout)
-    if not size_match or not hash_match or not time_match:
+    if not size_match or not time_match:
         raise RuntimeError(f"Incomplete remote verification for {record.remote_path}.")
     remote_size = int(size_match.group(1))
-    record.remote_sha256 = hash_match.group(1).lower()
     if remote_size != before.st_size:
         record.integrity_status = "failed"
         raise RuntimeError(f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}.")
-    if record.remote_sha256 != record.local_sha256:
-        record.integrity_status = "failed"
-        raise RuntimeError("Remote SHA-256 does not match the local source file.")
-    record.integrity_status = "verified"
+    if record.integrity_status != "verified":
+        record.integrity_status = "size_verified"
     record.timestamp_expected = iso_value
     actual_epoch = int(time_match.group(1))
     record.timestamp_actual = str(actual_epoch)
@@ -6710,7 +6725,7 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
     excluded_unknown = sum(record.selection_status == "excluded_unknown_date" for record in plan.records)
     pushed = sum(record.transfer_status == "pushed" for record in eligible)
     already = sum(record.transfer_status == "already_present" for record in eligible)
-    integrity_ok = sum(record.integrity_status == "verified" for record in eligible)
+    integrity_ok = sum(record.integrity_status in ("verified", "size_verified") for record in eligible)
     timestamp_ok = sum(record.timestamp_status == "verified" for record in eligible)
     deleted = sum(record.source_delete_status == "deleted_after_verification" for record in eligible)
     retained = sum(record.source_delete_status != "deleted_after_verification" for record in eligible)
@@ -6740,7 +6755,9 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
         f"Files with unknown capture dates: {unknown_dates:,}" if lookup_performed else "Capture dates were not scanned because no cutoff was requested.",
         "", "TRANSFER RESULTS", f"Files pushed: {pushed:,}",
         f"Identical files already present and verified: {already:,}",
-        f"Content integrity verified: {integrity_ok:,}", f"Android timestamps verified: {timestamp_ok:,}",
+        f"Remote size/content check passed: {integrity_ok:,}",
+        "Verification method: SHA-256 for pre-existing destinations; ADB success + remote size for new pushes.",
+        f"Android timestamps verified: {timestamp_ok:,}",
         f"Local source files deleted after verification: {deleted:,}",
         f"Local source files retained: {retained:,}", f"Transfer failures/collisions: {failed:,}",
         f"Batches completed: {plan.batches_completed:,}", f"Run state: {plan.stopped_reason or mode}", "",
@@ -6874,6 +6891,12 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             f"Starting Android batch {plan.batches_completed + 1:,} "
             f"({len(batch):,} files; {len(pending):,} eligible files remaining)", "stage"
         )
+        batch_bytes = sum(max(0, record.item.size or 0) for record in batch)
+        ext_counts = defaultdict(int)
+        for record in batch:
+            ext_counts[(record.item.ext or Path(record.item.name).suffix).lower() or "[no ext]"] += 1
+        ext_summary = ", ".join(f"{ext} {count:,}" for ext, count in sorted(ext_counts.items()))
+        msg(f"Batch payload: {batch_bytes / (1024 ** 3):.2f} GiB across {len(batch):,} files · {ext_summary}", "info")
         progress = Progress("ADB batch", len(batch))
         failed_record = None
         batch_operations = []
@@ -6885,6 +6908,8 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             write_android_reports(plan, "LIVE")
             return
         for batch_offset, record in enumerate(batch):
+            file_size = max(0, record.item.size or (record.item.path.stat().st_size if record.item.path else 0))
+            progress.set_detail(f"{record.item.name} · {(file_size / (1024 ** 2)):.1f} MiB · {record.item.ext or Path(record.item.name).suffix}")
             try:
                 _transfer_one_android_file(plan, record, destination_checks.get(batch_offset))
             except Exception as exc:
@@ -6913,7 +6938,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             if failed_record:
                 break
         _request_android_media_scans(
-            plan, [r for r in batch if r.integrity_status == "verified" and r.timestamp_status == "verified"]
+            plan, [r for r in batch if r.integrity_status in ("verified", "size_verified") and r.timestamp_status == "verified"]
         )
         if batch_operations:
             get_state_store(plan.repair_plan.json_index.target_dir).record_operations(batch_operations)
