@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QDate, QSettings, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import Qt, QDate, QSettings, QThread, QTimer, QUrl, QObject, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog,
@@ -57,25 +57,23 @@ class _OutputCapture(io.TextIOBase):
         self._buffer = ""
 
 
-class WorkflowWorker:
+class WorkflowWorker(QObject):
+    status = Signal(str, str)
+    progress = Signal(str, int, int, str, float, float)
+    log = Signal(str)
+    finished = Signal(object)
+    failed = Signal(str, str)
+
     """Small adapter that runs the established engine off the Qt UI thread."""
 
     def __init__(self, request: WorkflowRequest, phase: str, plan=None):
+        super().__init__()
         self.request = request
         self.phase = phase
         self.plan = plan
-        self.status = None
-        self.progress = None
-        self.log = None
-        self.finished = None
-        self.failed = None
-        self.detail = ""
+        self._detail = ""
         self.progress_started = time.monotonic()
         self.stage = "Preparing"
-
-    def connect_signals(self, status, progress, log, finished, failed):
-        self.status, self.progress, self.log = status, progress, log
-        self.finished, self.failed = finished, failed
 
     def message(self, message: str, kind: str = "info") -> None:
         self.stage = message if kind == "stage" else self.stage
@@ -101,11 +99,10 @@ class WorkflowWorker:
     @detail.setter
     def detail(self, value: str) -> None:
         self._detail = value
-        if self.progress:
-            self.progress.emit(
-                self.stage, 0, 0, value,
-                max(0.0, time.monotonic() - self.progress_started), 0.0,
-            )
+        self.progress.emit(
+            self.stage, 0, 0, value,
+            max(0.0, time.monotonic() - self.progress_started), 0.0,
+        )
 
     def run(self) -> None:
         previous_dashboard = _engine.DASHBOARD
@@ -197,14 +194,6 @@ class WorkflowWorker:
             }
 
         raise RuntimeError(f"Unknown GTMO workflow: {request.workflow}")
-
-
-class WorkerSignals(QWidget):
-    status = Signal(str, str)
-    progress = Signal(str, int, int, str, float, float)
-    log = Signal(str)
-    finished = Signal(object)
-    failed = Signal(str, str)
 
 
 class MainWindow(QMainWindow):
@@ -557,19 +546,17 @@ class MainWindow(QMainWindow):
 
         worker = WorkflowWorker(self._request, phase, plan)
         self._worker = worker
-        signals = WorkerSignals()
-        worker.connect_signals(signals.status, signals.progress, signals.log, signals.finished, signals.failed)
-        signals.status.connect(self._on_status)
-        signals.progress.connect(self._on_progress)
-        signals.log.connect(self._append_log)
-        signals.finished.connect(self._on_worker_finished)
-        signals.failed.connect(self._on_worker_failed)
+        worker.status.connect(self._on_status)
+        worker.progress.connect(self._on_progress)
+        worker.log.connect(self._append_log)
+        worker.finished.connect(self._on_worker_finished)
+        worker.failed.connect(self._on_worker_failed)
         thread = QThread(self)
         self._thread = thread
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        signals.finished.connect(thread.quit)
-        signals.failed.connect(thread.quit)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
         thread.finished.connect(self._cleanup_worker)
         thread.start()
 
@@ -760,7 +747,7 @@ class MainWindow(QMainWindow):
         form = QFormLayout(summary)
         form.setContentsMargins(12, 10, 12, 10)
         workflow = result.get("workflow", self._request.workflow)
-        plan = result.get("plan") or self._preview_result.get("plan")
+        plan = result.get("plan") or (self._preview_result or {}).get("plan")
         if workflow == "organize":
             stats = result.get("stats")
             if stats:
