@@ -49,7 +49,6 @@ import sys
 import time
 import zipfile
 import zlib
-import tempfile
 import sqlite3
 from contextlib import contextmanager
 from collections import Counter, defaultdict
@@ -83,19 +82,17 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.4.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.5.0"
+WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
 MNF_JSON = "manifest_export.json"
 MNF_CSV = "manifest_export.csv"
 MNF_TXT = "manifest_export_summary.txt"
-LIST_CSV = "list.csv"
 METADATA_CSV_NAME = "metadata.csv"
-REPORT_DIR_NAME = "GTMO_Reports"  # legacy import location only
 STATE_DB_NAME = "state.db"
 AUDIT_FILE_NAME = "audit.csv"
 SUMMARY_FILE_NAME = "summary.txt"
-DEFAULT_LOG_NAME = "log.txt"
 INDENT = "  "
 PROGRESS_LABEL_WIDTH = 30
 
@@ -398,6 +395,9 @@ class MediaItem:
     ext: str
     album: Optional[str]
     size: Optional[int]
+    source_name: Optional[str] = None
+    source_size: Optional[int] = None
+    source_crc: Optional[str] = None
     sha256: Optional[str] = None
     is_duplicate: bool = False
     capture_dt: Optional[datetime] = None
@@ -476,7 +476,15 @@ class RunStats:
     metadata_csv_in_archives: int = 0
     metadata_csv_duplicate_copies: int = 0
     metadata_rows: int = 0
+    metadata_unique_records: int = 0
     metadata_dated_rows: int = 0
+    additional_media: int = 0
+    additional_media_dated: int = 0
+    additional_media_failed: int = 0
+    additional_media_unresolved: int = 0
+    json_associated: int = 0
+    json_archived_total: int = 0
+    json_unassociated: int = 0
     takeout_groups: int = 0
     missing_takeout_parts: int = 0
     csv_inventory_expected: int = 0
@@ -517,6 +525,8 @@ class MetadataRecord:
     size: Optional[int]
     album: str
     taken_dt: Optional[datetime]
+    media_key: str = ""
+    dedup_key: str = ""
 
 @dataclass
 class MetadataAccount:
@@ -547,8 +557,6 @@ class Config:
     sevenzip_path: Optional[Path] = None
     duplicate_mode: int = DuplicateMode.RENAME
     write_video_metadata: bool = True
-    log_mode: str = "all"
-    log_path: Optional[Path] = None
     dry_run: bool = False
     workers: int = field(default_factory=lambda: min(8, (os.cpu_count() or 4)))
     chunk_size: int = 500
@@ -576,14 +584,6 @@ class Config:
     @property
     def manifest_txt(self) -> Path:
         return self.report_dir / MNF_TXT
-
-    @property
-    def list_csv(self) -> Path:
-        return self.report_dir / LIST_CSV
-
-    @property
-    def default_log(self) -> Path:
-        return self.report_dir / DEFAULT_LOG_NAME
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1122,6 +1122,52 @@ class StateStore:
             }
         return result
 
+    def load_source_identity_by_output_path(self) -> dict[str, dict]:
+        """Return unambiguous original ZIP identity for already extracted files."""
+        identities: dict[str, set[tuple[str, Optional[int], str]]] = defaultdict(set)
+        with self._connection() as conn:
+            fingerprints = conn.execute(
+                "SELECT output_path,member_name,expected_size,expected_crc32,validation_status "
+                "FROM extraction_fingerprints WHERE output_path IS NOT NULL AND output_path<>''"
+            ).fetchall()
+            entries = conn.execute(
+                "SELECT output_path,member_name,member_size,member_crc,status "
+                "FROM extraction_entries WHERE output_path IS NOT NULL AND output_path<>''"
+            ).fetchall()
+        trusted_fingerprints = {
+            "zip_crc_verified", "metadata_structurally_verified", "size_match_fast",
+            "metadata_size_match_fast", "size_changed_present",
+        }
+        trusted_entries = {
+            "extracted_and_crc_verified", "verified", "present", "present_size_changed",
+            "present_in_existing_target_size_or_crc_verified",
+            "existing_flattened_size_changed_pending_normal_metadata_check",
+            "legacy_staging_migrated_and_crc_verified",
+        }
+        for output, member, size, crc, status in fingerprints:
+            if str(status) not in trusted_fingerprints or size is None:
+                continue
+            try:
+                key = os.path.normcase(os.path.abspath(str(output))).casefold()
+            except (OSError, TypeError, ValueError):
+                continue
+            name = PurePosixPath(str(member).replace("\\", "/")).name
+            identities[key].add((name, int(size), str(crc or "").upper()))
+        for output, member, size, crc, status in entries:
+            if str(status) not in trusted_entries or size is None:
+                continue
+            try:
+                key = os.path.normcase(os.path.abspath(str(output))).casefold()
+            except (OSError, TypeError, ValueError):
+                continue
+            name = PurePosixPath(str(member).replace("\\", "/")).name
+            identities[key].add((name, int(size), str(crc or "").upper()))
+        return {
+            key: {"name": value[0], "size": value[1], "crc": value[2]}
+            for key, values in identities.items() if len(values) == 1
+            for value in values
+        }
+
     def save_extraction_fingerprints(self, records: list[dict]) -> None:
         """Upsert fingerprint records in one durable transaction."""
         if not records:
@@ -1219,14 +1265,33 @@ class StateStore:
             records = json.loads(row[1])
             if not isinstance(records, list) or len(records) != int(row[2]):
                 return None
+            if records and any("media_key" not in r or "dedup_key" not in r for r in records):
+                return None
             return [MetadataRecord(
                 source_file=str(r["source_file"]), row_number=int(r["row_number"]),
                 name=str(r["name"]), size=(int(r["size"]) if r.get("size") is not None else None),
                 album=(str(r["album"]) if r.get("album") else None),
                 taken_dt=(datetime.fromisoformat(r["taken_dt"]) if r.get("taken_dt") else None),
+                media_key=str(r.get("media_key", "")), dedup_key=str(r.get("dedup_key", "")),
             ) for r in records]
         except (ValueError, TypeError, KeyError):
             return None
+
+    def save_metadata_cache(self, path: Path, sha256: str, records: list) -> None:
+        key = str(path.resolve()).casefold()
+        serial = [{
+            "source_file": r.source_file, "row_number": r.row_number, "name": r.name,
+            "size": r.size, "album": r.album, "taken_dt": r.taken_dt.isoformat() if r.taken_dt else None,
+            "media_key": r.media_key, "dedup_key": r.dedup_key,
+        } for r in records]
+        with self._connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO metadata_cache(source_path,sha256,records_json,row_count,updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(source_path) DO UPDATE SET sha256=excluded.sha256,records_json=excluded.records_json,"
+                "row_count=excluded.row_count,updated_at=excluded.updated_at",
+                (key, sha256, json.dumps(serial, ensure_ascii=False, separators=(",", ":")), len(serial),
+                 datetime.now().isoformat(timespec="seconds")),
+            )
 
     def save_metadata_cache(self, path: Path, sha256: str, records: list) -> None:
         key = str(path.resolve()).casefold()
@@ -1243,175 +1308,6 @@ class StateStore:
                  datetime.now().isoformat(timespec="seconds")),
             )
 
-    def _legacy_import_one(self, path: Path) -> bool:
-        try:
-            raw = path.read_bytes()
-            digest = hashlib.sha256(raw).hexdigest()
-            rel = path.resolve().relative_to(self.target_dir).as_posix()
-        except (OSError, ValueError):
-            return False
-        kind = path.suffix.casefold().lstrip(".") or "unknown"
-        text = None
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            pass
-        now = datetime.now().isoformat(timespec="seconds")
-        with self._connection(write=True) as conn:
-            conn.execute(
-                "INSERT INTO legacy_imports(source_path,sha256,byte_count,kind,contents,imported_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(source_path) DO UPDATE SET sha256=excluded.sha256,byte_count=excluded.byte_count,"
-                "kind=excluded.kind,contents=excluded.contents,imported_at=excluded.imported_at",
-                (rel, digest, len(raw), kind, sqlite3.Binary(raw), now),
-            )
-            lower = path.name.casefold()
-            # Import old recovery checkpoint, preserving all information in the DB.
-            if lower in ("gtmo_recovery.json", "recovery.json") and text:
-                try:
-                    payload = json.loads(text)
-                    conn.execute(
-                        "INSERT INTO db_meta(key,value) VALUES('recovery_checkpoint',?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (json.dumps(payload, ensure_ascii=False, separators=(",", ":")),),
-                    )
-                except ValueError:
-                    pass
-            # Import old manifest entries into the normalized state table.
-            if lower == "manifest.json" and text:
-                try:
-                    payload = json.loads(text)
-                    for entry in payload.get("entries", []):
-                        if isinstance(entry, dict) and entry.get("archive") and entry.get("path"):
-                            archive_name = str(entry.get("archive"))
-                            member_path = str(entry.get("path"))
-                            conn.execute(
-                                "INSERT OR REPLACE INTO manifest_entries(archive_name,src,member_path,payload_json) VALUES(?,?,?,?)",
-                                (archive_name, str(entry.get("src", "")), member_path,
-                                 json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)),
-                            )
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            if lower == "manifest.csv" and text:
-                try:
-                    for row in csv.DictReader(text.splitlines()):
-                        if row.get("archive") and row.get("path"):
-                            conn.execute(
-                                "INSERT OR IGNORE INTO manifest_entries(archive_name,src,member_path,payload_json) VALUES(?,?,?,?)",
-                                (str(row.get("archive")), str(row.get("src", "")), str(row.get("path")),
-                                 json.dumps(row, ensure_ascii=False, separators=(",", ":"))),
-                            )
-                except (csv.Error, TypeError):
-                    pass
-            if lower == "list.csv" and text:
-                try:
-                    for index, row in enumerate(csv.DictReader(text.splitlines())):
-                        key = "legacy-work:" + str(row.get("item_id") or index)
-                        conn.execute(
-                            "INSERT OR REPLACE INTO legacy_work_items(item_key,payload_json,updated_at) VALUES(?,?,?)",
-                            (key, json.dumps(row, ensure_ascii=False, separators=(",", ":")), now),
-                        )
-                except (csv.Error, TypeError):
-                    pass
-            if "manifest_cache" in [part.casefold() for part in path.parts] and lower.endswith(".json") and text:
-                try:
-                    payload = json.loads(text)
-                    archive_name = str(payload.get("archive_name", ""))
-                    archive = self.target_dir / archive_name
-                    if archive_name and isinstance(payload.get("entries"), list):
-                        conn.execute(
-                            "INSERT OR REPLACE INTO manifest_cache(archive_key,archive_name,payload_json,updated_at) VALUES(?,?,?,?)",
-                            (str(archive.resolve()).casefold(), archive_name,
-                             json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now),
-                        )
-                except (ValueError, TypeError, OSError):
-                    pass
-        return True
-
-    def migrate_legacy(self) -> dict:
-        """Import previous JSON/CSV/checkpoint/cache architecture before retiring it.
-
-        All source bytes are first retained in legacy_imports. Only after every
-        artifact is imported and PRAGMA integrity_check reports 'ok' are the old
-        generated files removed. metadata.csv, ZIPs, stage folders, album folders
-        and the reversible ./json sidecar archive are never removed here.
-        """
-        legacy_dir = self.target_dir / REPORT_DIR_NAME
-        known_root_names = {
-            "manifest.json", "manifest.csv", "manifest_summary.txt", "list.csv",
-            "gtmo_recovery.json", "gtmo_audit.csv", "gtmo_summary.txt",
-            "metadata_accounting.csv", "date_repair_report.csv", "date_repair_summary.txt",
-            "log.txt", "run_summary.txt", "reconcile_report.txt",
-        }
-        sources = []
-        if legacy_dir.is_dir():
-            generated_suffixes = {".json", ".csv", ".txt", ".log"}
-            sources.extend(
-                p for p in legacy_dir.rglob("*")
-                if p.is_file() and (p.suffix.casefold() in generated_suffixes)
-            )
-        sources.extend(
-            p for p in self.target_dir.iterdir()
-            if p.is_file() and (p.name.casefold() in known_root_names or
-                                (p.name.casefold().startswith("reconcile_report") and p.suffix.casefold() == ".txt"))
-        )
-        # Do not import the new database or user media/metadata.
-        sources = sorted({p.resolve() for p in sources if p.resolve() != self.path.resolve()}, key=lambda p: str(p).casefold())
-        if not sources:
-            return {"imported": 0, "removed": 0, "failed": 0}
-        imported_paths = []
-        failed = []
-        for path in sources:
-            if self._legacy_import_one(path):
-                imported_paths.append(path)
-            else:
-                failed.append(path)
-        blob_errors = []
-        with self._connection() as conn:
-            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
-            cursor = conn.execute(
-                "SELECT source_path,sha256,byte_count,contents FROM legacy_imports"
-            )
-            imported_count = 0
-            for source_path, expected_sha, expected_bytes, contents in cursor:
-                imported_count += 1
-                raw_copy = bytes(contents)
-                if len(raw_copy) != int(expected_bytes) or hashlib.sha256(raw_copy).hexdigest() != expected_sha:
-                    blob_errors.append(source_path)
-        if integrity != "ok" or failed or blob_errors:
-            return {"imported": len(imported_paths), "removed": 0,
-                    "failed": len(failed) + len(blob_errors), "integrity": integrity,
-                    "backup_verification_failures": blob_errors[:10]}
-        removed = 0
-        # Deletion is limited to generated legacy artifacts that were copied into
-        # SQLite and integrity-checked. This removes the old reports folder rather
-        # than leaving a second active state system beside state.db.
-        for path in imported_paths:
-            try:
-                path.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                failed.append(path)
-        if legacy_dir.is_dir():
-            for folder in sorted((p for p in legacy_dir.rglob("*") if p.is_dir()),
-                                 key=lambda p: len(p.parts), reverse=True):
-                try:
-                    folder.rmdir()
-                except OSError:
-                    pass
-            try:
-                legacy_dir.rmdir()
-            except OSError:
-                pass
-        with self._connection(write=True) as conn:
-            conn.execute(
-                "INSERT INTO db_meta(key,value) VALUES('legacy_migration_completed',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (json.dumps({"at": datetime.now().isoformat(timespec="seconds"),
-                             "imported": len(imported_paths), "removed": removed,
-                             "legacy_import_count": imported_count}),),
-            )
-        return {"imported": len(imported_paths), "removed": removed,
-                "failed": len(failed), "integrity": integrity}
 
 
 def get_state_store(target_dir: Path) -> StateStore:
@@ -2080,10 +1976,6 @@ def sync_os_timestamps_detailed(path: Path, dt: datetime) -> tuple[str, str, str
         return "failed", "not_applicable", f"Filesystem modification time: {exc}"
 
 
-def sync_os_timestamps(path: Path, dt: datetime) -> bool:
-    """Compatibility wrapper; success means every supported filesystem date verified."""
-    modified, created, _ = sync_os_timestamps_detailed(path, dt)
-    return modified == "synced" and created in ("synced", "not_applicable")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2093,30 +1985,6 @@ def sync_os_timestamps(path: Path, dt: datetime) -> bool:
 # ----- Stage 1: Manifest -----
 
 MANIFEST_CACHE_SCHEMA = 1
-MANIFEST_CACHE_DIR_NAME = "manifest_cache"
-
-
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    """Write JSON atomically so a shutdown cannot leave a half-written cache/checkpoint."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2, default=str)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_name, path)
-    finally:
-        try:
-            Path(temp_name).unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def _manifest_cache_path(config: Config, archive: Path) -> Path:
-    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:64].strip("._-") or "archive"
-    digest = hashlib.sha256(str(archive.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
-    return config.report_dir / MANIFEST_CACHE_DIR_NAME / f"{readable}_{digest}.json"
 
 
 def _zip_inventory_fingerprint(infos: list[zipfile.ZipInfo]) -> str:
@@ -2153,17 +2021,6 @@ def _read_zip_manifest_cache(
     """Load a per-part inventory from SQLite only when the ZIP listing verifies."""
     store = get_state_store(config.target_dir)
     payload = store.get_manifest_cache(archive)
-    if payload is None:
-        # One-time fallback for old 5.2.3/5.2.4 cache files in GTMO_Reports.
-        readable = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:64].strip("._-") or "archive"
-        digest = hashlib.sha256(str(archive.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
-        legacy_path = config.target_dir / REPORT_DIR_NAME / MANIFEST_CACHE_DIR_NAME / f"{readable}_{digest}.json"
-        if legacy_path.is_file():
-            try:
-                payload = json.loads(legacy_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, TypeError):
-                payload = None
-
     if not isinstance(payload, dict):
         return None
     try:
@@ -2524,41 +2381,10 @@ def write_manifest_files(config: Config, summary: ManifestSummary, entries: list
     config.manifest_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def read_manifest_csv(path: Path) -> list[ManifestEntry]:
-    rows = []
-    if not path.exists():
-        return rows
-    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
-        for r in csv.DictReader(f):
-            sz_raw = (r.get("size") or "").strip()
-            sz = int(sz_raw) if sz_raw.isdigit() else None
-            is_j = str(r.get("is_json") or "").strip().lower() in ("true", "1", "yes")
-            rows.append(ManifestEntry(
-                src=r.get("src", "").strip(),
-                archive=r.get("archive", "").strip(),
-                path=r.get("path", "").strip(),
-                name=r.get("name", "").strip(),
-                ext=r.get("ext", "").strip().lower(),
-                size=sz,
-                modified=r.get("modified", "").strip(),
-                crc=r.get("crc", "").strip().upper(),
-                album=r.get("album", "").strip() or None,
-                is_json=is_j,
-            ))
-    return rows
 
 
 # ----- Stage 2: metadata.csv Index -----
 
-def _csv_value(row: dict, *names: str) -> str:
-    """Get a CSV value case-insensitively, tolerating spaces/underscores."""
-    normalized = {re.sub(r"[^a-z0-9]", "", str(k).casefold()): v for k, v in row.items()}
-    for name in names:
-        key = re.sub(r"[^a-z0-9]", "", name.casefold())
-        value = normalized.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    return ""
 
 
 def find_metadata_csvs(config: Config, extra_roots: Optional[list[Path]] = None) -> list[Path]:
@@ -2597,27 +2423,34 @@ def find_metadata_csvs(config: Config, extra_roots: Optional[list[Path]] = None)
 
 
 def parse_metadata_stream(stream, source_file: str) -> list[MetadataRecord]:
-    """Parse metadata.csv media rows without discarding rows that lack dates."""
+    """Parse the original metadata inventory, preserving stable Google Photos IDs."""
     records = []
     for row_no, row in enumerate(csv.DictReader(stream), 2):
-        filename = _csv_value(row, "fileName", "filename", "name")
-        normalized_name = filename.replace("\\", "/").rsplit("/", 1)[-1]
-        ext = Path(normalized_name).suffix.casefold()
-        if not normalized_name or not ext or ext in {".json", ".csv", ".txt", ".html", ".xml"}:
+        values = {re.sub(r"[^a-z0-9]", "", str(key).casefold()): value for key, value in row.items()}
+
+        def value(*names: str) -> str:
+            for name in names:
+                raw = values.get(re.sub(r"[^a-z0-9]", "", name.casefold()))
+                if raw is not None and str(raw).strip():
+                    return str(raw).strip()
+            return ""
+
+        filename = value("fileName", "filename", "name")
+        name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        ext = Path(name).suffix.casefold()
+        if not name or not ext or ext in {".json", ".csv", ".txt", ".html", ".xml"}:
             continue
-        # metadata.csv is the authoritative media inventory; retain uncommon
-        # camera/video formats even when they are not in the default extension set.
         MEDIA_EXTS.add(ext)
-        raw_date = _csv_value(row, "takenAt", "photoTakenTime", "creationTime", "dateTaken")
-        offset = _csv_value(row, "timezoneOffsetMs", "timeZoneOffsetMs")
-        taken_dt = parse_taken_dt(raw_date, offset) if raw_date else None
-        size_raw = _csv_value(row, "sizeBytes", "size", "fileSize")
+        raw_date = value("takenAt", "photoTakenTime", "creationTime", "dateTaken")
+        taken_dt = parse_taken_dt(raw_date, value("timezoneOffsetMs", "timeZoneOffsetMs")) if raw_date else None
         try:
-            size = int(float(size_raw)) if size_raw else None
+            size = int(float(value("sizeBytes", "size", "fileSize"))) if value("sizeBytes", "size", "fileSize") else None
         except (TypeError, ValueError, OverflowError):
             size = None
-        album = _csv_value(row, "sourceAlbumTitle", "albumTitle", "album")
-        records.append(MetadataRecord(source_file, row_no, normalized_name, size, album, taken_dt))
+        records.append(MetadataRecord(
+            source_file, row_no, name, size, value("sourceAlbumTitle", "albumTitle", "album"),
+            taken_dt, value("mediaKey"), value("dedupKey"),
+        ))
     return records
 
 
@@ -2682,9 +2515,6 @@ def load_metadata_records(
     return records, csv_files
 
 
-def load_archived_metadata_records(archives: list[Path]) -> tuple[list[MetadataRecord], int]:
-    """Compatibility shim: metadata.csv is downloaded separately, never read from ZIPs."""
-    return [], 0
 
 
 def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
@@ -2697,9 +2527,35 @@ def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, lis
     return by_name, dated_rows
 
 
-def load_csv_index(config: Config, extra_roots: Optional[list[Path]] = None) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
-    records, _ = load_metadata_records(config, extra_roots)
-    return index_metadata_records(records)
+
+
+def _album_key(value: Optional[str]) -> str:
+    return re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+
+
+def _filename_aliases(name: str) -> tuple[str, ...]:
+    """Safe aliases for Takeout's collision suffixes and apostrophe sanitization."""
+    base = PurePosixPath((name or "").replace("\\", "/")).name
+    path = Path(base)
+    stem = re.sub(r"\s*\(\d+\)$", "", path.stem).casefold()
+    suffix = path.suffix.casefold()
+    base = f"{stem}{suffix}"
+    # Takeout/Windows may replace apostrophes with underscores. These aliases are
+    # only accepted downstream when album and original source size also agree.
+    values = [base]
+    values.extend((base.replace("’", "_").replace("‘", "_").replace("'", "_"),
+                   base.replace("_", "'").replace("’", "'").replace("‘", "'")))
+    return tuple(dict.fromkeys(value for value in values if value))
+
+
+def _item_csv_identity(item: MediaItem) -> tuple[str, Optional[int]]:
+    return item.source_name or item.name, item.source_size if item.source_size is not None else item.size
+
+
+def metadata_unique_count(records: list[MetadataRecord]) -> int:
+    """Count unique Google Photos media IDs; fall back to row count for older CSVs."""
+    keys = {record.media_key for record in records if record.media_key}
+    return len(keys) + sum(1 for record in records if not record.media_key) if keys else len(records)
 
 
 def lookup_csv_match(
@@ -2708,55 +2564,47 @@ def lookup_csv_match(
     size: Optional[int] = None,
     album: Optional[str] = None,
 ) -> tuple[Optional[datetime], str, str]:
-    """Match by filename first; use album/size only when filenames are not unique.
-
-    A unique filename is sufficient to identify its metadata.csv row. Album and
-    size disagreements are recorded as warnings, not allowed to discard its date.
-    Repeated filenames must be disambiguated rather than taking the first row.
-    """
-    candidates = csv_map.get((name or "").casefold(), [])
-    if not candidates:
-        return None, "no_filename_match", ""
-
-    norm = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
-    album_key = norm(album or "")
+    """Match exact names first; use collision aliases only with unique album+size evidence."""
+    exact = csv_map.get((name or "").casefold(), [])
+    album_key = _album_key(album)
 
     def result(candidate, method: str, force_warning: str = ""):
         dt, csv_size, csv_album = candidate
-        warnings = []
-        if force_warning:
-            warnings.append(force_warning)
+        warnings = [force_warning] if force_warning else []
         if size is not None and csv_size is not None and size != csv_size:
-            warnings.append(f"file size differs (media {size:,}; CSV {csv_size:,} bytes)")
-        if album_key and csv_album and norm(csv_album) != album_key:
+            warnings.append(f"file size differs (source {size:,}; CSV {csv_size:,} bytes)")
+        if album_key and csv_album and _album_key(csv_album) != album_key:
             warnings.append(f"album differs (media '{album or ''}'; CSV '{csv_album}')")
         if dt is None:
             return None, f"{method}_without_date", "; ".join(warnings)
         return dt, method, "; ".join(warnings)
 
-    # This is the key v4.7 change: one exact filename row wins even if the
-    # secondary album or size fields disagree.
-    if len(candidates) == 1:
-        return result(candidates[0], "unique_filename")
+    if len(exact) == 1:
+        return result(exact[0], "unique_filename")
+    if exact:
+        album_matches = [row for row in exact if album_key and _album_key(row[2]) == album_key]
+        pool = album_matches or exact
+        sized = [row for row in pool if size is not None and row[1] == size]
+        if len(sized) == 1:
+            return result(sized[0], "filename+album+size" if album_matches else "filename+size")
+        if len(album_matches) == 1:
+            return result(album_matches[0], "filename+album")
+        return None, "ambiguous", "multiple CSV rows share this filename; album/size did not uniquely identify one"
 
-    # Duplicate filenames: prefer a unique album match, then use size to
-    # distinguish multiple entries within that album.
-    album_matches = [c for c in candidates if album_key and norm(c[2]) == album_key]
-    if len(album_matches) == 1:
-        return result(album_matches[0], "filename+album")
-    if len(album_matches) > 1:
-        exact_size = [c for c in album_matches if size is not None and c[1] == size]
-        if len(exact_size) == 1:
-            return result(exact_size[0], "filename+album+size")
-        return None, "ambiguous", "multiple CSV rows share this filename and album; size did not uniquely identify one"
-
-    # No album match: a unique exact size can still identify the row.
-    exact_size = [c for c in candidates if size is not None and c[1] == size]
-    if len(exact_size) == 1:
-        return result(exact_size[0], "filename+size", "no CSV album matched the media album" if album_key else "")
-    if len(exact_size) > 1:
-        return None, "ambiguous", "multiple CSV rows share this filename and size"
-    return None, "ambiguous", "multiple CSV rows share this filename; album/size did not uniquely identify one"
+    # Do not let a generated '(1)' name or apostrophe substitution steal a row
+    # based on name alone. It must have the original ZIP size and matching album.
+    aliases = set(_filename_aliases(name))
+    alias_rows = list({(row[0], row[1], row[2]): row for key in aliases for row in csv_map.get(key, [])}.values())
+    if alias_rows and size is not None:
+        if album_key:
+            alias_rows = [row for row in alias_rows if _album_key(row[2]) == album_key]
+        sized = [row for row in alias_rows if row[1] == size]
+        unique = {(row[0], row[1], row[2]): row for row in sized}
+        if len(unique) == 1:
+            return result(next(iter(unique.values())), "collision_alias+album+size")
+        if sized:
+            return None, "ambiguous", "collision alias matched multiple CSV records with the same source size"
+    return None, "no_filename_match", ""
 
 
 def lookup_csv_date(
@@ -2773,7 +2621,6 @@ def lookup_csv_date(
 
 # ----- Persistent recovery checkpoint and Takeout part grouping -----
 
-CHECKPOINT_NAME = "GTMO_Recovery.json"
 CHECKPOINT_SCHEMA = 1
 TAKEOUT_PART_RE = re.compile(r"^(?P<group>.+)-(?P<part>\d{3,})$", re.IGNORECASE)
 
@@ -2795,15 +2642,6 @@ class RecoveryCheckpoint:
                 if str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold():
                     return data
             except (OSError, TypeError, ValueError):
-                pass
-        # Transitional fallback for a legacy checkpoint not yet imported.
-        legacy = self.target_dir / REPORT_DIR_NAME / CHECKPOINT_NAME
-        if legacy.is_file():
-            try:
-                data = json.loads(legacy.read_text(encoding="utf-8"))
-                if data.get("schema") == CHECKPOINT_SCHEMA and str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold():
-                    return data
-            except (OSError, ValueError, TypeError, AttributeError):
                 pass
         return {"schema": CHECKPOINT_SCHEMA, "app_version": VER,
                 "target_dir": str(self.target_dir),
@@ -3160,33 +2998,6 @@ def _verify_existing_member(
     return "verified"
 
 
-def _set_fingerprint_validation(
-    cache: dict[tuple[str, str], dict], pending_saves: list[dict],
-    archive: Path, member: zipfile.ZipInfo, path: Path, status: str,
-) -> None:
-    """Persist the current stat signature after a successful structural check.
-
-    Existing media is not read again merely to manufacture a SHA fingerprint.
-    The original ZIP supplies the expected size/CRC; this stat signature lets
-    later runs recognize an unchanged already-processed file instantly.
-    """
-    key = _fingerprint_cache_key(archive, member)
-    try:
-        stat_record = _path_stat_record(path)
-    except OSError:
-        return
-    record = cache.get(key) or {}
-    record.update({
-        "archive_key": key[0], "member_name": key[1], "output_path": str(path),
-        **stat_record,
-        "sha256": record.get("sha256", ""),
-        "actual_crc32": record.get("actual_crc32", ""),
-        "expected_size": int(member.file_size),
-        "expected_crc32": f"{member.CRC:08X}",
-        "validation_status": status,
-    })
-    cache[key] = record
-    pending_saves.append(dict(record))
 
 def _make_extraction_fingerprint(
     archive: Path, member: zipfile.ZipInfo, path: Path, sha256: str, crc32: int,
@@ -3229,7 +3040,7 @@ class FlattenedAlbumIndex:
     json tree is indexed separately. File stats are fetched lazily.
     """
     _RESERVED = {
-        "json", "gtmo_reports", "bin", "manifest_cache", "__pycache__",
+        "json", "bin", "manifest_cache", "__pycache__",
         ".git", ".venv", "venv", "duplicates",
     }
 
@@ -3500,16 +3311,8 @@ def inspect_target_structure(target_dir: Path) -> dict:
     """Perform a root-only startup assessment; media contents are checked later."""
     archives = discover_archives(target_dir)
     groups = group_takeout_archives(archives)
-    report_dir = target_dir / REPORT_DIR_NAME  # legacy-only location
     store = get_state_store(target_dir)
     checkpoint = store.get_json("recovery_checkpoint")
-    if not checkpoint:
-        checkpoint_path = report_dir / CHECKPOINT_NAME
-        if checkpoint_path.is_file():
-            try:
-                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                checkpoint = {"invalid": True}
 
     stage_dirs: list[Path] = []
     takeout_dirs: list[Path] = []
@@ -3547,7 +3350,7 @@ def inspect_target_structure(target_dir: Path) -> dict:
         "takeout_dirs": takeout_dirs,
         "albums": sorted(potential_albums, key=lambda x: x[0].casefold()),
         "metadata_files": metadata_files, "archived_json": archived_json,
-        "report_dir_exists": report_dir.is_dir(), "state_db_exists": store.path.is_file(),
+        "state_db_exists": store.path.is_file(),
         "audit_exists": (target_dir / AUDIT_FILE_NAME).is_file(),
         "summary_exists": (target_dir / SUMMARY_FILE_NAME).is_file(),
         "manifest_cache_count": store.count_rows("manifest_cache"),
@@ -3563,7 +3366,7 @@ def show_recovery_assessment(target_dir: Path) -> None:
         return
     has_evidence = bool(state["archives"] or state["stage_dirs"] or state["takeout_dirs"] or
                         state["albums"] or state["metadata_files"] or state["archived_json"] == -1 or
-                        state["report_dir_exists"] or state.get("state_db_exists"))
+                        state.get("state_db_exists"))
     if not has_evidence:
         return
     groups = state["groups"]
@@ -3605,11 +3408,6 @@ def show_recovery_assessment(target_dir: Path) -> None:
 # ----- Stage 3: Extract -----
 
 
-def _is_nonempty_file(path: Path) -> bool:
-    try:
-        return path.is_file() and path.stat().st_size > 0
-    except OSError:
-        return False
 
 
 def _extract_zip_member_atomic(zf: zipfile.ZipFile, member: zipfile.ZipInfo, destination: Path) -> tuple[int, int, str]:
@@ -3647,65 +3445,6 @@ def _extract_zip_member_atomic(zf: zipfile.ZipFile, member: zipfile.ZipInfo, des
             pass
         raise
 
-
-def _exiftool_validate_media(config: Config, paths: list[Path]) -> dict[str, Optional[bool]]:
-    """Best-effort structural validation for media whose CRC changed after metadata edits.
-
-    True means ExifTool recognized and validated the container without an Error;
-    False means it reported a structural error; None means the result was inconclusive.
-    Warnings alone are not treated as corruption.
-    """
-    results: dict[str, Optional[bool]] = {}
-    unique_paths = list(dict.fromkeys(path for path in paths if path.is_file()))
-    if not unique_paths:
-        return results
-    if not config.exiftool_path or not Path(config.exiftool_path).is_file():
-        return {ExifToolImpl._path_key(path): None for path in unique_paths}
-
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    chunk_size = 100
-    for start in range(0, len(unique_paths), chunk_size):
-        chunk = unique_paths[start:start + chunk_size]
-        args = [str(config.exiftool_path), "-validate", "-json", "-FileType", "-FileSize", "-Error", "-Warning",
-                *[str(path) for path in chunk]]
-        try:
-            proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  timeout=300, creationflags=flags)
-            if proc.returncode != 0 or not proc.stdout.strip():
-                for path in chunk:
-                    results[ExifToolImpl._path_key(path)] = None
-                continue
-            rows = json.loads(proc.stdout)
-            if not isinstance(rows, list):
-                raise ValueError("ExifTool validation output was not a JSON list")
-            seen = set()
-            for row in rows:
-                if not isinstance(row, dict) or not row.get("SourceFile"):
-                    continue
-                path = Path(row["SourceFile"])
-                key = ExifToolImpl._path_key(path)
-                seen.add(key)
-                error_value = row.get("Error")
-                validate_value = str(row.get("Validate", "")).strip().casefold()
-                has_error = bool(error_value) or validate_value == "error" or "error" in validate_value
-                file_type = str(row.get("FileType", "")).strip()
-                try:
-                    nonempty = path.is_file() and path.stat().st_size > 0
-                except OSError:
-                    nonempty = False
-                if has_error:
-                    results[key] = False
-                elif file_type and nonempty:
-                    results[key] = True
-                else:
-                    results[key] = None
-            for path in chunk:
-                key = ExifToolImpl._path_key(path)
-                results.setdefault(key, None)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError, json.JSONDecodeError):
-            for path in chunk:
-                results[ExifToolImpl._path_key(path)] = None
-    return results
 
 
 def extract_archives(
@@ -4290,9 +4029,10 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
     items, json_count = [], 0
     album_filter = config.album_filter.strip().casefold() if config.album_filter else None
     seen_paths = set()
+    source_ids = get_state_store(config.target_dir).load_source_identity_by_output_path()
     for root in scan_roots:
         for dp, dirs, files in walk(root):
-            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json", "gtmo_reports") and
+            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json") and
                        (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
             for filename in files:
                 ext = Path(filename).suffix.casefold()
@@ -4302,7 +4042,7 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
                     continue
                 if ext not in MEDIA_EXTS:
                     continue
-                key = str(fp.resolve()).casefold()
+                key = os.path.normcase(os.path.abspath(str(fp))).casefold()
                 if key in seen_paths:
                     continue
                 seen_paths.add(key)
@@ -4317,8 +4057,13 @@ def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaIt
                 album = detect_album(config.target_dir, fp)
                 if album_filter and (album or "").strip().casefold() != album_filter:
                     continue
-                items.append(MediaItem(path=fp, orig_path=fp, rel_path=rel, name=filename,
-                                       stem=Path(filename).stem, ext=ext, album=album, size=size))
+                identity = source_ids.get(key, {})
+                items.append(MediaItem(
+                    path=fp, orig_path=fp, rel_path=rel, name=filename,
+                    stem=Path(filename).stem, ext=ext, album=album, size=size,
+                    source_name=identity.get("name"), source_size=identity.get("size"),
+                    source_crc=identity.get("crc"),
+                ))
     items.sort(key=lambda item: str(item.orig_path).casefold())
     return items, json_count
 
@@ -4392,7 +4137,7 @@ class JSONIndex:
                 continue
             seen.add(root_key)
             for directory, dirs, files in walk(root):
-                dirs[:] = [name for name in dirs if name.casefold() not in ("json", "duplicates", "gtmo_reports")
+                dirs[:] = [name for name in dirs if name.casefold() not in ("json", "duplicates")
                            and (directory.resolve() != target_dir.resolve() or not name.casefold().startswith("_stage_"))]
                 dir_key = str(directory.resolve()).casefold()
                 album_key = (detect_album(target_dir, directory) or "").casefold()
@@ -4614,7 +4359,7 @@ def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tupl
     # Prune empty folders (except target root and staging dirs)
     for dp, _, _ in walk(config.target_dir, topdown=False):
         dp_norm = str(dp.resolve()).lower()
-        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() in ("json", "gtmo_reports"):
+        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() in ("json",):
             continue
         if any(dp_norm.startswith(str(s.resolve()).lower()) for s in config.target_dir.glob("_stage_*")):
             continue
@@ -4658,7 +4403,7 @@ def resolve_dates(
                     from_json += 1
                 continue
         else:
-            dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, it.name, it.size, it.album)
+            dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, *_item_csv_identity(it), it.album)
             it.csv_match, it.csv_warning = match_kind, match_warning
             if dt_csv:
                 it.capture_dt, it.date_source = dt_csv, DateSource.CSV
@@ -4956,10 +4701,9 @@ def sync_filesystem_timestamps(items: list[MediaItem]) -> tuple[int, int]:
 
 
 def archive_json_sidecars(
-    items: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
-    target_dir: Path, move_json: bool = True,
+    items: list[MediaItem], json_index: JSONIndex, target_dir: Path, move_json: bool = True,
 ) -> int:
-    """Archive matched JSON sidecars independently of media date-write success."""
+    """Archive every matched sidecar, whether or not its media date was resolved."""
     if not move_json:
         return 0
     json_dir = target_dir / "json"
@@ -4976,16 +4720,15 @@ def archive_json_sidecars(
         try:
             json_dir.mkdir(parents=True, exist_ok=True)
             try:
-                already_archived = sidecar.resolve().is_relative_to(json_dir.resolve())
+                archived = sidecar.resolve().is_relative_to(json_dir.resolve())
             except (OSError, ValueError):
-                already_archived = False
-            if already_archived:
+                archived = False
+            if archived:
                 item.sidecar_archived = True
                 continue
             dest = unique_dest(json_dir, sidecar.name)
             shutil.move(str(sidecar), str(dest))
-            item.sidecar_path = dest
-            item.sidecar_archived = True
+            item.sidecar_path, item.sidecar_archived = dest, True
             moved += 1
         except OSError as exc:
             detail = f"JSON sidecar archive failed ({sidecar.name}): {exc}"
@@ -4995,12 +4738,6 @@ def archive_json_sidecars(
     return moved
 
 
-def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
-                     target_dir: Path, move_json: bool = True) -> tuple[int, int]:
-    """Compatibility wrapper around the independently reusable sync/archive blocks."""
-    synced, _ = sync_filesystem_timestamps(resolved)
-    moved = archive_json_sidecars(resolved, failed_paths, json_index, target_dir, move_json)
-    return synced, moved
 
 
 # ----- Stage 9: List.csv -----
@@ -5113,95 +4850,49 @@ def build_list_rows(
     return rows
 
 
-def write_list_csv(config: Config, rows: list[ListRow]) -> None:
-    """Compatibility name: persist the working list centrally in state.db."""
-    fingerprint = _worklist_fingerprint([], [], config.album_filter) + ":legacy-write"
-    get_state_store(config.target_dir).save_worklist(fingerprint, rows)
 
 
-def update_list_csv(config: Config, items: list[MediaItem], rows: list[ListRow]) -> None:
-    """Backfill staged_path, sidecar_path, dates, and final status into list.csv rows."""
-    by_rel = {it.rel_path.lower(): it for it in items if it.rel_path}
-    by_alb_name = defaultdict(list)
-    for it in items:
-        key = ((it.album or "").lower(), it.name.lower())
-        by_alb_name[key].append(it)
-
-    for r in rows:
-        it = by_rel.get(r.rel_path.lower())
-        if not it:
-            key = (r.album.lower(), r.name.lower())
-            if by_alb_name.get(key):
-                it = by_alb_name[key].pop(0)
-        if it:
-            r.staged_path = str(it.path) if it.path else ""
-            r.sidecar_path = str(it.sidecar_path) if it.sidecar_path else ""
-            if it.capture_dt:
-                r.target_date = it.capture_dt
-                r.current_date = it.capture_dt
-                r.date_source = it.date_source or r.date_source
-            if it.error_code:
-                r.status = f"err_{it.error_code}"
-                r.needs_attention = True
-            elif not it.path:
-                r.status = "dup_removed"
-            elif it.is_duplicate and config.duplicate_mode == DuplicateMode.DUPLICATES_FOLDER:
-                r.status = "dup_folder"
-            else:
-                r.status = "done"
-    rows.sort(key=lambda r: (0 if r.needs_attention else 1, r.item_id))
-    write_list_csv(config, rows)
 
 
 # ----- Logging -----
 
-def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: str) -> None:
-    if config.log_mode == "none":
-        return
-    log_path = config.log_path or config.default_log
-    logged = [it for it in items if it.error_code != 0]
-    home = Path.home()
-    lines = [
-        f"ts={datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} | app={APP} {VER} | mode={label} | "
-        f"dir={config.target_dir} | skipped={stats.skipped} | logged={len(logged)}",
-        "key: 0001=no date | 0004=flatten | 0005=metadata write | 0006=metadata verify | 0007=filesystem modified | 0008=Windows creation time | 0009=JSON archive | 0010=duplicate hash",
-    ]
-    for it in logged:
-        code = f"{it.error_code:04d}"
-        disp = str(it.path or it.orig_path)
-        rel = disp.replace(str(home), "~") if disp.startswith(str(home)) else disp
-        sz_kb = f"{(it.size or 0) // 1024:,} KB" if it.size else "? KB"
-        detail = it.error_detail.replace("\n", " ").replace("\r", " ")
-        lines.append(f"{code} | {rel} | {sz_kb} | {detail}")
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_preflight_summary(config: Config, stats: RunStats) -> Path:
-    """Write the single preview summary; the detailed audit is created after LIVE."""
+    """Write a compact preview with separate Google Photos and Takeout totals."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
     path = config.report_dir / SUMMARY_FILE_NAME
+    expected = stats.metadata_unique_records or stats.metadata_rows
+    resolved = stats.from_csv + stats.from_fn
+    pct = resolved / stats.source_media * 100 if stats.source_media else 0.0
     lines = [
         f"{APP} {VER} — FULL TAKEOUT DRY PREVIEW",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Target: {config.target_dir}",
-        "",
+        f"Target: {config.target_dir}", "",
         f"Takeout ZIP archives/parts: {stats.zips:,}",
         f"Logical Takeout export groups: {stats.takeout_groups:,}",
         f"Missing numbered ZIP parts detected: {stats.missing_takeout_parts:,}",
-        f"Media entries inventoried: {stats.source_media:,}",
+        f"Takeout media entries inventoried: {stats.source_media:,}",
         f"JSON sidecars inventoried: {stats.jsons:,}",
-        f"metadata.csv files outside ZIPs: {stats.metadata_csv_files:,}",
-        f"metadata.csv source: separately downloaded file(s) only",
+        "",
+        "GOOGLE PHOTOS BENCHMARK",
+        f"Unique Google Photos media records: {expected:,}",
+        f"Takeout media entries: {stats.source_media:,}",
+        f"Count above Google Photos benchmark: {stats.source_media - expected:+,}",
+        f"Minimum-count check: {'PASS' if stats.source_media >= expected else 'FAIL — LIVE will be blocked'}",
+        f"metadata.csv files found outside ZIPs: {stats.metadata_csv_files:,}",
         f"metadata.csv media rows read: {stats.metadata_rows:,}",
-        f"metadata.csv media rows with valid dates: {stats.metadata_dated_rows:,}",
+        f"metadata.csv rows with valid dates: {stats.metadata_dated_rows:,}",
+        "",
+        "DATE RESOLUTION PROJECTION — ALL TAKEOUT MEDIA",
         f"Dates identified from metadata.csv: {stats.from_csv:,}",
         f"Dates identified from filenames: {stats.from_fn:,}",
-        f"Projected files with dates currently resolved: {stats.from_csv + stats.from_fn:,} / {stats.metadata_rows:,} metadata.csv media rows ({'MATCH' if stats.from_csv + stats.from_fn == stats.metadata_rows else 'BELOW' if stats.from_csv + stats.from_fn < stats.metadata_rows else 'ABOVE'})",
-        f"Additional files awaiting JSON/embedded date checks during LIVE: {stats.unresolved:,}",
+        f"Dates currently resolved: {resolved:,} / {stats.source_media:,} Takeout media entries ({pct:.2f}%)",
+        f"Media awaiting JSON/embedded date checks during LIVE: {stats.unresolved:,}",
+        "Additional media are not discarded: they remain in the date-correction and Android-transfer inventories.",
         "",
         "No media files have been changed.",
-        "The row-level audit.csv is generated after LIVE processing.",
+        "Every additional/unmatched media file remains eligible for date correction and Android transfer.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -5211,50 +4902,37 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
     is_preview = label.startswith("DRY")
     say(f"\n{INDENT}{C}{B}Summary ({label}):{R}")
     if is_preview:
-        say(f"{INDENT}{D}Preflight reads the separately downloaded metadata.csv; media extraction is reserved for LIVE.{R}")
+        expected = stats.metadata_unique_records or stats.metadata_rows
+        resolved = stats.from_csv + stats.from_fn
+        pct = resolved / stats.source_media * 100 if stats.source_media else 0.0
         pbul([
             ("Target folder", str(config.target_dir)),
-            ("Takeout ZIP archives", f"{stats.zips:,}"),
-            ("Media entries in ZIPs/folders", f"{stats.source_media:,}"),
-            ("metadata.csv files found outside ZIPs", f"{stats.metadata_csv_files:,}"),
-            ("metadata.csv inside ZIPs", "not searched; downloaded separately"),
-            ("Takeout export groups", f"{stats.takeout_groups:,}"),
-            ("Missing numbered ZIP parts detected", f"{stats.missing_takeout_parts:,}"),
-            ("metadata.csv media rows read now", f"{stats.metadata_rows:,}"),
-            ("metadata.csv rows with valid dates", f"{stats.metadata_dated_rows:,}"),
+            ("Takeout media entries", f"{stats.source_media:,}"),
+            ("Google Photos expected media records", f"{expected:,}"),
+            ("Count above Google Photos benchmark", f"{stats.source_media - expected:+,}"),
+            ("Minimum-count check", "PASS" if stats.source_media >= expected else "FAIL — LIVE blocked"),
+            ("JSON sidecars", f"{stats.jsons:,}"),
             ("Dates identified from metadata.csv", f"{stats.from_csv:,}"),
             ("Dates identified from filenames", f"{stats.from_fn:,}"),
-            ("Further date checks during LIVE", f"{stats.unresolved:,}"),
+            ("Dates currently resolved across Takeout", f"{resolved:,} / {stats.source_media:,} ({pct:.2f}%)"),
+            ("Awaiting JSON/embedded date checks", f"{stats.unresolved:,}"),
+            ("State database", str(config.state_db)),
         ])
-        projected = stats.from_csv + stats.from_fn
-        expected = stats.metadata_rows
-        projection_colour = G if projected == expected else RD if projected < expected else BL
-        projection_status = "MATCH" if projected == expected else "BELOW" if projected < expected else "ABOVE"
-        say(
-            f"{INDENT}{D}• Projected files with dates currently resolved : "
-            f"{projection_colour}{B}{projected:,}{R}{D} / {expected:,} metadata.csv media rows "
-            f"({projection_status}){R}"
-        )
-        say(
-            f"{INDENT}{D}  Additional files may be resolved by JSON/embedded-date checks during LIVE: "
-            f"{stats.unresolved:,}. The projection is conservative, not a guarantee.{R}"
-        )
-        pbul([("State database", str(config.state_db))])
+        say(f"{INDENT}{D}Additional media remain included in LIVE date correction and Android transfer.{R}")
         return
 
-    source_labels = (("metadata.csv", "csv"), ("filename", "fn"),
-                     ("JSON", "json"), ("embedded tags", "exif"))
-    source_line = " | ".join(
-        f"{label}: {stats.successful_changed_by_source.get(key, 0):,}"
-        for label, key in source_labels
-    )
+    sources = (("metadata.csv", "csv"), ("filename", "fn"), ("JSON", "json"), ("embedded tags", "exif"))
+    source_line = " | ".join(f"{name}: {stats.successful_changed_by_source.get(key, 0):,}" for name, key in sources)
+    pct = stats.dated_output / stats.output_media * 100 if stats.output_media else 0.0
     say(f"\n{INDENT}{G}{B}LIVE RESULTS{R}")
     pbul([
-        ("Media in Takeout", f"{stats.source_media:,}"),
-        ("Dates corrected and verified (total)", f"{stats.successful_changed:,}"),
+        ("Takeout media files", f"{stats.output_media:,}"),
+        ("Google Photos expected records", f"{stats.csv_inventory_expected:,}"),
+        ("Additional / unmatched media", f"{stats.additional_media:,}"),
+        ("Files with dates successfully applied", f"{stats.dated_output:,} / {stats.output_media:,} ({pct:.2f}%)"),
         ("Corrected by date source", source_line),
-        ("Already correct (left unchanged)", f"{stats.already_correct:,}"),
-        ("Skipped / unresolved", f"{stats.skipped_unresolved:,}"),
+        ("Already correct and verified", f"{stats.already_correct:,}"),
+        ("Unresolved", f"{stats.skipped_unresolved:,}"),
         ("Failed date operations", f"{stats.processing_failed:,}"),
         ("Detailed audit", str(config.report_dir / AUDIT_FILE_NAME)),
     ])
@@ -5274,7 +4952,15 @@ def archive_signatures(archives: list[Path]) -> dict[str, tuple[int, int]]:
 
 
 def validate_run_plan(plan: RunPlan) -> None:
-    """Refuse LIVE when any inventoried source changed after the dry preview."""
+    """Refuse LIVE when sources changed or the Takeout is below the album count."""
+    expected = metadata_unique_count(plan.metadata_records)
+    actual = len(plan.list_rows)
+    if actual < expected:
+        raise RuntimeError(
+            f"Takeout contains {actual:,} media entries but metadata.csv identifies "
+            f"{expected:,} unique Google Photos items. LIVE is blocked to avoid "
+            "processing an incomplete album. Check that all ZIP parts are present."
+        )
     if archive_signatures(plan.archives) != plan.archive_signatures:
         raise RuntimeError("A Takeout ZIP changed after the preview. Run a new dry preview before LIVE.")
     try:
@@ -5330,124 +5016,6 @@ def _repair_preview_status(item: MediaItem, embedded_dates: dict[str, datetime],
     return "ready_to_write"
 
 
-def write_repair_report(config: Config, plan: RepairPlan, mode: str,
-                        failed_paths: Optional[set[str]] = None,
-                        metadata_written: int = 0, metadata_unchanged: int = 0,
-                        synced: int = 0, json_moved: int = 0) -> tuple[Path, Path]:
-    """Write per-file results for matching, EXIF write/readback, and OS dates."""
-    config.report_dir.mkdir(parents=True, exist_ok=True)
-    report_path = config.report_dir / AUDIT_FILE_NAME
-    fields = [
-        "filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
-        "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_date_fields_before",
-        "embedded_metadata_action", "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code",
-        "metadata_write_status", "metadata_verify_status", "embedded_date_after",
-        "metadata_write_error", "metadata_verify_error", "filesystem_modified_status",
-        "filesystem_created_status", "filesystem_error", "filesystem_created_before",
-        "filesystem_modified_before", "filesystem_created_after", "filesystem_modified_after",
-        "embedded_date_fields_after", "error_detail",
-    ]
-    counts = Counter()
-    with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        for item in plan.items:
-            existing = plan.embedded_dates.get(item.norm_path)
-            if mode == "PREVIEW":
-                action = _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata)
-                created_ok, modified_ok = filesystem_date_alignment(item)
-                fs_status = (
-                    f"modified={'aligned' if modified_ok else 'needs_sync' if modified_ok is False else 'unknown'}; "
-                    f"created={'aligned' if created_ok else 'needs_sync' if created_ok is False else 'not_applicable'}"
-                )
-            else:
-                action = item.metadata_write_status
-                if action == "written" and item.metadata_verify_status == "verified":
-                    action = "written_and_verified"
-                elif item.metadata_verify_status == "failed":
-                    action = "verification_failed"
-                fs_status = (
-                    f"modified={item.filesystem_modified_status}; "
-                    f"created={item.filesystem_created_status}"
-                )
-            counts[action] += 1
-            writer.writerow({
-                "filename": item.name,
-                "album": item.album or "",
-                "size_bytes": "" if item.size is None else item.size,
-                "file_path": str(item.path or item.orig_path),
-                "resolved_date": item.capture_dt.isoformat(sep=" ") if item.capture_dt else "",
-                "date_source": item.date_source or "",
-                "metadata_csv_match": item.csv_match,
-                "csv_warning": item.csv_warning,
-                "embedded_date_before": existing.isoformat(sep=" ") if existing else "",
-                "embedded_date_fields_before": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_before", {})),
-                "embedded_metadata_action": action,
-                "filesystem_timestamp_status": fs_status,
-                "json_sidecar": str(item.sidecar_path) if item.sidecar_path else "",
-                "json_archived": "yes" if item.sidecar_archived else "no",
-                "error_code": item.error_code,
-                "metadata_write_status": item.metadata_write_status,
-                "metadata_verify_status": item.metadata_verify_status,
-                "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item.embedded_date_after else "",
-                "metadata_write_error": item.metadata_write_error,
-                "metadata_verify_error": item.metadata_verify_error,
-                "filesystem_modified_status": item.filesystem_modified_status,
-                "filesystem_created_status": item.filesystem_created_status,
-                "filesystem_error": item.filesystem_error,
-                "filesystem_created_before": getattr(item, "_filesystem_created_before", ""),
-                "filesystem_modified_before": getattr(item, "_filesystem_modified_before", ""),
-                "filesystem_created_after": getattr(item, "_filesystem_created_after", ""),
-                "filesystem_modified_after": getattr(item, "_filesystem_modified_after", ""),
-                "embedded_date_fields_after": serialize_embedded_date_fields(getattr(item, "_embedded_date_fields_after", {})),
-                "error_detail": item.error_detail,
-            })
-
-    summary_path = config.report_dir / SUMMARY_FILE_NAME
-    resolved = sum(1 for item in plan.items if item.capture_dt)
-    unresolved = len(plan.items) - resolved
-    write_failures = sum(1 for item in plan.items if item.metadata_write_status in ("failed", "unavailable"))
-    verify_failures = sum(1 for item in plan.items if item.metadata_verify_status == "failed")
-    modified_failures = sum(1 for item in plan.items if item.filesystem_modified_status == "failed")
-    created_failures = sum(1 for item in plan.items if item.filesystem_created_status == "failed")
-    created_alignment = [filesystem_date_alignment(item)[0] for item in plan.items if item.capture_dt]
-    modified_alignment = [filesystem_date_alignment(item)[1] for item in plan.items if item.capture_dt]
-    lines = [
-        f"{APP} {VER} — Date Repair {mode}",
-        f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Target: {config.target_dir}",
-        f"Media files scanned: {len(plan.items):,}",
-        f"metadata.csv rows read: {len(plan.metadata_records):,}",
-        f"Dated metadata.csv rows: {plan.dated_csv_rows:,}",
-        f"Exact duplicate metadata.csv inventories ignored: {plan.metadata_csv_duplicate_copies:,}",
-        f"metadata.csv in ZIPs: not searched (downloaded separately)",
-        "",
-        f"Dates resolved: {resolved:,}",
-        f"Dates unresolved: {unresolved:,}",
-        f"Resolved from metadata.csv: {sum(1 for i in plan.items if i.date_source == DateSource.CSV):,}",
-        f"Resolved from filename: {sum(1 for i in plan.items if i.date_source == DateSource.FILENAME):,}",
-        f"Resolved from JSON: {sum(1 for i in plan.items if i.date_source == DateSource.JSON):,}",
-        f"Resolved from embedded metadata: {sum(1 for i in plan.items if i.date_source == DateSource.EXIF):,}",
-        "",
-        f"Embedded metadata written and verified: {metadata_written:,}",
-        f"Embedded metadata already correct: {metadata_unchanged:,}",
-        f"Embedded metadata write failures: {write_failures:,}",
-        f"Embedded metadata verification failures: {verify_failures:,}",
-        *(["", f"PREVIEW — Windows Date created already aligned: {sum(value is True for value in created_alignment):,}",
-           f"PREVIEW — Windows Date created needs correction: {sum(value is False for value in created_alignment):,}",
-           f"PREVIEW — Windows Date modified already aligned: {sum(value is True for value in modified_alignment):,}",
-           f"PREVIEW — Windows Date modified needs correction: {sum(value is False for value in modified_alignment):,}"] if mode == "PREVIEW" else []),
-        f"Filesystem modification timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_modified_status == 'synced'):,}",
-        f"Windows creation timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_created_status == 'synced'):,}",
-        f"Filesystem modification timestamp failures: {modified_failures:,}",
-        f"Windows creation timestamp failures: {created_failures:,}",
-        f"Files fully synchronized: {synced:,}",
-        f"JSON sidecars archived: {json_moved:,}",
-        "",
-        f"Row-by-row report: {report_path}",
-    ]
-    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return report_path, summary_path
 
 
 def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
@@ -5548,78 +5116,105 @@ def is_final_output_file(item: MediaItem, target_dir: Path) -> bool:
         rel = item.path.resolve().relative_to(target_dir.resolve())
     except ValueError:
         return False
-    if not rel.parts or rel.parts[0].casefold() in ("json", "gtmo_reports") or rel.parts[0].casefold().startswith("_stage_"):
+    if not rel.parts or rel.parts[0].casefold() in ("json",) or rel.parts[0].casefold().startswith("_stage_"):
         return False
     return True
 
 
 def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem], target_dir: Path) -> list[MetadataAccount]:
-    """Match each metadata.csv media row to at most one discovered output candidate."""
-    norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    """Assign each Google Photos row to at most one output using original source identity."""
     ordered = sorted(items, key=lambda item: str(item.orig_path).casefold())
-    available = {idx for idx, _ in enumerate(ordered)}
-    exact, album_name, name_size, by_name = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
+    available = set(range(len(ordered)))
+    by_name_album = defaultdict(list)
+    by_name = defaultdict(list)
+    by_alias_album = defaultdict(list)
+    by_alias_album_size = defaultdict(list)
     for idx, item in enumerate(ordered):
-        name = item.name.casefold()
-        album = norm_album(item.album or "")
-        exact[(name, album, item.size)].append(idx)
-        album_name[(name, album)].append(idx)
-        name_size[(name, item.size)].append(idx)
-        by_name[name].append(idx)
+        source_name, source_size = _item_csv_identity(item)
+        name_key = source_name.casefold()
+        album = _album_key(item.album)
+        by_name[name_key].append(idx)
+        by_name_album[(name_key, album)].append(idx)
+        for alias in _filename_aliases(source_name):
+            by_alias_album[(alias, album)].append(idx)
+            if source_size is not None:
+                by_alias_album_size[(alias, album, source_size)].append(idx)
 
+    record_counts = Counter((record.name.casefold(), _album_key(record.album)) for record in records)
+    name_counts = Counter(record.name.casefold() for record in records)
     accounts = []
-    record_name_counts = Counter(record.name.casefold() for record in records)
     for record in records:
-        name = record.name.casefold()
-        album = norm_album(record.album)
-        candidates = []
+        name, album = record.name.casefold(), _album_key(record.album)
+        exact = [idx for idx in by_name_album.get((name, album), []) if idx in available]
+        chosen = None
         kind = ""
-        # Keep inventory accounting consistent with date resolution: when the
-        # filename occurs once in both inventories, secondary discrepancies
-        # must not turn that uniquely identifiable file into a missing row.
-        if record_name_counts[name] == 1:
-            unique_name = [i for i in by_name.get(name, []) if i in available]
-            if len(unique_name) == 1:
-                candidates = unique_name
-                kind = "unique filename"
-        if not candidates and record.size is not None and album:
-            candidates = [i for i in exact.get((name, album, record.size), []) if i in available]
-            if candidates:
-                kind = "exact name+album+size"
-        if not candidates and album:
-            candidates = [i for i in album_name.get((name, album), [])
-                          if i in available and (record.size is None or ordered[i].size is None)]
-            if len(candidates) == 1:
-                kind = "name+album"
-            elif candidates:
-                candidates = []
-        if not candidates and record.size is not None:
-            candidates = [i for i in name_size.get((name, record.size), []) if i in available
-                          and (not album or not norm_album(ordered[i].album or "") or norm_album(ordered[i].album or "") == album)]
-            if len(candidates) == 1:
-                kind = "name+size"
-            elif candidates:
-                candidates = []
-        if not candidates and record.size is None and not album:
-            candidates = [i for i in by_name.get(name, []) if i in available]
-            if len(candidates) == 1:
-                kind = "unique filename"
-            elif candidates:
-                candidates = []
-        if candidates:
-            chosen = candidates[0]
+
+        # Repeated filenames require a unique original-size match.
+        if exact and record.size is not None:
+            sized = [idx for idx in exact if _item_csv_identity(ordered[idx])[1] == record.size]
+            if len(sized) == 1:
+                chosen, kind = sized[0], "exact source name+album+size"
+        # A single row and a single exact-name file remain identifiable even when
+        # embedded metadata previously changed its current file size.
+        if chosen is None and len(exact) == 1 and record_counts[(name, album)] == 1:
+            chosen, kind = exact[0], "unique source name+album"
+        # Cross-album fallback is allowed only when both sides are globally unique.
+        if chosen is None and name_counts[name] == 1:
+            global_exact = [idx for idx in by_name.get(name, []) if idx in available]
+            if len(global_exact) == 1:
+                chosen, kind = global_exact[0], "unique source filename"
+        # Collision suffix / apostrophe fallback must match both the original size
+        # and album exactly; no fuzzy or first-candidate assignment is permitted.
+        if chosen is None and record.size is not None:
+            alias_candidates = list(dict.fromkeys(
+                idx for alias in _filename_aliases(record.name)
+                for idx in by_alias_album_size.get((alias, album, record.size), []) if idx in available
+            ))
+            if len(alias_candidates) == 1:
+                chosen, kind = alias_candidates[0], "normalized filename+album+source size"
+
+        if chosen is not None:
             available.remove(chosen)
             item = ordered[chosen]
-            present = is_final_output_file(item, target_dir)
-            status = "present" if present else ("duplicate_removed" if item.path is None else "missing_after_processing")
+            status = "present" if is_final_output_file(item, target_dir) else (
+                "duplicate_removed" if item.path is None else "missing_after_processing"
+            )
             accounts.append(MetadataAccount(record, item, kind, status))
             continue
 
-        # Distinguish an ambiguous same-name collision from a genuinely absent row.
-        remaining = [i for i in by_name.get(name, []) if i in available]
-        status = "ambiguous" if remaining else "missing_from_output"
-        accounts.append(MetadataAccount(record, None, "", status))
+        possible = [idx for idx in exact if idx in available]
+        if not possible:
+            possible = list(dict.fromkeys(
+                idx for alias in _filename_aliases(record.name)
+                for idx in by_alias_album.get((alias, album), []) if idx in available
+            ))
+        accounts.append(MetadataAccount(record, None, "", "ambiguous" if possible else "missing_from_output"))
     return accounts
+
+
+def item_date_success(item: Optional[MediaItem], target_dir: Path) -> bool:
+    """Whether a final media file has a resolved, applied and verified capture date."""
+    return bool(
+        item and item.path and item.capture_dt and item.synced_ok
+        and item.metadata_write_status in ("written", "cached_written", "already_correct", "cached_already_correct")
+        and item.metadata_verify_status in ("verified", "not_required")
+        and is_final_output_file(item, target_dir)
+    )
+
+
+def additional_date_result(item: MediaItem, target_dir: Path) -> str:
+    """Describe date processing for files outside the Google Photos CSV benchmark."""
+    if not item.capture_dt:
+        return "date_unresolved_unbenchmarked"
+    if item.metadata_verify_status == "failed":
+        return "embedded_verification_failed_unbenchmarked"
+    if item.metadata_write_status in ("failed", "unavailable"):
+        return "embedded_write_failed_unbenchmarked"
+    if item.filesystem_modified_status == "failed" or item.filesystem_created_status == "failed" or not item.synced_ok:
+        return "filesystem_timestamp_failed_unbenchmarked"
+    if item_date_success(item, target_dir):
+        return "date_correct_unbenchmarked"
+    return "date_not_successfully_applied_unbenchmarked"
 
 
 def write_unified_audit(
@@ -5630,71 +5225,76 @@ def write_unified_audit(
     accounts: Optional[list[MetadataAccount]] = None,
     android_records: Optional[list[AndroidTransferRecord]] = None,
 ) -> Path:
-    """Write one row-level audit covering expected CSV rows and discovered media."""
+    """Export expected Google Photos rows and every discovered media file."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
     accounts = accounts if accounts is not None else account_metadata_rows(records, items, config.target_dir)
-    android_by_path = {
-        record.item.norm_orig_path: record for record in (android_records or [])
-    }
+    android_mode = mode.upper().startswith("ANDROID TRANSFER")
+    android_by_path = {record.item.norm_orig_path: record for record in (android_records or [])}
     matched_items: set[str] = set()
     report_path = config.report_dir / AUDIT_FILE_NAME
     fields = [
-        "app_version", "run_mode", "inventory_source", "metadata_file", "csv_row", "filename", "album",
-        "size_bytes", "expected_metadata_date", "resolved_capture_date", "date_source",
-        "csv_match_method", "csv_warning", "embedded_date_before", "embedded_date_fields_before", "embedded_write_status",
-        "embedded_verify_status", "embedded_date_after", "filesystem_modified_status",
-        "filesystem_created_status", "filesystem_error", "filesystem_created_before",
-        "filesystem_modified_before", "filesystem_created_after", "filesystem_modified_after",
-        "embedded_date_fields_after", "json_sidecar", "json_archived",
-        "source_path", "output_path", "source_inventory_status", "date_result",
-        "date_matches_csv", "adb_device", "android_destination", "transfer_eligible",
-        "transfer_status", "local_sha256", "remote_sha256", "integrity_status",
-        "timestamp_expected", "timestamp_actual", "timestamp_status", "media_scan_status",
-        "source_delete_status", "error_code", "error_detail",
+        "app_version", "run_mode", "inventory_source", "google_media_key", "google_dedup_key",
+        "metadata_file", "csv_row", "filename", "album", "size_bytes", "actual_size_bytes",
+        "expected_metadata_date", "resolved_capture_date", "date_source", "csv_match_method", "csv_warning",
+        "embedded_date_before", "embedded_date_fields_before", "embedded_write_status", "embedded_verify_status",
+        "embedded_date_after", "filesystem_modified_status", "filesystem_created_status", "filesystem_error",
+        "filesystem_created_before", "filesystem_modified_before", "filesystem_created_after",
+        "filesystem_modified_after", "embedded_date_fields_after", "json_sidecar", "json_archived",
+        "source_path", "output_path", "source_inventory_status", "date_result", "date_matches_csv",
+        "error_code", "error_detail",
     ]
+    android_fields = [
+        "adb_device", "android_destination", "transfer_eligible", "transfer_status", "local_sha256",
+        "remote_sha256", "integrity_status", "timestamp_expected", "timestamp_actual", "timestamp_status",
+        "media_scan_status", "source_delete_status",
+    ]
+    if android_mode:
+        fields.extend(android_fields)
 
     def make_row(item: Optional[MediaItem], *, source: str, record: Optional[MetadataRecord] = None,
-                 inventory_status: str = "", match_method: str = "", mode_override: str = mode) -> dict:
+                 inventory_status: str = "", match_method: str = "") -> dict:
         android = android_by_path.get(item.norm_orig_path) if item else None
         expected = record.taken_dt if record else None
         actual = item.capture_dt if item else None
-        exists = bool(item and item.path and item.path.is_file())
         final_output = bool(item and is_final_output_file(item, config.target_dir))
         status = inventory_status
-        if item and status == "present" and mode.upper() != "ANDROID TRANSFER":
-            if not final_output:
-                status = "missing_after_processing" if item.path else "duplicate_removed"
-        if mode.upper().startswith("ANDROID TRANSFER"):
-            date_result = "selection_only; embedded dates not modified"
-        elif expected is None:
-            date_result = "no_reference_date" if record else "not_benchmarked"
-        elif status != "present":
-            date_result = status or "not_present"
-        elif not actual:
-            date_result = "preview_date_unresolved" if "PREVIEW" in mode.upper() else "date_not_resolved"
-        elif abs((actual - expected).total_seconds()) > 2.0:
-            date_result = "preview_date_mismatch" if "PREVIEW" in mode.upper() else "date_mismatch"
-        elif "PREVIEW" in mode.upper():
-            date_result = "preview_date_matches_reference"
-        elif item and item.metadata_write_status in ("already_correct", "written") \
-                and item.metadata_verify_status in ("not_required", "verified") and item.synced_ok:
-            date_result = "correct"
-        else:
-            date_result = "date_not_successfully_applied"
+        if item and status == "present" and not android_mode and not final_output:
+            status = "missing_after_processing" if item.path else "duplicate_removed"
 
-        before = None
-        if item and item.path:
-            before = getattr(item, "_embedded_date_before", None)
-        transfer_destination = android.remote_path if android else ""
-        return {
-            "app_version": VER,
-            "run_mode": mode_override,
+        if android_mode:
+            date_result = "transfer_only; date correction belongs to processing workflow"
+        elif expected is not None:
+            if status != "present":
+                date_result = status or "not_present"
+            elif not actual:
+                date_result = "date_not_resolved"
+            elif abs((actual - expected).total_seconds()) > 2.0:
+                date_result = "date_mismatch"
+            elif item_date_success(item, config.target_dir):
+                date_result = "correct"
+            else:
+                date_result = "date_not_successfully_applied"
+        elif record is not None:
+            date_result = "no_reference_date" if actual else "date_unresolved_without_reference"
+        elif item is not None:
+            date_result = additional_date_result(item, config.target_dir)
+        else:
+            date_result = "not_present"
+
+        before = getattr(item, "_embedded_date_before", None) if item else None
+        row = {
+            "app_version": VER, "run_mode": mode,
             "inventory_source": source,
+            "google_media_key": record.media_key if record else "",
+            "google_dedup_key": record.dedup_key if record else "",
             "metadata_file": record.source_file if record else "",
             "csv_row": record.row_number if record else "",
             "filename": record.name if record else (item.name if item else ""),
             "album": record.album if record else (item.album or "" if item else ""),
-            "size_bytes": record.size if record and record.size is not None else (item.size if item and item.size is not None else ""),
+            "size_bytes": record.size if record and record.size is not None else (
+                (item.source_size if item.source_size is not None else item.size) if item else ""
+            ),
+            "actual_size_bytes": item.path.stat().st_size if item and item.path and item.path.is_file() else "",
             "expected_metadata_date": expected.isoformat(sep=" ") if expected else "",
             "resolved_capture_date": actual.isoformat(sep=" ") if actual else "",
             "date_source": item.date_source if item else "",
@@ -5719,27 +5319,31 @@ def write_unified_audit(
             "output_path": str(item.path) if item and final_output else "",
             "source_inventory_status": status,
             "date_result": date_result,
-            "date_matches_csv": "yes" if date_result in ("correct", "preview_date_matches_reference") else "no" if expected else "n/a",
-            "adb_device": android.device_serial if android else "",
-            "android_destination": transfer_destination,
-            "transfer_eligible": "yes" if android and android.selection_status == "eligible" else "no" if android else "",
-            "transfer_status": android.transfer_status if android else "",
-            "local_sha256": android.local_sha256 if android else "",
-            "remote_sha256": android.remote_sha256 if android else "",
-            "integrity_status": android.integrity_status if android else "",
-            "timestamp_expected": android.timestamp_expected if android else "",
-            "timestamp_actual": android.timestamp_actual if android else "",
-            "timestamp_status": android.timestamp_status if android else "",
-            "media_scan_status": android.media_scan_status if android else "",
-            "source_delete_status": android.source_delete_status if android else "",
+            "date_matches_csv": "yes" if expected and date_result == "correct" else "no" if expected else "n/a",
             "error_code": item.error_code if item else "",
             "error_detail": " | ".join(part for part in (
                 item.error_detail if item else "", android.error if android else ""
             ) if part),
         }
+        if android_mode:
+            row.update({
+                "adb_device": android.device_serial if android else "",
+                "android_destination": android.remote_path if android else "",
+                "transfer_eligible": "yes" if android and android.selection_status == "eligible" else "no" if android else "",
+                "transfer_status": android.transfer_status if android else "",
+                "local_sha256": android.local_sha256 if android else "",
+                "remote_sha256": android.remote_sha256 if android else "",
+                "integrity_status": android.integrity_status if android else "",
+                "timestamp_expected": android.timestamp_expected if android else "",
+                "timestamp_actual": android.timestamp_actual if android else "",
+                "timestamp_status": android.timestamp_status if android else "",
+                "media_scan_status": android.media_scan_status if android else "",
+                "source_delete_status": android.source_delete_status if android else "",
+            })
+        return row
 
     with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for account in accounts:
             item = account.item
@@ -5752,9 +5356,8 @@ def write_unified_audit(
         for item in items:
             if item.norm_orig_path in matched_items:
                 continue
-            writer.writerow(make_row(
-                item, source="discovered_media", inventory_status="not_in_metadata_csv"
-            ))
+            status = "additional_media" if is_final_output_file(item, config.target_dir) else "not_final_output"
+            writer.writerow(make_row(item, source="additional_media", inventory_status=status))
     return report_path
 
 
@@ -5762,28 +5365,22 @@ def write_metadata_accounting(
     config: Config, records: list[MetadataRecord], items: list[MediaItem],
     stats: RunStats, label: str = "FULL PROCESSING",
 ) -> Path:
-    """Reconcile the CSV inventory and write the consolidated audit + summary."""
+    """Reconcile the Google Photos benchmark while accounting for every Takeout file."""
     accounts = account_metadata_rows(records, items, config.target_dir)
-    output_items = [it for it in items if is_final_output_file(it, config.target_dir)]
-    dated_items = [
-        it for it in output_items
-        if it.capture_dt and it.synced_ok
-        and it.metadata_write_status in ("already_correct", "written", "cached_written", "cached_already_correct")
-        and it.metadata_verify_status in ("not_required", "verified")
-    ]
+    output_items = [item for item in items if is_final_output_file(item, config.target_dir)]
+    matched_paths = {row.item.norm_orig_path for row in accounts if row.item and row.status == "present"}
+    additional = [item for item in output_items if item.norm_orig_path not in matched_paths]
+    dated = [item for item in output_items if item_date_success(item, config.target_dir)]
+
     stats.output_media = len(output_items)
-    stats.dated_output = len(dated_items)
-    stats.date_apply_failed = sum(
-        1 for it in output_items
-        if not it.capture_dt or not it.synced_ok
-        or it.metadata_write_status not in ("already_correct", "written", "cached_written", "cached_already_correct")
-        or it.metadata_verify_status not in ("not_required", "verified")
-    )
+    stats.dated_output = len(dated)
+    stats.date_apply_failed = len(output_items) - len(dated)
     stats.metadata_rows = len(records)
-    stats.csv_inventory_expected = len(accounts)
+    stats.metadata_unique_records = metadata_unique_count(records)
+    stats.csv_inventory_expected = stats.metadata_unique_records
     stats.csv_matched = sum(1 for row in accounts if row.status == "present")
     stats.csv_inventory_correct = stats.csv_matched
-    stats.csv_inventory_discrepancy = stats.csv_inventory_expected - stats.csv_inventory_correct
+    stats.csv_inventory_discrepancy = max(0, stats.csv_inventory_expected - stats.csv_inventory_correct)
     stats.csv_missing = sum(1 for row in accounts if row.status in (
         "missing_from_output", "missing_after_processing", "duplicate_removed"
     ))
@@ -5791,130 +5388,120 @@ def write_metadata_accounting(
     stats.csv_expected_dated = sum(1 for row in accounts if row.record.taken_dt is not None)
     stats.csv_without_reference_date = len(accounts) - stats.csv_expected_dated
 
-    def correct(row: MetadataAccount) -> bool:
+    def expected_success(row: MetadataAccount) -> bool:
         item, expected = row.item, row.record.taken_dt
-        if row.status != "present" or not item or not expected or not item.capture_dt or not item.synced_ok:
-            return False
-        if item.metadata_write_status not in ("already_correct", "written", "cached_written", "cached_already_correct"):
-            return False
-        if item.metadata_verify_status not in ("not_required", "verified"):
-            return False
-        if not is_final_output_file(item, config.target_dir):
-            return False
-        return abs((item.capture_dt - expected).total_seconds()) <= 2.0
+        return bool(
+            row.status == "present" and expected and item and item_date_success(item, config.target_dir)
+            and abs((item.capture_dt - expected).total_seconds()) <= 2.0
+        )
 
-    stats.csv_correct = sum(1 for row in accounts if correct(row))
+    stats.csv_correct = sum(1 for row in accounts if expected_success(row))
     stats.csv_dated = stats.csv_correct
     stats.csv_missing_dated = sum(
         1 for row in accounts if row.record.taken_dt and row.status in
         ("missing_from_output", "missing_after_processing", "duplicate_removed")
     )
-    stats.csv_ambiguous_dated = sum(
-        1 for row in accounts if row.record.taken_dt and row.status == "ambiguous"
-    )
-    stats.csv_discrepancy = stats.csv_expected_dated - stats.csv_correct
+    stats.csv_ambiguous_dated = sum(1 for row in accounts if row.record.taken_dt and row.status == "ambiguous")
+    stats.csv_discrepancy = max(0, stats.csv_expected_dated - stats.csv_correct)
     stats.csv_other_dated_failure = max(
         0, stats.csv_discrepancy - stats.csv_missing_dated - stats.csv_ambiguous_dated
     )
 
-    def date_success(item: MediaItem) -> bool:
-        return bool(
-            item.path and item.capture_dt and item.synced_ok
-            and item.metadata_write_status in ("written", "cached_written", "already_correct", "cached_already_correct")
-            and item.metadata_verify_status in ("verified", "not_required")
-            and is_final_output_file(item, config.target_dir)
-        )
-
-    successful_changed = [
-        item for item in output_items
-        if date_success(item) and item.metadata_write_status in ("written", "cached_written")
-    ]
-    already_correct = [
-        item for item in output_items
-        if date_success(item) and item.metadata_write_status in ("already_correct", "cached_already_correct")
-    ]
-    cached_success = [item for item in output_items if getattr(item, "_cached_metadata_verified", False) and date_success(item)]
+    success = [item for item in output_items if item_date_success(item, config.target_dir)]
+    successful_changed = [item for item in success if item.metadata_write_status in ("written", "cached_written")]
+    already_correct = [item for item in success if item.metadata_write_status in ("already_correct", "cached_already_correct")]
+    cached_success = [item for item in success if getattr(item, "_cached_metadata_verified", False)]
     failure_items = [
-        item for item in output_items
-        if item.capture_dt and not date_success(item)
+        item for item in output_items if item.capture_dt and not item_date_success(item, config.target_dir)
         and (item.metadata_write_status in ("failed", "unavailable")
              or item.metadata_verify_status == "failed"
              or item.filesystem_modified_status == "failed"
-             or item.filesystem_created_status == "failed"
-             or not item.synced_ok)
+             or item.filesystem_created_status == "failed" or not item.synced_ok)
     ]
     stats.successful_changed = len(successful_changed)
     stats.already_correct = len(already_correct)
     stats.reused_verified = len(cached_success)
     stats.processing_failed = len(failure_items)
-    stats.skipped_unresolved = max(
-        0, stats.source_media - len(successful_changed) - len(already_correct) - len(failure_items)
-    )
-    by_source = Counter(str(item.date_source or "unknown") for item in successful_changed)
-    stats.successful_changed_by_source = dict(by_source)
+    stats.skipped_unresolved = max(0, len(output_items) - len(success) - len(failure_items))
+    stats.successful_changed_by_source = dict(Counter(str(item.date_source or "unknown") for item in successful_changed))
+
+    stats.additional_media = len(additional)
+    stats.additional_media_dated = sum(1 for item in additional if item_date_success(item, config.target_dir))
+    stats.additional_media_failed = sum(1 for item in additional if item.capture_dt and not item_date_success(item, config.target_dir))
+    stats.additional_media_unresolved = sum(1 for item in additional if not item.capture_dt)
+    sidecar_paths = {str(item.sidecar_path.resolve()).casefold() for item in items if item.sidecar_path}
+    archived_sidecars = {str(item.sidecar_path.resolve()).casefold() for item in items
+                         if item.sidecar_path and item.sidecar_archived}
+    stats.json_associated = len(sidecar_paths)
+    stats.json_archived_total = len(archived_sidecars)
+    stats.json_unassociated = max(0, stats.jsons - stats.json_associated)
 
     audit_path = write_unified_audit(config, records, items, label, accounts=accounts)
-    pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
-    inventory_pct = (stats.csv_inventory_correct / stats.csv_inventory_expected * 100) if stats.csv_inventory_expected else 0.0
+    expected_pct = stats.csv_correct / stats.csv_expected_dated * 100 if stats.csv_expected_dated else 0.0
+    inventory_pct = stats.csv_matched / stats.csv_inventory_expected * 100 if stats.csv_inventory_expected else 0.0
+    successful_pct = stats.dated_output / stats.output_media * 100 if stats.output_media else 0.0
     is_preview = "PREVIEW" in label.upper()
-    preview_matches = sum(
-        1 for row in accounts
-        if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
-        and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) <= 2.0
-    )
-    preview_unresolved = sum(
-        1 for row in accounts
-        if row.status == "present" and row.record.taken_dt and row.item and not row.item.capture_dt
-    )
-    preview_mismatches = sum(
-        1 for row in accounts
-        if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
-        and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) > 2.0
-    )
     summary_path = config.report_dir / SUMMARY_FILE_NAME
     lines = [
         f"{APP} {VER} — {label}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Target: {config.target_dir}",
+        f"Target: {config.target_dir}", "",
+        "GOOGLE PHOTOS INVENTORY",
+        f"Unique Google Photos media records: {stats.csv_inventory_expected:,}",
+        f"Expected records matched to output: {stats.csv_matched:,} / {stats.csv_inventory_expected:,} ({inventory_pct:.2f}%)",
+        f"Expected records missing: {stats.csv_missing:,}",
+        f"Expected records ambiguous: {stats.csv_ambiguous:,}",
+        f"One-to-one Google Photos reconciliation: {'PASS' if stats.csv_matched == stats.csv_inventory_expected else 'INCOMPLETE'}",
+        "",
+        "TAKEOUT MEDIA INVENTORY",
+        f"Media output files: {stats.output_media:,}",
+        f"Minimum-count check: {'PASS' if stats.output_media >= stats.csv_inventory_expected else 'FAIL'}",
+        f"Additional/unmatched media files: {stats.additional_media:,}",
+        "All additional/unmatched media remain in date processing and Android transfer inventories.",
+        f"JSON sidecars inventoried: {stats.jsons:,}",
+        f"JSON sidecars associated with media: {stats.json_associated:,}",
+        f"JSON sidecars archived in json/: {stats.json_archived_total:,}",
+        f"JSON sidecars not associated with discovered media: {stats.json_unassociated:,}",
         "",
     ]
     if is_preview:
+        matches = sum(1 for row in accounts if expected_success(row))
+        unresolved = sum(1 for row in accounts if row.status == "present" and row.record.taken_dt and row.item and not row.item.capture_dt)
+        mismatches = sum(1 for row in accounts if row.status == "present" and row.record.taken_dt and row.item and row.item.capture_dt
+                         and abs((row.item.capture_dt - row.record.taken_dt).total_seconds()) > 2.0)
         lines.extend([
-            "GOOGLE PHOTOS INVENTORY COVERAGE",
-            f"Media inventory accounted for: {stats.csv_inventory_correct:,} / {stats.csv_inventory_expected:,} ({inventory_pct:.2f}%)",
-            f"Unaccounted inventory items: {stats.csv_inventory_discrepancy:,}",
-            f"Rows matched to output: {stats.csv_matched:,}",
-            f"Rows missing from output: {stats.csv_missing:,}",
-            f"Ambiguous rows: {stats.csv_ambiguous:,}",
-            "",
             "DATE RESOLUTION PREVIEW — NOT YET APPLIED",
-            f"Expected files with a valid CSV date: {stats.csv_expected_dated:,}",
-            f"Resolved dates matching metadata.csv: {preview_matches:,}",
-            f"Resolved dates differing from metadata.csv: {preview_mismatches:,}",
-            f"Dates not resolved yet: {preview_unresolved:,}",
-            f"Rows without a CSV date (excluded from date benchmark): {stats.csv_without_reference_date:,}",
+            f"Expected CSV records with valid dates: {stats.csv_expected_dated:,}",
+            f"Expected dates currently matching: {matches:,}",
+            f"Expected dates differing: {mismatches:,}",
+            f"Expected dates not resolved: {unresolved:,}",
+            f"Additional media with dates resolved: {stats.additional_media_dated:,} / {stats.additional_media:,}",
+            f"Additional media awaiting date fallback: {stats.additional_media_unresolved:,}",
             "",
             "No embedded metadata or filesystem timestamps were changed during this preview.",
         ])
     else:
-        source_labels = (("metadata.csv", "csv"), ("filename", "fn"),
-                         ("JSON", "json"), ("embedded tags", "exif"))
-        source_line = " | ".join(
-            f"{label}: {stats.successful_changed_by_source.get(key, 0):,}"
-            for label, key in source_labels
-        )
+        sources = (("metadata.csv", "csv"), ("filename", "fn"), ("JSON", "json"), ("embedded tags", "exif"))
+        source_line = " | ".join(f"{name}: {stats.successful_changed_by_source.get(key, 0):,}" for name, key in sources)
         lines.extend([
-            "LIVE RESULTS",
-            f"Media in Takeout: {stats.source_media:,}",
-            f"Dates corrected and verified (total): {stats.successful_changed:,}",
-            f"  By source: {source_line}",
-            f"Already correct (left unchanged): {stats.already_correct:,}",
-            f"Skipped / unresolved: {stats.skipped_unresolved:,}",
+            "DATE PROCESSING RESULTS — ALL TAKEOUT MEDIA",
+            f"Dates corrected and verified: {stats.successful_changed:,}",
+            f"Already correct and verified: {stats.already_correct:,}",
+            f"Unresolved / not successfully applied: {stats.skipped_unresolved:,}",
             f"Failed date operations: {stats.processing_failed:,}",
+            f"Files with successful date processing: {stats.dated_output:,} / {stats.output_media:,} ({successful_pct:.2f}%)",
+            f"Corrected date source counts: {source_line}",
+            "",
+            "ADDITIONAL / UNMATCHED MEDIA — STILL PROCESSED",
+            f"Additional files: {stats.additional_media:,}",
+            f"Dates successfully applied: {stats.additional_media_dated:,}",
+            f"Date processing failures: {stats.additional_media_failed:,}",
+            f"Dates unresolved: {stats.additional_media_unresolved:,}",
         ])
     lines.extend(["", f"Detailed row-level audit: {audit_path}"])
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return summary_path
+    say(f"{INDENT}{G}Summary written: {summary_path}{R}")
+    return audit_path
 
 
 def discover_archives(target_dir: Path) -> list[Path]:
@@ -5971,8 +5558,12 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
                 msg(f"Missing ZIP part number(s) in {group['group']}: {missing}", "warning")
     msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
     records, metadata_files = load_metadata_records(config)
-    archived_records, archive_csv_count = ([], 0)
-    records.extend(archived_records)
+    if config.album_filter:
+        selected = [record for record in records
+                    if _album_key(record.album) == _album_key(config.album_filter)]
+        if selected:
+            records = selected
+    archive_csv_count = 0
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     csv_map, csv_dated_rows = index_metadata_records(records)
     ctx.state.update({
@@ -5987,6 +5578,7 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
     stats.metadata_csv_in_archives = archive_csv_count
     stats.metadata_csv_duplicate_copies = duplicate_csv_copies
     stats.metadata_rows = len(records)
+    stats.metadata_unique_records = metadata_unique_count(records)
     stats.metadata_dated_rows = csv_dated_rows
 
 
@@ -6001,7 +5593,8 @@ def _worklist_fingerprint(manifest_rows: list[ManifestEntry], metadata_files: li
         except OSError:
             metadata.append((str(path), -1, "missing"))
     payload = {"manifest": manifest_digest, "metadata": metadata,
-               "album_filter": (album_filter or "").strip().casefold()}
+               "album_filter": (album_filter or "").strip().casefold(),
+               "logic_version": WORKLIST_LOGIC_VERSION}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -6134,7 +5727,7 @@ def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
                 manifest_rows, state["csv_map"], album_filter=config.album_filter,
                 state_store=store, fingerprint=worklist_key, batch_size=250,
             )
-    stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
+    stats.source_media = len(list_rows)
     stats.jsons = sum(1 for row in manifest_rows if row.is_json)
     stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
     stats.from_fn = sum(1 for row in list_rows if row.date_source == "fn")
@@ -6170,14 +5763,12 @@ def _block_validate_full_plan(ctx: PipelineContext) -> None:
         "list_rows": plan.list_rows,
     })
     ctx.stats.zips = len(plan.archives)
-    ctx.stats.source_media = sum(
-        1 for row in plan.manifest_entries
-        if not row.is_json and (row.ext or "").casefold() in MEDIA_EXTS
-    )
+    ctx.stats.source_media = len(plan.list_rows)
     ctx.stats.jsons = sum(1 for row in plan.manifest_entries if row.is_json)
     ctx.stats.metadata_csv_files = plan.metadata_csv_files
     ctx.stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
     ctx.stats.metadata_rows = len(plan.metadata_records)
+    ctx.stats.metadata_unique_records = metadata_unique_count(plan.metadata_records)
     _, ctx.stats.metadata_dated_rows = index_metadata_records(plan.metadata_records)
     groups = group_takeout_archives(plan.archives)
     ctx.stats.takeout_groups = len(groups)
@@ -6202,7 +5793,8 @@ def _block_discover_media(ctx: PipelineContext) -> None:
     items, json_count = discover_media(config, scan_roots)
     msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
     state.update({"scan_roots": scan_roots, "items": items, "json_count": json_count})
-    stats.jsons = json_count
+    if not stats.jsons:
+        stats.jsons = json_count
     root_path = str(config.target_dir.resolve()).casefold()
     stats.root_media = sum(1 for it in items if it.path and str(it.path.parent.resolve()).casefold() == root_path)
     stats.nested_media = len(items) - stats.root_media
@@ -6283,6 +5875,13 @@ def _block_organize_media(ctx: PipelineContext) -> None:
         stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
     state["json_index"] = JSONIndex(config.target_dir, state["scan_roots"])
     state["active_items"] = [it for it in items if it.path and it.flattened_ok]
+    expected = metadata_unique_count(state.get("metadata_records", []))
+    if len(state["active_items"]) < expected:
+        raise RuntimeError(
+            f"Only {len(state['active_items']):,} media files reached final album folders, "
+            f"below the {expected:,} unique Google Photos records. Processing stopped "
+            "before date correction so the incomplete output is not reported as complete."
+        )
     if not all_organized:
         _record_item_operation(items, "organize", lambda item: "complete" if item.path and item.flattened_ok else "needs_attention")
 
@@ -6292,8 +5891,7 @@ def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     msg("Reading the separately downloaded metadata.csv from the target folder", "stage")
     records, metadata_files = load_metadata_records(config)
     archives = discover_archives(config.target_dir)
-    archived_records, archive_csv_count = ([], 0)
-    records.extend(archived_records)
+    archive_csv_count = 0
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     # Date-repair uses the complete separately downloaded metadata.csv inventory.
     # Media selection is applied independently, avoiding stale Android-only state.
@@ -6302,11 +5900,15 @@ def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     items, json_count = discover_media(config, [config.target_dir])
     if not items:
         raise RuntimeError("No existing media files were found in the selected target folder.")
+    json_index = JSONIndex(config.target_dir, [config.target_dir])
+    json_paths = {str(path.resolve()).casefold() for paths in json_index.by_dir.values() for path in paths}
+    json_paths.update(str(path.resolve()).casefold() for paths in json_index._global_json_lookup[0].values() for path in paths)
+    ctx.stats.jsons = len(json_paths)
     state.update({
         "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
         "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
         "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
-        "json_count": json_count, "json_index": JSONIndex(config.target_dir, [config.target_dir]),
+        "json_count": len(json_paths), "json_index": json_index,
     })
 
 
@@ -6332,7 +5934,7 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
     csv_map = state.get("csv_map", {})
     for item in items:
         dt, source, match_kind, match_warning, sidecar = None, DateSource.UNKNOWN, "", "", None
-        dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, item.name, item.size, item.album)
+        dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, *_item_csv_identity(item), item.album)
         if dt_csv:
             dt, source = dt_csv, DateSource.CSV
         elif (dt_fn := extract_filename_date(item.name)) is not None:
@@ -6430,6 +6032,9 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
                 # can count this cached date without invoking ExifTool.
                 state.setdefault("cached_embedded_dates", {})[item.norm_path] = current_date
             cached_count += 1
+        elif state.get("android_cutoff_only") and current_date is not None:
+            # A date cutoff needs no EXIF read when a trusted external source resolved it.
+            item.capture_dt, item.date_source = current_date, current_source
         else:
             items_to_read.append(item)
 
@@ -6473,13 +6078,16 @@ def _block_read_embedded_dates(ctx: PipelineContext) -> None:
     embedded_dates.update(state.get("cached_embedded_dates", {}))
     state["embedded_dates"] = embedded_dates
     state["embedded_date_fields"] = date_fields
+    read_keys = {item.norm_path for item in items_to_read}
     read_errors = getattr(exiftool, "last_read_errors", {}) if exiftool else {}
     for item in items:
         item._embedded_date_before = embedded_dates.get(item.norm_path)
-        if item not in items_to_read:
+        if item.norm_path in read_keys:
+            item._embedded_date_fields_before = date_fields.get(item.norm_path, {})
+        elif getattr(item, "_cached_metadata_verified", False):
             item._embedded_date_fields_before = {"CACHE:Verified": [item.capture_dt]} if item.capture_dt else {}
         else:
-            item._embedded_date_fields_before = date_fields.get(item.norm_path, {})
+            item._embedded_date_fields_before = {}
         if item.norm_path in read_errors:
             item.error_detail = " | ".join(part for part in (item.error_detail, "Embedded date read warning: " + read_errors[item.norm_path]) if part)
 
@@ -6561,14 +6169,13 @@ def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
 
 def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
     config, stats, state = ctx.config, ctx.stats, ctx.state
-    moved = archive_json_sidecars(
-        state.get("resolved_items", []), state.get("failed_paths", set()),
-        state["json_index"], config.target_dir, config.move_json,
-    )
+    items = state.get("active_items", state.get("items", []))
+    moved = archive_json_sidecars(items, state["json_index"], config.target_dir, config.move_json)
     state["json_moved"] = moved
     stats.cleaned_jsons = moved
-    _record_item_operation(state.get("resolved_items", []), "json_sidecar_archive",
-                           lambda item: "archived" if item.sidecar_archived else "not_applicable_or_retained")
+    _record_item_operation(items, "json_sidecar_archive",
+                           lambda item: "archived" if item.sidecar_archived else
+                           "archive_failed" if item.error_code == ERR_JSON_ARCHIVE else "not_found")
 
 
 def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
@@ -6951,7 +6558,7 @@ def _transfer_one_android_file(plan: AndroidTransferPlan, record: AndroidTransfe
 
 
 def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
-    """Persist Android transfer outcomes in the same two standard GTMO report files."""
+    """Persist transfer results for all selected media, including unmatched extras."""
     source_dir = plan.repair_plan.json_index.target_dir
     config = Config(target_dir=source_dir)
     audit_path = write_unified_audit(
@@ -6959,104 +6566,102 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
         "ANDROID TRANSFER", accounts=plan.accounts, android_records=plan.records,
     )
     eligible = [record for record in plan.records if record.selection_status == "eligible"]
-    excluded_date = sum(1 for record in plan.records if record.selection_status == "excluded_after_cutoff")
-    excluded_unknown = sum(1 for record in plan.records if record.selection_status == "excluded_unknown_date")
-    pushed = sum(1 for record in eligible if record.transfer_status == "pushed")
-    already = sum(1 for record in eligible if record.transfer_status == "already_present")
-    integrity_ok = sum(1 for record in eligible if record.integrity_status == "verified")
-    timestamp_ok = sum(1 for record in eligible if record.timestamp_status == "verified")
-    deleted = sum(1 for record in eligible if record.source_delete_status == "deleted_after_verification")
-    retained = sum(1 for record in eligible if record.source_delete_status != "deleted_after_verification")
-    failed = sum(1 for record in eligible if record.error or record.transfer_status in ("failed", "destination_collision"))
-    unknown_dates = sum(1 for record in plan.records if not record.item.capture_dt)
+    excluded_date = sum(record.selection_status == "excluded_after_cutoff" for record in plan.records)
+    excluded_unknown = sum(record.selection_status == "excluded_unknown_date" for record in plan.records)
+    pushed = sum(record.transfer_status == "pushed" for record in eligible)
+    already = sum(record.transfer_status == "already_present" for record in eligible)
+    integrity_ok = sum(record.integrity_status == "verified" for record in eligible)
+    timestamp_ok = sum(record.timestamp_status == "verified" for record in eligible)
+    deleted = sum(record.source_delete_status == "deleted_after_verification" for record in eligible)
+    retained = sum(record.source_delete_status != "deleted_after_verification" for record in eligible)
+    failed = sum(bool(record.error) or record.transfer_status in ("failed", "destination_collision") for record in eligible)
+    lookup_performed = plan.cutoff_date is not None
+    unknown_dates = sum(not record.item.capture_dt for record in plan.records) if lookup_performed else 0
     summary_path = source_dir / SUMMARY_FILE_NAME
     cutoff_text = plan.cutoff_date.isoformat() if plan.cutoff_date else "No date limit"
     lines = [
         f"{APP} {VER} — ANDROID TRANSFER {mode}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Source root: {source_dir}",
-        "Selected album folders: " + (", ".join(path.name for path in plan.repair_plan.media_roots) or str(source_dir)),
-        f"ADB: {plan.adb_path}",
-        f"Android device: {plan.device_serial}",
-        f"Android destination: {plan.destination}",
-        f"Transfer files dated before: {cutoff_text}",
+        "Selected album folders:", *(f"  {path}" for path in plan.repair_plan.media_roots),
+        f"Google Photos expected records: {len(plan.accounts):,}",
+        f"All discovered media files: {len(plan.records):,}",
+        f"Additional/unmatched media included: {getattr(plan, 'additional_count', 0):,}",
+        f"ADB: {plan.adb_path}", f"Android device: {plan.device_serial}",
+        f"Android destination: {plan.destination}", f"Transfer files dated before: {cutoff_text}",
         f"Initial batch size: {plan.initial_batch_size}",
         f"Automatic transfer loop: {'Yes' if plan.transfer_loop_enabled else 'No (manual batch continuation)'}",
-        f"Wait between batches: {plan.inter_batch_wait_seconds if plan.transfer_loop_enabled else 0} seconds",
-        "",
-        "SELECTION",
-        f"Media files scanned: {len(plan.records):,}",
+        f"Wait between batches: {plan.inter_batch_wait_seconds if plan.transfer_loop_enabled else 0} seconds", "",
+        "SELECTION", f"Media files scanned: {len(plan.records):,}",
         f"Eligible for transfer: {len(eligible):,}",
         f"Excluded because date is on/after cutoff: {excluded_date:,}",
         f"Excluded because capture date is unknown: {excluded_unknown:,}",
-        f"Files with unknown capture dates: {unknown_dates:,}",
-        "",
-        "TRANSFER RESULTS",
-        f"Files pushed: {pushed:,}",
+        f"Capture-date lookup: {'performed for cutoff filtering' if lookup_performed else 'skipped (no date cutoff)'}",
+        f"Files with unknown capture dates: {unknown_dates:,}" if lookup_performed else "Capture dates were not scanned because no cutoff was requested.",
+        "", "TRANSFER RESULTS", f"Files pushed: {pushed:,}",
         f"Identical files already present and verified: {already:,}",
-        f"Content integrity verified: {integrity_ok:,}",
-        f"Android timestamps verified: {timestamp_ok:,}",
+        f"Content integrity verified: {integrity_ok:,}", f"Android timestamps verified: {timestamp_ok:,}",
         f"Local source files deleted after verification: {deleted:,}",
-        f"Local source files retained: {retained:,}",
-        f"Transfer failures/collisions: {failed:,}",
-        f"Batches completed: {plan.batches_completed:,}",
-        f"Run state: {plan.stopped_reason or mode}",
-        "",
+        f"Local source files retained: {retained:,}", f"Transfer failures/collisions: {failed:,}",
+        f"Batches completed: {plan.batches_completed:,}", f"Run state: {plan.stopped_reason or mode}", "",
         f"Detailed row-level audit: {audit_path}",
+        "Every selected media file, including additional/unmatched media, is included in the transfer plan.",
         "Media scan requests are best-effort; Android may index shared-storage media asynchronously.",
     ]
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return audit_path, summary_path
 
 
 def _block_android_load_inventory(ctx: PipelineContext) -> None:
-    """Load source media and allow the selected GTMO target to supply its metadata.csv."""
-    config, state = ctx.config, ctx.state
-    metadata_root: Path = state.get("android_metadata_root", config.target_dir)
-    source_roots: list[Path] = state.get("android_source_roots") or [config.target_dir]
-    source_roots = list(dict.fromkeys(path.resolve() for path in source_roots))
+    """Load all selected album media; Google Photos records are a benchmark, not a filter."""
+    config, state, stats = ctx.config, ctx.state, ctx.stats
+    metadata_root = state.get("android_metadata_root", config.target_dir)
+    source_roots = list(dict.fromkeys(path.resolve() for path in (state.get("android_source_roots") or [config.target_dir])))
     msg("Loading Android source and Google Photos metadata inventory", "stage")
-    extra_roots = [metadata_root] if metadata_root.resolve() != config.target_dir.resolve() else None
-    records, metadata_files = load_metadata_records(config, extra_roots=extra_roots)
-    archive_roots = [config.target_dir]
+    records, metadata_files = load_metadata_records(config)
+    archives = discover_archives(config.target_dir)
+    records, duplicate_copies = deduplicate_identical_metadata_inventories(records)
+    normalize_album = _album_key
     if metadata_root.resolve() != config.target_dir.resolve():
-        archive_roots.append(metadata_root)
-    archives, seen_archives = [], set()
-    for root in archive_roots:
-        for archive in discover_archives(root):
-            key = str(archive.resolve()).casefold()
-            if key not in seen_archives:
-                seen_archives.add(key)
-                archives.append(archive)
-    archived_records, archive_csv_count = ([], 0)
-    records.extend(archived_records)
-    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
-    norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
-    if metadata_root.resolve() != config.target_dir.resolve():
-        source_album = norm_album(config.target_dir.name)
-        album_records = [record for record in records if norm_album(record.album) == source_album]
-        if album_records:
-            records = album_records
+        album = normalize_album(config.target_dir.name)
+        subset = [record for record in records if normalize_album(record.album) == album]
+        if subset:
+            records = subset
     elif not state.get("android_all_albums", True):
-        selected_albums = {norm_album(path.name) for path in source_roots}
-        album_records = [record for record in records if norm_album(record.album) in selected_albums]
-        if album_records:
-            records = album_records
-    csv_map, dated_rows = index_metadata_records(records)
+        selected = {normalize_album(path.name) for path in source_roots}
+        subset = [record for record in records if normalize_album(record.album) in selected]
+        if subset:
+            records = subset
     if not source_roots or any(not path.is_dir() for path in source_roots):
         raise RuntimeError("One or more selected Android album folders no longer exist.")
-    msg(f"Discovering media in {len(source_roots):,} selected album folder(s)", "stage")
+    msg("Discovering every media file in the selected folder(s), including files absent from metadata.csv", "stage")
     items, json_count = discover_media(config, source_roots)
     if not items:
         raise RuntimeError("No supported media files were found in the selected Android album folder(s).")
+    accounts = account_metadata_rows(records, items, config.target_dir)
+    matched_paths = {row.item.norm_orig_path for row in accounts if row.item and row.status == "present"}
+    additional = sum(1 for item in items if is_final_output_file(item, config.target_dir) and item.norm_orig_path not in matched_paths)
+    stats.metadata_rows = len(records)
+    stats.metadata_unique_records = metadata_unique_count(records)
+    stats.metadata_dated_rows = sum(bool(record.taken_dt) for record in records)
     state.update({
         "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
-        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
-        "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
-        "json_count": json_count, "scan_roots": source_roots,
+        "archive_csv_count": 0, "duplicate_csv_copies": duplicate_copies,
+        "csv_map": index_metadata_records(records)[0], "dated_rows": stats.metadata_dated_rows,
+        "items": items, "json_count": json_count, "scan_roots": source_roots,
         "json_index": JSONIndex(config.target_dir, source_roots),
+        "android_additional_count": additional,
+        "embedded_dates": {}, "embedded_date_fields": {},
     })
+    stats.additional_media = additional
+    for folder in source_roots:
+        folder_items = [item for item in items if item.path and item.path.parent.resolve() == folder.resolve()]
+        msg(f"Source album: {folder} — {len(folder_items):,} media file(s)", "info")
+    msg(
+        f"Google Photos records: {stats.metadata_unique_records:,}; "
+        f"additional/unmatched media: {additional:,}. All {len(items):,} media files remain eligible.",
+        "success",
+    )
 
 
 def _block_android_build_plan(ctx: PipelineContext) -> None:
@@ -7090,6 +6695,7 @@ def _block_android_build_plan(ctx: PipelineContext) -> None:
         transfer_loop_enabled=state.get("android_transfer_loop", False),
         inter_batch_wait_seconds=state.get("android_inter_batch_wait", 60),
     )
+    transfer_plan.additional_count = state.get("android_additional_count", 0)
     state["android_plan"] = transfer_plan
     ctx.state["android_candidates"] = [r for r in records if r.selection_status == "eligible"]
 
@@ -7218,9 +6824,13 @@ def _block_android_write_reports(ctx: PipelineContext) -> None:
 
 
 ANDROID_PREVIEW_WORKFLOW = WorkflowRecipe(
-    "Android transfer preview",
+    "Android transfer preview with date cutoff",
     ("android_load_inventory", "read_embedded_dates", "resolve_dates", "snapshot_repair_plan",
      "android_build_plan", "android_write_preview"),
+)
+ANDROID_PREVIEW_NO_CUTOFF_WORKFLOW = WorkflowRecipe(
+    "Android transfer preview",
+    ("android_load_inventory", "snapshot_repair_plan", "android_build_plan", "android_write_preview"),
 )
 ANDROID_LIVE_WORKFLOW = WorkflowRecipe(
     "Android ADB transfer",
@@ -7343,21 +6953,19 @@ def run_android_preview(
     source_roots: Optional[list[Path]] = None, all_albums: bool = True,
     transfer_loop: bool = False, inter_batch_wait_seconds: int = 60,
 ) -> AndroidTransferPlan:
-    """Build the Android transfer preview through reusable GTMO inventory/date blocks."""
+    """Build an ADB preview; date lookup runs only when a cutoff requires it."""
     context = PipelineContext(config=config, mode="ANDROID PREVIEW")
     context.state.update({
-        "adb_path": adb_path,
-        "android_device": device_serial,
-        "android_destination": destination,
-        "android_cutoff": cutoff,
-        "android_batch_size": batch_size,
-        "android_transfer_loop": transfer_loop,
-        "android_inter_batch_wait": inter_batch_wait_seconds,
+        "adb_path": adb_path, "android_device": device_serial,
+        "android_destination": destination, "android_cutoff": cutoff,
+        "android_cutoff_only": cutoff is not None, "android_batch_size": batch_size,
+        "android_transfer_loop": transfer_loop, "android_inter_batch_wait": inter_batch_wait_seconds,
         "android_metadata_root": metadata_root or config.target_dir,
         "android_source_roots": source_roots or [config.target_dir],
         "android_all_albums": all_albums,
     })
-    _run_android_recipe(context, ANDROID_PREVIEW_WORKFLOW)
+    recipe = ANDROID_PREVIEW_WORKFLOW if cutoff else ANDROID_PREVIEW_NO_CUTOFF_WORKFLOW
+    _run_android_recipe(context, recipe)
     return context.state["android_plan"]
 
 
@@ -7380,7 +6988,7 @@ def discover_flattened_album_folders(target_root: Path) -> list[tuple[Path, int]
     Takeout archives/extraction roots and GTMO support folders are deliberately
     excluded so they cannot be mistaken for album choices.
     """
-    ignored = {"json", "gtmo_reports", "duplicates", "google photos", "bin"}
+    ignored = {"json", "duplicates", "google photos", "bin"}
     found: list[tuple[Path, int]] = []
     if not target_root.is_dir():
         return found
@@ -7739,22 +7347,6 @@ def prompt_bool(label: str, default: bool = True) -> bool:
         msg("Please answer Y or N.", "warning")
 
 
-def prompt_log(default_log: Path) -> tuple[str, Optional[Path]]:
-    """Configure the skipped-file log."""
-    shown = str(default_log).replace(str(Path.home()), "$HOME")
-    try:
-        raw = input(f"  {C}?{R} Log skipped files [(Y)All [default]; (N)No; (path)Custom] [{D}{shown}{R}]: ").strip()
-    except KeyboardInterrupt:
-        say("\nCancelled.")
-        sys.exit(0)
-    if raw.lower() in ("n", "no"):
-        return "none", None
-    if raw and raw.lower() not in ("y", "yes"):
-        custom = Path(raw).expanduser()
-        if not custom.is_absolute():
-            custom = default_log.parent / custom
-        return "custom", custom.resolve()
-    return "all", default_log
 
 
 def find_tool(candidates: list[str], env_var: str) -> Optional[Path]:
@@ -7814,8 +7406,7 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     
     # Read metadata.csv first so uncommon media extensions are recognized by the manifest.
     records, metadata_files = load_metadata_records(config)
-    archived_records, archive_csv_count = ([], 0)
-    records.extend(archived_records)
+    archive_csv_count = 0
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
     if duplicate_csv_copies:
         msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
@@ -7900,9 +7491,6 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     msg(f"Reconciliation report written to: {report_path}", "success")
 
 
-def move_legacy_reports(config: Config) -> int:
-    """Deprecated: legacy artifacts are migrated into state.db by StateStore."""
-    return 0
 
 
 def main() -> None:
@@ -7912,13 +7500,7 @@ def main() -> None:
     say(f"  {D}{SUB}{R}\n")
 
     target_dir = prompt_target(Path(__file__).resolve().parent)
-    store = get_state_store(target_dir)
-    migration = store.migrate_legacy()
-    if migration.get("imported") or migration.get("failed"):
-        if migration.get("failed") or migration.get("integrity") != "ok":
-            msg("Legacy state import was incomplete; original legacy files were retained for safety.", "warning")
-        else:
-            msg(f"Imported {migration['imported']:,} legacy state/report file(s) into state.db; removed {migration['removed']:,} redundant file(s).", "success")
+    get_state_store(target_dir)
     show_recovery_assessment(target_dir)
 
     say(f"\n  {C}{B}Choose a workflow{R}")
@@ -7967,10 +7549,14 @@ def main() -> None:
             # Preserve the previous manual batch workflow when automatic looping is declined.
             batch_size = prompt_positive_int("Files per batch", 100)
             inter_batch_wait = 0
-        exiftool_path = prompt_path(
-            "ExifTool (optional; reads embedded dates when other sources have none)",
-            find_exiftool(), tool_type="exiftool",
-        )
+        exiftool_path = None
+        if cutoff:
+            exiftool_path = prompt_path(
+                "ExifTool (optional; fallback for files with no other capture date)",
+                find_exiftool(), tool_type="exiftool",
+            )
+        else:
+            msg("No date cutoff selected; skipping embedded-date scanning for this ADB-only transfer.", "info")
         cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
         try:
             plan = run_android_preview(
@@ -8059,7 +7645,6 @@ def main() -> None:
         cfg = Config(
             target_dir=target_dir, exiftool_path=exiftool_path,
             write_video_metadata=video_meta, move_json=move_json,
-            log_mode="none",
         )
         exiftool = ExifToolImpl(exiftool_path, chunk_size=cfg.chunk_size)
         try:
@@ -8109,7 +7694,7 @@ def main() -> None:
     cfg = Config(
         target_dir=target_dir, exiftool_path=exiftool_path, sevenzip_path=sevenzip_path,
         duplicate_mode=duplicate_mode, write_video_metadata=video_meta,
-        log_mode="none", album_filter=album_filter, move_json=move_json,
+        album_filter=album_filter, move_json=move_json,
     )
 
     preview_stats = RunStats()

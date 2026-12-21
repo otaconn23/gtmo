@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.5.0
+- Introduce stable `mediaKey`/`dedupKey` identities and separate media accounting from Google Photos metadata matching.
+- Account for additional/unmatched media and associated, archived and unassociated JSON sidecars.
+
 ## 5.4.0
 - Advance the SQLite schema to version 5 while preserving existing state.
 - Split ExifTool writes using a command-length budget to avoid Windows CreateProcess limits.
