@@ -117,7 +117,11 @@ class WorkflowWorker(QObject):
             _engine.DASHBOARD = self
             _engine.PLAIN_MODE = True
             sys.stdout = capture
+            if _engine.CANCEL_REQUESTED.is_set():
+                raise WorkflowCancelled("Cancelled before component setup or workflow processing began.")
             result = self._execute()
+            if _engine.CANCEL_REQUESTED.is_set():
+                raise WorkflowCancelled("Cancelled at the next safe component or workflow boundary.")
             capture.flush()
             self.finished.emit(result)
         except WorkflowCancelled as exc:
