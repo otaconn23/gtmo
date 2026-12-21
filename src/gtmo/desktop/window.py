@@ -113,7 +113,6 @@ class WorkflowWorker(QObject):
         capture = _OutputCapture(self.log.emit)
         result = None
         try:
-            _engine.reset_cancel_request()
             _engine.DASHBOARD = self
             _engine.PLAIN_MODE = True
             sys.stdout = capture
@@ -539,6 +538,7 @@ class MainWindow(QMainWindow):
 
     def _start_worker(self, phase: str, plan=None):
         self._cancel_pending = False
+        _engine.reset_cancel_request()
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(20, 18, 20, 16)
@@ -598,9 +598,11 @@ class MainWindow(QMainWindow):
         self._thread = thread
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
+        worker.finished.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
         worker.finished.connect(thread.quit)
         worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._cleanup_worker)
         thread.start()
 
