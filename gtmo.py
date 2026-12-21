@@ -21,6 +21,8 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - Safe ZIP extraction and run-scoped staging cleanup
 - Deterministic duplicate handling
 - Reversible JSON sidecar archiving to ./json
+- Per-ZIP validated manifest caching and logical multi-part progress
+- Per-entry resumable extraction with .partial files and size/CRC verification
 - Interactive CLI with prompts (no flags required)
 """
 
@@ -72,8 +74,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.1"
-SUB = "Organizes Takeout media, normalizes capture dates, and supports controlled ADB transfer loops."
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.3"
+SUB = "Validates and resumes Takeout processing, normalizes capture dates, and supports controlled ADB transfer loops."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
@@ -1141,136 +1143,298 @@ def sync_os_timestamps(path: Path, dt: datetime) -> bool:
 
 # ----- Stage 1: Manifest -----
 
+MANIFEST_CACHE_SCHEMA = 1
+MANIFEST_CACHE_DIR_NAME = "manifest_cache"
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """Write JSON atomically so a shutdown cannot leave a half-written cache/checkpoint."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, default=str)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    finally:
+        try:
+            Path(temp_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _manifest_cache_path(config: Config, archive: Path) -> Path:
+    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:64].strip("._-") or "archive"
+    digest = hashlib.sha256(str(archive.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
+    return config.report_dir / MANIFEST_CACHE_DIR_NAME / f"{readable}_{digest}.json"
+
+
+def _zip_inventory_fingerprint(infos: list[zipfile.ZipInfo]) -> str:
+    """Fingerprint the ZIP central-directory inventory without extracting file bodies.
+
+    Content CRC values, names, sizes, timestamps and format flags are included.
+    Extraction later verifies the actual decompressed bytes against each CRC.
+    """
+    digest = hashlib.sha256()
+    for info in infos:
+        record = [
+            info.filename, info.file_size, info.compress_size, int(info.CRC),
+            list(info.date_time), int(info.compress_type), int(info.flag_bits),
+            int(info.external_attr), int(info.create_system),
+        ]
+        digest.update(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _manifest_entries_digest(entries: list[dict]) -> str:
+    normalized = [{
+        key: entry.get(key)
+        for key in ("src", "archive", "path", "name", "ext", "size", "modified", "crc", "album", "is_json")
+    } for entry in entries]
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _read_zip_manifest_cache(
+    config: Config, archive: Path, inventory_fingerprint: str,
+    member_count: int, safe_member_count: int,
+) -> Optional[list[ManifestEntry]]:
+    """Return cached rows only when the current ZIP listing and cache contents verify."""
+    cache_path = _manifest_cache_path(config, archive)
+    if not cache_path.is_file():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list):
+            return None
+        if payload.get("schema") != MANIFEST_CACHE_SCHEMA:
+            return None
+        if str(payload.get("archive_name", "")).casefold() != archive.name.casefold():
+            return None
+        if payload.get("inventory_sha256") != inventory_fingerprint:
+            return None
+        if payload.get("member_count") != member_count:
+            return None
+        if len(raw_entries) != safe_member_count:
+            return None
+        if payload.get("entries_sha256") != _manifest_entries_digest(raw_entries):
+            return None
+
+        entries: list[ManifestEntry] = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict) or raw.get("src") != "zip":
+                return None
+            if str(raw.get("archive", "")).casefold() != archive.name.casefold():
+                return None
+            relative = safe_member_path(str(raw.get("path", "")))
+            if relative is None:
+                return None
+            entries.append(ManifestEntry(
+                src="zip", archive=archive.name, path=relative.as_posix(),
+                name=str(raw.get("name", relative.name)),
+                ext=str(raw.get("ext", Path(relative.name).suffix)).casefold(),
+                size=(int(raw["size"]) if raw.get("size") is not None else None),
+                modified=(str(raw["modified"]) if raw.get("modified") is not None else None),
+                crc=(str(raw["crc"]).upper() if raw.get("crc") is not None else None),
+                album=(str(raw["album"]) if raw.get("album") else None),
+                is_json=bool(raw.get("is_json", False)),
+            ))
+        return entries
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return None
+
+
+def _write_zip_manifest_cache(
+    config: Config, archive: Path, inventory_fingerprint: str,
+    member_count: int, entries: list[ManifestEntry],
+) -> None:
+    cache_entries = [entry.__dict__ for entry in entries]
+    stat = archive.stat()
+    _atomic_write_json(_manifest_cache_path(config, archive), {
+        "schema": MANIFEST_CACHE_SCHEMA,
+        "application": APP,
+        "version": VER,
+        "archive_name": archive.name,
+        "archive_size": stat.st_size,
+        "archive_mtime_ns": stat.st_mtime_ns,
+        "inventory_sha256": inventory_fingerprint,
+        "member_count": member_count,
+        "entries_sha256": _manifest_entries_digest(cache_entries),
+        "entries": cache_entries,
+    })
+
+
+def _manifest_entry_from_zip(config: Config, archive: Path, info: zipfile.ZipInfo) -> Optional[ManifestEntry]:
+    safe = safe_member_path(info.filename)
+    if safe is None:
+        return None
+    name = safe.name
+    ext = Path(name).suffix.casefold()
+    album = detect_album(config.target_dir, config.target_dir / safe) if len(safe.parts) > 1 else None
+    modified = (
+        f"{info.date_time[0]:04d}-{info.date_time[1]:02d}-{info.date_time[2]:02d} "
+        f"{info.date_time[3]:02d}:{info.date_time[4]:02d}:{info.date_time[5]:02d}"
+    )
+    return ManifestEntry(
+        src="zip", archive=archive.name, path=safe.as_posix(), name=name,
+        ext=ext, size=info.file_size, modified=modified,
+        crc=f"{info.CRC:08X}", album=album, is_json=(ext == ".json"),
+    )
+
+
 def build_manifest(config: Config, sevenzip: Optional[SevenZip] = None) -> tuple[ManifestSummary, list[ManifestEntry]]:
-    entries = []
-    archive_stats = []
+    """Build a combined manifest, validating/reusing per-ZIP inventories where possible.
 
-    for entry in sorted(config.target_dir.iterdir(), key=lambda x: x.name.lower()):
-        if entry.is_file() and entry.suffix.lower() == ".zip":
-            used_7z = False
-            if sevenzip:
-                try:
-                    blocks = sevenzip.list_archive(entry)
-                    sizes = [int(b["Size"]) for b in blocks if b.get("Size", "").isdigit()]
-                    archive_stats.append({
-                        "archive": entry.name, "tool": "7z -slt",
-                        "archive_bytes": entry.stat().st_size,
-                        "file_count": len(blocks), "uncompressed_bytes": sum(sizes),
-                    })
-                    pb = Progress(f"Manifest {entry.name[:16]}", len(blocks))
-                    for b in blocks:
+    ZIP parts are presented as one logical Takeout progress bar. Each physical ZIP
+    remains independently cached and independently recoverable. Every run checks
+    the current central-directory listing against the saved inventory fingerprint;
+    changed/corrupt/unreadable caches are rebuilt only for the affected ZIP part.
+    Existing extracted Takeout folders are rescanned because their contents can
+    change independently of the ZIP archives.
+    """
+    entries: list[ManifestEntry] = []
+    archive_stats: list[dict] = []
+    archives = discover_archives(config.target_dir)
+    groups = group_takeout_archives(archives)
+    cache_hits = cache_rebuilds = 0
+
+    for group in groups:
+        group_archives = group["archives"]
+        group_counts: dict[str, int] = {}
+        group_infos: dict[str, list[zipfile.ZipInfo]] = {}
+        group_errors: dict[str, str] = {}
+        total_group_members = 0
+
+        # Read each central directory once to establish the single combined progress total.
+        for archive in group_archives:
+            try:
+                with zipfile.ZipFile(archive, "r") as zf:
+                    infos = [info for info in zf.infolist() if not info.is_dir()]
+                group_infos[archive.name] = infos
+                group_counts[archive.name] = len(infos)
+                total_group_members += len(infos)
+            except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                group_errors[archive.name] = str(exc)
+
+        label_name = str(group.get("group") or group_archives[0].stem)
+        pb = Progress(f"Manifest {label_name[:22]}", total_group_members)
+        try:
+            for archive in group_archives:
+                if archive.name in group_errors:
+                    raise RuntimeError(f"Cannot read Takeout ZIP {archive.name}: {group_errors[archive.name]}")
+                infos = group_infos[archive.name]
+                fingerprint = _zip_inventory_fingerprint(infos)
+                safe_count = sum(1 for info in infos if safe_member_path(info.filename) is not None)
+                cached = _read_zip_manifest_cache(
+                    config, archive, fingerprint, len(infos), safe_count
+                )
+                if cached is not None:
+                    entries.extend(cached)
+                    pb.step(len(infos))
+                    cache_hits += 1
+                    tool_label = "zipfile inventory (validated cache reused)"
+                    sizes = [info.file_size for info in infos]
+                else:
+                    rebuilt: list[ManifestEntry] = []
+                    for info in infos:
                         pb.step()
-                        safe = safe_member_path(b["Path"])
-                        if safe is None:
-                            continue
-                        nm = safe.as_posix()
-                        ps = list(safe.parts)
-                        fn = ps[-1] if ps else nm
-                        ext = Path(fn).suffix.lower()
-                        sz = int(b["Size"]) if b.get("Size", "").isdigit() else None
-                        album = detect_album(config.target_dir, config.target_dir / Path(*ps)) if len(ps) > 1 else None
-                        entries.append(ManifestEntry(
-                            src="zip", archive=entry.name, path=nm, name=fn, ext=ext,
-                            size=sz, modified=b.get("Modified"), crc=b.get("CRC"),
-                            album=album, is_json=(ext == ".json"),
-                        ))
-                    pb.done()
-                    used_7z = True
-                except Exception as e:
-                    msg(f"7-Zip manifest fallback for {entry.name}: {e}", "warning")
+                        manifest_entry = _manifest_entry_from_zip(config, archive, info)
+                        if manifest_entry is not None:
+                            rebuilt.append(manifest_entry)
+                    _write_zip_manifest_cache(config, archive, fingerprint, len(infos), rebuilt)
+                    entries.extend(rebuilt)
+                    cache_rebuilds += 1
+                    tool_label = "zipfile inventory (cache built/rebuilt)"
+                    sizes = [info.file_size for info in infos]
 
-            if not used_7z:
-                try:
-                    with zipfile.ZipFile(entry, "r") as zf:
-                        infos = [inf for inf in zf.infolist() if not inf.is_dir()]
-                        archive_stats.append({
-                            "archive": entry.name, "tool": "zipfile",
-                            "archive_bytes": entry.stat().st_size,
-                            "file_count": len(infos), "uncompressed_bytes": sum(inf.file_size for inf in infos),
-                        })
-                        pb = Progress(f"Manifest {entry.name[:16]}", len(infos))
-                        for inf in infos:
-                            pb.step()
-                            safe = safe_member_path(inf.filename)
-                            if safe is None:
-                                continue
-                            nm = safe.as_posix()
-                            ps = list(safe.parts)
-                            fn = ps[-1] if ps else nm
-                            ext = Path(fn).suffix.lower()
-                            album = detect_album(config.target_dir, config.target_dir / Path(*ps)) if len(ps) > 1 else None
-                            entries.append(ManifestEntry(
-                                src="zip", archive=entry.name, path=nm, name=fn, ext=ext,
-                                size=inf.file_size,
-                                modified=f"{inf.date_time[0]:04d}-{inf.date_time[1]:02d}-{inf.date_time[2]:02d} "
-                                         f"{inf.date_time[3]:02d}:{inf.date_time[4]:02d}:{inf.date_time[5]:02d}",
-                                crc=f"{inf.CRC:08X}", album=album, is_json=(ext == ".json"),
-                            ))
-                        pb.done()
-                except Exception as e:
-                    archive_stats.append({"archive": entry.name, "error": str(e)})
+                stat = archive.stat()
+                archive_stats.append({
+                    "archive": archive.name,
+                    "tool": tool_label,
+                    "archive_bytes": stat.st_size,
+                    "file_count": len(infos),
+                    "uncompressed_bytes": sum(sizes),
+                    "inventory_sha256": fingerprint,
+                })
+        finally:
+            pb.done()
 
-        elif entry.is_dir():
-            low = entry.name.lower()
-            if not low.startswith("_stage_") and (low == "takeout" or low.startswith("takeout-")):
-                folder_files = [(dp, fn) for dp, _, fs in walk(entry) for fn in fs]
-                pb = Progress(f"Manifest {entry.name[:16]}", len(folder_files))
-                for dp, fn in folder_files:
-                    pb.step()
-                    fp = dp / fn
-                    rel = fp.relative_to(config.target_dir).as_posix()
-                    ext = Path(fn).suffix.lower()
-                    st = fp.stat()
-                    mod_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                    album = detect_album(config.target_dir, fp)
-                    entries.append(ManifestEntry(
-                        src="folder", archive=entry.name, path=rel, name=fn, ext=ext,
-                        size=st.st_size, modified=mod_str, crc=None,
-                        album=album, is_json=(ext == ".json"),
-                    ))
-                pb.done()
+        if len(group_archives) > 1:
+            msg(
+                f"Takeout {label_name}: validated {len(group_archives)} ZIP parts under one manifest progress bar.",
+                "success",
+            )
 
-    ext_c = Counter(e.ext or "<none>" for e in entries)
-    alb_m = Counter(e.album or "<ROOT>" for e in entries if e.ext.casefold() in MEDIA_EXTS)
-    alb_j = Counter(e.album or "<ROOT>" for e in entries if e.is_json)
+    # Existing extracted Takeout folders are never blindly trusted or cached.
+    # Their current contents are inventoried afresh because they may be changing.
+    for folder in sorted(config.target_dir.iterdir(), key=lambda path: path.name.casefold()):
+        low = folder.name.casefold()
+        if not (folder.is_dir() and not low.startswith("_stage_")
+                and (low == "takeout" or low.startswith("takeout-"))):
+            continue
+        folder_files = [(base, filename) for base, _, names in walk(folder) for filename in names]
+        pb = Progress(f"Manifest folder {folder.name[:18]}", len(folder_files))
+        for base, filename in folder_files:
+            pb.step()
+            file_path = base / filename
+            try:
+                relative = file_path.relative_to(config.target_dir).as_posix()
+                ext = Path(filename).suffix.casefold()
+                stat = file_path.stat()
+            except OSError as exc:
+                msg(f"Manifest folder scan warning ({file_path}): {exc}", "warning")
+                continue
+            modified = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            album = detect_album(config.target_dir, file_path)
+            entries.append(ManifestEntry(
+                src="folder", archive=folder.name, path=relative, name=filename,
+                ext=ext, size=stat.st_size, modified=modified, crc=None,
+                album=album, is_json=(ext == ".json"),
+            ))
+        pb.done()
+
+    ext_c = Counter(entry.ext or "<none>" for entry in entries)
+    alb_m = Counter(entry.album or "<ROOT>" for entry in entries if entry.ext.casefold() in MEDIA_EXTS)
+    alb_j = Counter(entry.album or "<ROOT>" for entry in entries if entry.is_json)
     j_pat = Counter()
     cols = defaultdict(list)
     j_ex, m_ex = [], []
-
-    for e in entries:
-        cols[e.name.lower()].append({"path": e.path, "size": e.size, "album": e.album})
-        if e.is_json:
+    for entry in entries:
+        cols[entry.name.lower()].append({"path": entry.path, "size": entry.size, "album": entry.album})
+        if entry.is_json:
             if len(j_ex) < 40:
-                j_ex.append(e.path)
-            low = e.name.lower()
-            if ".supplemental-metadata" in low:
-                j_pat[low[low.index(".supplemental-metadata"):]] += 1
-            elif low.endswith(".json"):
-                parts = e.name.split(".")
+                j_ex.append(entry.path)
+            lower = entry.name.lower()
+            if ".supplemental-metadata" in lower:
+                j_pat[lower[lower.index(".supplemental-metadata"):]] += 1
+            elif lower.endswith(".json"):
+                parts = entry.name.split(".")
                 j_pat[("." + ".".join(parts[-2:]) if len(parts) >= 3 else ".json").lower()] += 1
-        elif e.ext.casefold() in MEDIA_EXTS:
-            if len(m_ex) < 40:
-                m_ex.append(e.path)
+        elif entry.ext.casefold() in MEDIA_EXTS and len(m_ex) < 40:
+            m_ex.append(entry.path)
 
-    rep_f = {k: v for k, v in cols.items() if len(v) > 1}
-
+    repeated = {key: value for key, value in cols.items() if len(value) > 1}
     summary = ManifestSummary(
-        target_dir=config.target_dir.resolve(),
-        archives=archive_stats,
+        target_dir=config.target_dir.resolve(), archives=archive_stats,
         total_entries=len(entries),
-        total_media=sum(1 for e in entries if e.ext.casefold() in MEDIA_EXTS),
-        total_json=sum(1 for e in entries if e.is_json),
-        extensions=dict(ext_c.most_common()),
-        json_patterns=dict(j_pat.most_common()),
-        albums_media=dict(alb_m.most_common()),
-        albums_json=dict(alb_j.most_common()),
-        repeated_filename_count=len(rep_f),
-        sample_repeated_filenames=dict(sorted(rep_f.items(), key=lambda kv: len(kv[1]), reverse=True)[:15]),
-        sample_json_paths=j_ex,
-        sample_media_paths=m_ex,
+        total_media=sum(1 for entry in entries if entry.ext.casefold() in MEDIA_EXTS),
+        total_json=sum(1 for entry in entries if entry.is_json),
+        extensions=dict(ext_c.most_common()), json_patterns=dict(j_pat.most_common()),
+        albums_media=dict(alb_m.most_common()), albums_json=dict(alb_j.most_common()),
+        repeated_filename_count=len(repeated),
+        sample_repeated_filenames=dict(sorted(repeated.items(), key=lambda pair: len(pair[1]), reverse=True)[:15]),
+        sample_json_paths=j_ex, sample_media_paths=m_ex,
     )
+    if archives:
+        msg(
+            f"Manifest inventory check: {cache_hits:,} ZIP part(s) reused, "
+            f"{cache_rebuilds:,} rebuilt; {len(groups):,} logical Takeout export(s).",
+            "success",
+        )
     return summary, entries
-
 
 def write_manifest_files(config: Config, summary: ManifestSummary, entries: list[ManifestEntry]) -> None:
     config.report_dir.mkdir(parents=True, exist_ok=True)
@@ -1856,6 +2020,8 @@ def inspect_target_structure(target_dir: Path) -> dict:
         "metadata_files": sorted(set(metadata_files)), "archived_json": archived_json,
         "report_dir_exists": report_dir.is_dir(), "audit_exists": (report_dir / "GTMO_Audit.csv").is_file(),
         "summary_exists": (report_dir / "GTMO_Summary.txt").is_file(),
+        "manifest_cache_count": sum(1 for p in (report_dir / MANIFEST_CACHE_DIR_NAME).glob("*.json") if p.is_file())
+            if (report_dir / MANIFEST_CACHE_DIR_NAME).is_dir() else 0,
         "checkpoint": checkpoint,
     }
 
@@ -1881,6 +2047,7 @@ def show_recovery_assessment(target_dir: Path) -> None:
     say(f"    Staging folders: {stage_count:,}")
     say(f"    Flattened album folders: {len(state['albums']):,} ({album_count:,} direct media files)")
     say(f"    metadata.csv files detected: {len(state['metadata_files']):,}")
+    say(f"    Cached ZIP inventories: {state.get('manifest_cache_count', 0):,}")
     say(f"    Archived JSON sidecars: {state['archived_json']:,}")
     say(f"    Previous audit/summary: {'yes' if state['audit_exists'] and state['summary_exists'] else 'not both present'}")
     checkpoint = state.get("checkpoint") or {}
@@ -2682,6 +2849,18 @@ def sync_filesystem_timestamps(items: list[MediaItem]) -> tuple[int, int]:
             item.synced_ok = False
             item.filesystem_error = "Media file is missing at timestamp synchronization."
             mark_item_error(item, ERR_FILESYSTEM_MODIFIED, item.filesystem_error)
+            continue
+
+        created_aligned, modified_aligned = filesystem_date_alignment(item)
+        # Validate the real filesystem values first. Leave already-correct timestamps untouched.
+        if modified_aligned is True and (created_aligned is True or os.name != "nt"):
+            item.filesystem_modified_status = "synced"
+            item.filesystem_created_status = "synced" if os.name == "nt" else "not_applicable"
+            item.filesystem_error = ""
+            item._filesystem_created_after, item._filesystem_modified_after = filesystem_date_snapshot(item.path)
+            item.synced_ok = True
+            modified_synced += 1
+            fully_synced += 1
             continue
 
         modified, created, detail = sync_os_timestamps_detailed(item.path, item.capture_dt)
@@ -3614,7 +3793,7 @@ def write_metadata_accounting(
 
 
 def discover_archives(target_dir: Path) -> list[Path]:
-    """Find Takeout ZIP exports. Existing extracted folders are scanned separately."""
+    """Find Takeout ZIP parts. Numbered volumes are grouped for inventory/progress, not concatenated."""
     return sorted(
         (p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() == ".zip"),
         key=lambda p: p.name.lower(),

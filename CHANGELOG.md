@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.2.3
+- Cache validated ZIP manifests using archive fingerprints and entry digests to reuse unchanged inventories.
+
 ## 5.2.1
 - Add an optional pause before exit so users can review final results and messages.
 
