@@ -1,9 +1,13 @@
 # Changelog
 
+## 2.14.0
+- Integrate archive manifests, metadata matching, album-aware media organization and date correction into GTMO.
+- Add JSON/CSV/text manifests, an attention-first work list, CSV verification and manifest-only mode.
+- Normalize the source release label `v2.14` to SemVer `2.14.0`.
+
 ## 0.4.0
 - Add Google Photos Takeout CSV matching and `takenAt` timezone-offset date resolution.
 - Add album-aware flattening, selectable duplicate handling, a rename ledger and CSV verification.
-- Consolidate the early Python workflow and expose a single application version.
 
 ## 0.3.0
 - Replace the PowerShell entrypoints with the first Python processing implementation.
