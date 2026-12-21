@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.6.3
+- Refine progress-state handling across the Android transfer workflow.
+
 ## 5.6.2
 - Preflight Android destinations in 20-file ADB batches, collecting remote existence, size and hash information without one inspection round-trip per file.
 - Reuse the batch results when deciding which files need transfer.

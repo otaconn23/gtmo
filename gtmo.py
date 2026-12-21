@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.2"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.3"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -212,11 +212,6 @@ class LiveDashboard:
     def message(self, text: str, kind: str) -> None:
         if kind == "stage":
             self.stage = text
-            self.label = text
-            self.current = 0
-            self.total = 0
-            if self.rich_ok:
-                self.progress.update(self.task_id, description=text, total=1, completed=0)
             if " RUN — " in text:
                 self.path = text.split(" RUN — ", 1)[1]
         if kind in ("success", "warning", "error"):
