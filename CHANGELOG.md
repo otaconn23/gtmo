@@ -1,4 +1,6 @@
-# Changelog
+## 3.0.0
+- Rebuild the v2.14 application around typed models, tool protocols and focused pipeline stages.
+- Add parallel hashing/date work, batched EXIF operations and structured error reporting.
 
 ## 2.14.0
 - Integrate archive manifests, metadata matching, album-aware media organization and date correction into GTMO.
