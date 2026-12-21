@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.10
+- Show the transfer, verification and inter-batch delay phases in the same live progress area.
+- Use phase-specific progress and countdown information without displaying a transfer filename during verification.
+
 ## 5.6.9
 - Include the batch number and verified/removal counts in the single-line batch completion update.
 

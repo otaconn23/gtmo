@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.9"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.10"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -214,9 +214,13 @@ class LiveDashboard:
     def message(self, text: str, kind: str) -> None:
         if kind == "stage":
             self.stage = text
-            match = re.search(r"Starting Android batch\\s+(\\d+)", text, re.IGNORECASE)
+            match = re.search(r"Starting Android batch\s+(\d+)", text, re.IGNORECASE)
             if match:
                 self.batch_number = int(match.group(1))
+                # Keep the processing-stage panel focused on the current batch
+                # cycle; replace the previous batch's phase lines on rollover.
+                self.completed = [name for name in self.completed
+                                  if not name.casefold().startswith(("adb batch", "verifying batch"))]
             if " RUN — " in text:
                 self.path = text.split(" RUN — ", 1)[1]
         if kind in ("success", "warning", "error"):
@@ -245,7 +249,10 @@ class LiveDashboard:
         self.refresh()
 
     def finish_progress(self, label: str) -> None:
-        if label and label.casefold() != "adb batch":
+        key = label.casefold()
+        if label and key != "batch delay":
+            if key in ("adb batch", "verifying batch") and self.batch_number:
+                label = f"{label} ({self.batch_number})"
             self.completed.append(label)
             self.completed = self.completed[-6:]
         self.refresh()
@@ -283,8 +290,9 @@ class LiveDashboard:
             # the working v5.3 estimate. Do not rely on Rich's sampled speed,
             # which can display 00:00 when its internal sample window is empty.
             eta = fdur(progress_elapsed / self.current * (self.total - self.current))
+        rate_unit = "steps/s" if self.label.casefold() == "batch delay" else "files/s"
         grid.add_row(
-            self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} files/s"),
+            self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} {rate_unit}"),
             self.Text(f"ETA {eta} · Elapsed {elapsed}", style="dim"),
         )
         event_lines = []
@@ -293,9 +301,12 @@ class LiveDashboard:
             event_lines.append(self.Text(value, style=style, overflow="ellipsis"))
         events = self.Group(*event_lines) if event_lines else self.Text("No warnings or completed stages yet", style="dim")
         stage_lines = [self.Text(f"✓ {name}", style="green") for name in self.completed]
-        if self.label.casefold() == "adb batch":
-            batch_label = f"ADB batch ({self.batch_number})" if self.batch_number else "ADB batch"
-            stage_lines.append(self.Text(f"● {batch_label}", style="bold cyan"))
+        label_key = self.label.casefold()
+        if label_key in ("adb batch", "verifying batch"):
+            phase_label = f"{self.label} ({self.batch_number})" if self.batch_number else self.label
+            stage_lines.append(self.Text(f"● {phase_label}", style="bold cyan"))
+        elif label_key == "batch delay":
+            stage_lines.append(self.Text(f"● Batch delay", style="bold cyan"))
         else:
             stage_lines.append(self.Text(f"● {self.label}", style="bold cyan"))
         stages = self.Group(*stage_lines)
@@ -6846,6 +6857,8 @@ def _verify_android_transfer_batch(
                     continue
                 record.source_delete_status = "deleted_after_verification"
                 record.media_scan_status = "queued"
+        if progress:
+            progress.step(len(chunk))
     return first_failure
 
 def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
@@ -7069,9 +7082,16 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             if failed_record:
                 break
 
-        # One Android shell call verifies up to 20 pushed files, applies only
-        # necessary capture-date corrections, and confirms timestamps.
-        verify_failure = _verify_android_transfer_batch(plan, batch, progress)
+        # Switch the same dashboard bar from transfer to grouped verification.
+        # Verification advances once per remotely checked chunk (up to 20 files).
+        progress.done()
+        verify_candidates = sum(
+            1 for r in batch
+            if r.transfer_status in ("pushed", "already_present") and not r.error
+        )
+        verify_progress = Progress("Verifying batch", verify_candidates)
+        verify_failure = _verify_android_transfer_batch(plan, batch, verify_progress)
+        verify_progress.done()
         failed_record = failed_record or verify_failure
         verified_for_scan = [r for r in batch if r.source_delete_status == "deleted_after_verification"]
         _request_android_media_scans(plan, verified_for_scan)
@@ -7092,7 +7112,6 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                 ))
         if batch_operations:
             get_state_store(plan.repair_plan.json_index.target_dir).record_operations(batch_operations)
-        progress.done()
         plan.batches_completed += 1
         if failed_record:
             write_android_reports(plan, "LIVE")
@@ -7114,9 +7133,14 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             wait_seconds = plan.inter_batch_wait_seconds
             if wait_seconds > 0:
                 msg(f"Waiting {wait_seconds:,} second(s) before the next batch. Press CTRL+C to pause safely.", "stage")
+                delay_progress = Progress("Batch delay", wait_seconds)
                 try:
-                    time.sleep(wait_seconds)
+                    for _ in range(wait_seconds):
+                        time.sleep(1)
+                        delay_progress.step()
+                    delay_progress.done()
                 except KeyboardInterrupt:
+                    delay_progress.done()
                     plan.stopped_reason = "paused by user during inter-batch wait; remaining source files are intact"
                     write_android_reports(plan, "LIVE")
                     msg("Transfer paused. Verified batches remain complete; unprocessed source files are intact.", "warning")
