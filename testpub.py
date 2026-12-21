@@ -46,18 +46,25 @@ SHA256 (exiftool-13.69_64.zip) = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     </sdk:archive></sdk:archives>
   </sdk:remotePackage>
   <sdk:remotePackage path="platform-tools">
-    <sdk:revision><sdk:major>99</sdk:major><sdk:minor>0</sdk:minor><sdk:micro>0</sdk:micro></sdk:revision>
-    <sdk:channelRef ref="channel-1"/>
+    <sdk:revision><sdk:major>37</sdk:major><sdk:minor>0</sdk:minor><sdk:micro>4</sdk:micro></sdk:revision>
     <sdk:archives><sdk:archive><sdk:host-os>windows</sdk:host-os>
-      <sdk:complete><sdk:checksum type="sha1">3333333333333333333333333333333333333333</sdk:checksum>
+      <sdk:complete><sdk:checksum>4444444444444444444444444444444444444444</sdk:checksum>
+      <sdk:url>platform-tools_r37.0.4-win.zip</sdk:url></sdk:complete>
+    </sdk:archive></sdk:archives>
+  </sdk:remotePackage>
+  <sdk:remotePackage path="platform-tools">
+    <sdk:revision><sdk:major>99</sdk:major><sdk:minor>0</sdk:minor><sdk:micro>0</sdk:micro></sdk:revision>
+    <sdk:channelRef ref="channel-2"/>
+    <sdk:archives><sdk:archive><sdk:host-os>windows</sdk:host-os>
+      <sdk:complete><sdk:checksum>5555555555555555555555555555555555555555</sdk:checksum>
       <sdk:url>platform-tools-preview.zip</sdk:url></sdk:complete>
     </sdk:archive></sdk:archives>
   </sdk:remotePackage>
 </sdk:sdk-repository>"""
         version, digest, url = _select_sdk_platform_tools(xml, "windows")
-        self.assertEqual(version, "37.0.3")
-        self.assertEqual(digest, "2" * 40)
-        self.assertEqual(url, "https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip")
+        self.assertEqual(version, "37.0.4")
+        self.assertEqual(digest, "4" * 40)
+        self.assertEqual(url, "https://dl.google.com/android/repository/platform-tools_r37.0.4-win.zip")
 
     def test_unapproved_redirect_is_blocked_before_following(self):
         handler = _ApprovedRedirectHandler(("dl.google.com", ".dl.sourceforge.net"))

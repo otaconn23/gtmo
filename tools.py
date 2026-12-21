@@ -733,7 +733,13 @@ def _select_sdk_platform_tools(xml_bytes: bytes, host_os: str) -> tuple[str, str
                 continue
             checksum_type = (checksum.attrib.get("type") or "").casefold().replace("-", "")
             digest = (checksum.text or "").strip().lower()
-            if checksum_type not in {"sha1", "sha"} or not re.fullmatch(r"[0-9a-f]{40}", digest):
+            if (
+                not re.fullmatch(r"[0-9a-f]{40}", digest)
+                or checksum_type not in {"", "sha", "sha1"}
+            ) and (
+                not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or checksum_type not in {"", "sha256"}
+            ):
                 continue
             packages.append((tuple(int(x) for x in version.split(".")), version, digest, url_node.text.strip()))
     if not packages:
@@ -769,12 +775,6 @@ class OfficialComponentProvider:
             return None
         candidate = Path(base).joinpath("tools", *parts)
         return candidate if candidate.is_file() else None
-        self.manager = ComponentManager(
-            self.root,
-            allowed_hosts=EXIFTOOL_HOSTS + ANDROID_HOSTS,
-            max_download_bytes=256 * 1024 * 1024,
-            max_extracted_bytes=768 * 1024 * 1024,
-        )
 
     def _remember_latest(self, component_id: str, version: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -926,7 +926,7 @@ class OfficialComponentProvider:
             host_os = {"windows": "windows", "macos": "macosx", "linux": "linux"}.get(self.target.system)
             if not host_os:
                 raise ComponentInstallError(f"ADB is not supported on {self.target.system}.")
-            version, trusted_sha1, url = _select_sdk_platform_tools(xml_bytes, host_os)
+            version, trusted_digest, url = _select_sdk_platform_tools(xml_bytes, host_os)
         except ComponentInstallError:
             cached = self._cached_latest("android-platform-tools")
             if cached:
@@ -944,8 +944,14 @@ class OfficialComponentProvider:
             )
 
         archive_bytes = _fetch_bytes(url, ANDROID_HOSTS, 256 * 1024 * 1024)
-        if _sha1(archive_bytes) != trusted_sha1:
-            raise ComponentInstallError("The downloaded Google Platform-Tools archive does not match Google's SHA-1 repository checksum.")
+        if len(trusted_digest) == 64:
+            if _sha256(archive_bytes) != trusted_digest:
+                raise ComponentInstallError("The downloaded Google Platform-Tools archive does not match Google's SHA-256 repository checksum.")
+            trusted_sha256, trusted_sha1 = trusted_digest, None
+        else:
+            if _sha1(archive_bytes) != trusted_digest:
+                raise ComponentInstallError("The downloaded Google Platform-Tools archive does not match Google's SHA-1 repository checksum.")
+            trusted_sha256, trusted_sha1 = None, trusted_digest
 
         executable = "platform-tools/adb.exe" if self.target.system == "windows" else "platform-tools/adb"
         required = [executable, "platform-tools/NOTICE.txt"]
@@ -956,7 +962,7 @@ class OfficialComponentProvider:
             version=version,
             target=self.target.key,
             source_url=url,
-            sha256=None,
+            sha256=trusted_sha256,
             source_sha1=trusted_sha1,
             archive_format="zip",
             executable=executable,
