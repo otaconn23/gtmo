@@ -13,7 +13,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("GTMO")
     app.setOrganizationName("GTMO")
-    app.setApplicationVersion("5.7.0")
+    app.setApplicationVersion("5.7.0-beta.1")
     window = MainWindow()
     window.show()
     return app.exec()

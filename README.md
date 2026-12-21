@@ -6,7 +6,7 @@
 
 GTMO helps preserve, organize, repair and transfer media from Google Photos Takeout exports. It reconciles Takeout media with Google's metadata while keeping every discovered media file accounted for—including unmatched and surplus files.
 
-> **Development status:** The current application is the v5.6.13 Python CLI. The shared application package and cross-platform desktop application are under active development. Desktop installers and automatic prerequisite management are not available yet.
+> **Development status:** v5.7.0-beta.1 is the first desktop testing preview. It introduces a compact PySide6 interface while retaining the v5.6.13 media-processing and ADB workflow logic. Treat this as a beta: test with copies and small batches before using it on a full collection.
 
 ## Workflows
 
@@ -39,17 +39,20 @@ GTMO helps preserve, organize, repair and transfer media from Google Photos Take
 - A local transfer source is deleted only after successful remote verification.
 - Reports retain the counts and outcomes needed to investigate discrepancies.
 
-## Current CLI
+## Desktop beta
 
-The current entry point is `gtmo.py`. Run it with Python 3.10 or newer:
+Launch the desktop application with the bundled `GTMO` executable. For development:
 
 ```bash
-python gtmo.py
+python -m pip install -r requirements-desktop.txt
+python -m gtmo.desktop.app
 ```
 
-Python's standard ZIP support is available for archive handling. ExifTool is required for embedded metadata operations, and Android Platform Tools (ADB) are required for Android transfers. 7-Zip is optional where the built-in ZIP path covers the archive.
+The GUI uses the same engine workflow functions as the CLI. GTMO manages ExifTool and Android Platform-Tools from official publisher metadata, verifies each downloaded archive, installs only required files into the per-user application-data directory and reuses cached versions offline. Google Platform-Tools downloads require a one-time licence acknowledgement.
 
-The existing command-line application is retained while the package extraction and desktop work proceed. Cross-platform behaviour is being tested; the project should not yet be treated as a finished, supported three-platform desktop release.
+On macOS/Linux the official ExifTool Perl distribution requires a Perl runtime. The Windows ExifTool command-line executable package includes its runtime. Python ZIP support is used for Takeout archives; 7-Zip is not a normal prerequisite.
+
+The original command-line entry point remains available as `python gtmo.py`.
 
 ## Desktop direction
 

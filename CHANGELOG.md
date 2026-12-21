@@ -1,5 +1,30 @@
 # Changelog
 
+## 5.7.0-beta.1 — Desktop testing preview
+
+This is the first desktop testing preview built on the v5.6.13 processing engine.
+
+### Added
+- Compact PySide6 desktop interface with Organize, Repair Dates and Android Transfer workflows.
+- GUI setup, dry-preview, explicit live confirmation, progress, safe cancellation and completion screens.
+- Desktop calls the same preview/live engine functions as the CLI.
+- Official publisher component setup for ExifTool and Google Android Platform-Tools.
+- Managed, versioned component storage, offline reuse and checksum verification.
+- Cross-platform Qt window-construction smoke tests and desktop package launcher.
+
+### Preserved
+- v5.6.13 inventory, metadata matching, date resolution, SQLite recovery and ADB transfer algorithms.
+- Surplus and unmatched media remain inventoried and eligible for date processing and Android transfer.
+- Local Android media is retained unless remote content and timestamp verification succeeds.
+- Android transfer completes batch verification before pausing.
+
+### Testing notes
+- This is a beta preview. Cross-platform smoke tests and packaged builds are required before considering it stable.
+- Test with copies of media and a small Android batch before any large live operation.
+- macOS/Linux use the official ExifTool Perl distribution and require a Perl runtime; the Windows command-line executable package includes its runtime.
+
+---
+
 ## Unreleased
 - Introduce UI-neutral workflow events, user-interaction requests and cooperative cancellation contracts.
 - Add cross-platform OS/architecture detection, application-data paths and a shared subprocess runner foundation.

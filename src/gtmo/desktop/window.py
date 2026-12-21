@@ -316,7 +316,7 @@ class MainWindow(QMainWindow):
         if selected:
             target.setText(selected)
 
-    def _open_setup(self, workflow: str):
+    def _open_setup(self, workflow: str, restore_options: Optional[dict[str, Any]] = None):
         self._workflow = workflow
         self._form_widgets = {}
         page = QWidget()
@@ -395,6 +395,15 @@ class MainWindow(QMainWindow):
         buttons.addStretch(1)
         buttons.addWidget(next_button)
         layout.addLayout(buttons)
+        if workflow == "android" and restore_options:
+            self._form_widgets["destination"].setText(restore_options.get("destination", "/sdcard/DCIM"))
+            self._form_widgets["batch"].setValue(int(restore_options.get("batch_size", 100)))
+            self._form_widgets["loop"].setChecked(bool(restore_options.get("transfer_loop", True)))
+            self._form_widgets["wait"].setValue(int(restore_options.get("inter_batch_wait_seconds", 15)))
+            cutoff = restore_options.get("cutoff")
+            if cutoff:
+                self._form_widgets["cutoff_enabled"].setChecked(True)
+                self._form_widgets["cutoff_date"].setDate(QDate(cutoff.year, cutoff.month, cutoff.day))
         self._set_page(page, 460, 490 if workflow == "android" else 440)
 
     def _build_android_fields(self, parent_layout):
@@ -658,7 +667,7 @@ class MainWindow(QMainWindow):
                 self, "Android tools ready",
                 "Android Platform-Tools has been installed. Select your connected device to continue.",
             )
-            self._open_setup("android")
+            self._open_setup("android", restore_options=self._request.options)
             return
         if result.get("cancelled"):
             self._build_complete(result, cancelled=True)

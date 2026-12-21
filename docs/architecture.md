@@ -142,3 +142,10 @@ The application updater is a separate concern from external component updates, t
 - Installed components remain available offline.
 - Clean-machine packaging is tested on all supported operating systems.
 - Existing media-accounting, date-repair, ADB speed, verification, and recovery tests pass.
+
+
+## Desktop beta integration
+
+The root `gtmo.py` is a compatibility launcher for `src/gtmo/engine.py`. Canonical domain models, capture-date parsing, metadata matching, sidecar naming and SQLite storage live in their own package modules. The Qt desktop adapter calls existing engine preview/live functions; it does not reimplement inventory, date correction or ADB transfer.
+
+The engine still contains the legacy workflow implementation as one compatibility-focused module. Further extraction of tightly coupled workflow and device code must remain behaviour-preserving and should not create a second processing engine.
