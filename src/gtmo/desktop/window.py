@@ -24,6 +24,9 @@ from PySide6.QtWidgets import (
 from gtmo import engine as _engine
 from gtmo.application.cancellation import WorkflowCancelled
 from gtmo.infrastructure.platform import application_data_dir
+from gtmo.infrastructure.publishers import (
+    ANDROID_LICENSE_NAME, ANDROID_LICENSE_URL, OfficialComponentProvider,
+)
 
 
 @dataclass
@@ -139,6 +142,27 @@ class WorkflowWorker(QObject):
     def _execute(self):
         request = self.request
         options = request.options
+        provider = OfficialComponentProvider()
+        if self.phase == "prepare":
+            self.message("Preparing Android Platform-Tools…", "stage")
+            adb_path = provider.ensure_adb(
+                license_accepted=bool(options.get("android_license_accepted", False))
+            )
+            return {
+                "workflow": "android", "phase": "prepare",
+                "prepared_tools": "adb", "adb_path": str(adb_path),
+            }
+        if request.workflow in ("organize", "repair") and not options.get("exiftool_path"):
+            self.message("Preparing ExifTool…", "stage")
+            options["exiftool_path"] = provider.ensure_exiftool()
+        if request.workflow == "android" and options.get("cutoff") and not options.get("exiftool_path"):
+            self.message("Preparing ExifTool for date filtering…", "stage")
+            options["exiftool_path"] = provider.ensure_exiftool()
+        if request.workflow == "android" and not options.get("adb_path"):
+            self.message("Preparing Android Platform-Tools…", "stage")
+            options["adb_path"] = provider.ensure_adb(
+                license_accepted=bool(options.get("android_license_accepted", False))
+            )
         config = _engine.Config(
             target_dir=request.source,
             exiftool_path=options.get("exiftool_path"),
@@ -417,9 +441,11 @@ class MainWindow(QMainWindow):
         device.clear()
         self._device_rows = []
         adb = _engine.find_adb()
+        if not adb:
+            adb = OfficialComponentProvider().find_cached_adb()
         self._adb_path = adb
         if not adb:
-            device.addItem("ADB will be prepared automatically")
+            device.addItem("ADB will be prepared when you continue")
             device.setEnabled(False)
             return
         try:
@@ -448,10 +474,9 @@ class MainWindow(QMainWindow):
         if self._workflow == "organize":
             options["duplicate_mode"] = self._form_widgets["duplicate"].currentData()
         if self._workflow == "android":
-            if not self._adb_path:
-                raise RuntimeError("ADB is not available yet. GTMO will prepare it automatically before preview.")
+            adb_path = self._adb_path or _engine.find_adb()
             serial = self._form_widgets["device"].currentData()
-            if not serial:
+            if adb_path and not serial:
                 raise ValueError("Connect and authorize an Android device, then select it.")
             destination = _engine.normalize_android_destination(self._form_widgets["destination"].text())
             cutoff = None
@@ -459,7 +484,7 @@ class MainWindow(QMainWindow):
                 qdate = self._form_widgets["cutoff_date"].date()
                 cutoff = __import__("datetime").date(qdate.year(), qdate.month(), qdate.day())
             options.update({
-                "adb_path": self._adb_path,
+                "adb_path": adb_path,
                 "device_serial": serial,
                 "destination": destination,
                 "batch_size": self._form_widgets["batch"].value(),
@@ -480,17 +505,22 @@ class MainWindow(QMainWindow):
             return
         self._request = request
         self.settings.setValue("last_folder", str(request.source))
-        if request.workflow in ("organize", "repair"):
-            exiftool = _engine.find_exiftool()
-            if not exiftool:
-                QMessageBox.information(
-                    self, "Preparing ExifTool",
-                    "ExifTool is not installed. Automatic official-source setup is being prepared for this workflow.",
-                )
-                return
-            request.options["exiftool_path"] = exiftool
         if request.workflow == "android" and not request.options.get("adb_path"):
-            QMessageBox.information(self, "Preparing Android tools", "Android Platform-Tools will be prepared automatically before transfer.")
+            accepted = bool(self.settings.value("android_license_accepted", False))
+            if not accepted:
+                answer = QMessageBox.question(
+                    self, "Android SDK Platform-Tools licence",
+                    f"GTMO needs to download Google's Android Platform-Tools.\n\n"
+                    f"Please review the {ANDROID_LICENSE_NAME}:\n{ANDROID_LICENSE_URL}\n\n"
+                    "Do you accept these licence terms and allow GTMO to download the component?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                self.settings.setValue("android_license_accepted", True)
+            request.options["android_license_accepted"] = True
+            self._start_worker("prepare")
             return
         self._start_worker("preview")
 
@@ -622,6 +652,14 @@ class MainWindow(QMainWindow):
 
     def _on_worker_finished(self, result):
         self._elapsed_timer.stop()
+        if result.get("prepared_tools") == "adb":
+            self._adb_path = Path(result["adb_path"])
+            QMessageBox.information(
+                self, "Android tools ready",
+                "Android Platform-Tools has been installed. Select your connected device to continue.",
+            )
+            self._open_setup("android")
+            return
         if result.get("cancelled"):
             self._build_complete(result, cancelled=True)
             return
