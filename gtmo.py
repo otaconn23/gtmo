@@ -70,7 +70,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.1"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.2"
 SUB = "Organizes Takeout media and normalizes all supported capture-date fields."
 
 MNF_JSON = "manifest.json"
@@ -1779,6 +1779,7 @@ class RepairPlan:
     metadata_csv_in_archives: int = 0
     json_count: int = 0
     dated_csv_rows: int = 0
+    media_roots: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -2506,7 +2507,8 @@ def build_repair_plan(config: Config, exiftool: ExifTool) -> RepairPlan:
 
 def validate_repair_plan(config: Config, plan: RepairPlan) -> None:
     """Ensure media, metadata.csv files, and ZIP sources have not changed since preview."""
-    current_media, _ = discover_media(config, [config.target_dir])
+    scan_roots = plan.media_roots or [config.target_dir]
+    current_media, _ = discover_media(config, scan_roots)
     current_media_signatures = _path_signatures([item.path for item in current_media if item.path])
     if current_media_signatures != plan.media_signatures:
         raise RuntimeError("The media files changed after the repair preview. Run a new preview before LIVE.")
@@ -3217,6 +3219,17 @@ def _block_load_repair_inventory(ctx: PipelineContext) -> None:
     archived_records, archive_csv_count = load_archived_metadata_records(archives)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    if metadata_root.resolve() != config.target_dir.resolve():
+        source_album = norm_album(config.target_dir.name)
+        album_records = [record for record in records if norm_album(record.album) == source_album]
+        if album_records:
+            records = album_records
+    elif not state.get("android_all_albums", True):
+        selected_albums = {norm_album(path.name) for path in source_roots}
+        album_records = [record for record in records if norm_album(record.album) in selected_albums]
+        if album_records:
+            records = album_records
     csv_map, dated_rows = index_metadata_records(records)
     msg("Discovering remaining media and JSON sidecars", "stage")
     items, json_count = discover_media(config, [config.target_dir])
@@ -3374,6 +3387,7 @@ def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
         metadata_csv_in_archives=state["archive_csv_count"],
         json_count=state["json_count"],
         dated_csv_rows=state["dated_rows"],
+        media_roots=state.get("scan_roots", [config.target_dir]),
     )
 
 
@@ -3713,7 +3727,8 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
     lines = [
         f"{APP} {VER} — ANDROID TRANSFER {mode}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Source: {source_dir}",
+        f"Source root: {source_dir}",
+        "Selected album folders: " + (", ".join(path.name for path in plan.repair_plan.media_roots) or str(source_dir)),
         f"ADB: {plan.adb_path}",
         f"Android device: {plan.device_serial}",
         f"Android destination: {plan.destination}",
@@ -3750,17 +3765,11 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     """Load source media and allow the selected GTMO target to supply its metadata.csv."""
     config, state = ctx.config, ctx.state
     metadata_root: Path = state.get("android_metadata_root", config.target_dir)
+    source_roots: list[Path] = state.get("android_source_roots") or [config.target_dir]
+    source_roots = list(dict.fromkeys(path.resolve() for path in source_roots))
     msg("Loading Android source and Google Photos metadata inventory", "stage")
     extra_roots = [metadata_root] if metadata_root.resolve() != config.target_dir.resolve() else None
     records, metadata_files = load_metadata_records(config, extra_roots=extra_roots)
-    if metadata_root.resolve() != config.target_dir.resolve():
-        source_album = re.sub(r"\s*\(\d+\)\s*$", "", config.target_dir.name).strip().casefold()
-        album_records = [
-            record for record in records
-            if re.sub(r"\s*\(\d+\)\s*$", "", record.album or "").strip().casefold() == source_album
-        ]
-        if album_records:
-            records = album_records
     archive_roots = [config.target_dir]
     if metadata_root.resolve() != config.target_dir.resolve():
         archive_roots.append(metadata_root)
@@ -3774,16 +3783,30 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     archived_records, archive_csv_count = load_archived_metadata_records(archives)
     records.extend(archived_records)
     records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    norm_album = lambda value: re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
+    if metadata_root.resolve() != config.target_dir.resolve():
+        source_album = norm_album(config.target_dir.name)
+        album_records = [record for record in records if norm_album(record.album) == source_album]
+        if album_records:
+            records = album_records
+    elif not state.get("android_all_albums", True):
+        selected_albums = {norm_album(path.name) for path in source_roots}
+        album_records = [record for record in records if norm_album(record.album) in selected_albums]
+        if album_records:
+            records = album_records
     csv_map, dated_rows = index_metadata_records(records)
-    msg("Discovering media files and JSON sidecars in the selected source", "stage")
-    items, json_count = discover_media(config, [config.target_dir])
+    if not source_roots or any(not path.is_dir() for path in source_roots):
+        raise RuntimeError("One or more selected Android album folders no longer exist.")
+    msg(f"Discovering media in {len(source_roots):,} selected album folder(s)", "stage")
+    items, json_count = discover_media(config, source_roots)
     if not items:
-        raise RuntimeError("No supported media files were found in the selected Android source folder.")
+        raise RuntimeError("No supported media files were found in the selected Android album folder(s).")
     state.update({
         "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
         "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
         "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
-        "json_count": json_count, "json_index": JSONIndex(config.target_dir, [config.target_dir]),
+        "json_count": json_count, "scan_roots": source_roots,
+        "json_index": JSONIndex(config.target_dir, source_roots),
     })
 
 
@@ -4032,6 +4055,7 @@ def _run_android_recipe(context: PipelineContext, recipe: WorkflowRecipe) -> Pip
 def run_android_preview(
     config: Config, adb_path: Path, device_serial: str, destination: str,
     cutoff: Optional[date], batch_size: int, metadata_root: Optional[Path] = None,
+    source_roots: Optional[list[Path]] = None, all_albums: bool = True,
 ) -> AndroidTransferPlan:
     """Build the Android transfer preview through reusable GTMO inventory/date blocks."""
     context = PipelineContext(config=config, mode="ANDROID PREVIEW")
@@ -4042,6 +4066,8 @@ def run_android_preview(
         "android_cutoff": cutoff,
         "android_batch_size": batch_size,
         "android_metadata_root": metadata_root or config.target_dir,
+        "android_source_roots": source_roots or [config.target_dir],
+        "android_all_albums": all_albums,
     })
     _run_android_recipe(context, ANDROID_PREVIEW_WORKFLOW)
     return context.state["android_plan"]
@@ -4057,6 +4083,68 @@ def run_android_live(plan: AndroidTransferPlan) -> AndroidTransferPlan:
     })
     _run_android_recipe(context, ANDROID_LIVE_WORKFLOW)
     return plan
+
+
+def discover_flattened_album_folders(target_root: Path) -> list[tuple[Path, int]]:
+    """Find direct child folders that contain flattened media files.
+
+    GTMO places flattened media directly inside target_root/<album name>.
+    Takeout archives/extraction roots and GTMO support folders are deliberately
+    excluded so they cannot be mistaken for album choices.
+    """
+    ignored = {"json", "gtmo_reports", "duplicates", "google photos", "bin"}
+    found: list[tuple[Path, int]] = []
+    if not target_root.is_dir():
+        return found
+    try:
+        children = sorted(target_root.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return found
+    for folder in children:
+        if not folder.is_dir():
+            continue
+        name = folder.name.casefold()
+        if (name in ignored or name.startswith("_stage_") or name.startswith("takeout")
+                or name.startswith(".")):
+            continue
+        try:
+            count = sum(
+                1 for file in folder.iterdir()
+                if file.is_file() and file.suffix.casefold() in MEDIA_EXTS
+            )
+        except OSError:
+            continue
+        if count:
+            found.append((folder.resolve(), count))
+    return found
+
+
+def prompt_android_album_folders(target_root: Path, albums: list[tuple[Path, int]]) -> list[Path]:
+    """Automatically choose the sole flattened album or prompt for one/all."""
+    if len(albums) == 1:
+        folder, count = albums[0]
+        msg(f"One flattened album found; selected automatically: {folder.name} ({count:,} files)", "success")
+        return [folder]
+
+    total = sum(count for _, count in albums)
+    say(f"\n  {C}{B}FLATTENED ALBUM FOLDERS{R}")
+    for index, (folder, count) in enumerate(albums, 1):
+        say(f"    [{index}] {folder.name}  {D}({count:,} media files){R}")
+    say(f"    [A] All albums  {D}({total:,} media files){R}")
+    say("    [0] Cancel")
+    while True:
+        try:
+            choice = input(f"  {C}?{R} Select album: ").strip().casefold()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if choice in ("0", "q", "quit", "cancel"):
+            return []
+        if choice in ("a", "all"):
+            return [folder for folder, _ in albums]
+        if choice.isdigit() and 1 <= int(choice) <= len(albums):
+            return [albums[int(choice) - 1][0]]
+        msg(f"Enter a number from 1 to {len(albums)}, A for all albums, or 0 to cancel.", "warning")
 
 
 def prompt_android_source(default_source: Path) -> Path:
@@ -4158,8 +4246,10 @@ def choose_adb_device(adb_path: Path) -> str:
 def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> None:
     """Print a compact selection or transfer summary to the terminal."""
     eligible = [record for record in plan.records if record.selection_status == "eligible"]
+    selected_sources = ", ".join(path.name for path in plan.repair_plan.media_roots) or str(plan.repair_plan.json_index.target_dir)
     pbul([
-        ("Source folder", str(plan.repair_plan.json_index.target_dir)),
+        ("Source root", str(plan.repair_plan.json_index.target_dir)),
+        ("Selected album folder(s)", selected_sources),
         ("Android device", plan.device_serial),
         ("Android destination", plan.destination),
         ("Date cutoff", plan.cutoff_date.isoformat() if plan.cutoff_date else "No limit"),
@@ -4528,7 +4618,7 @@ def move_legacy_reports(config: Config) -> int:
 
 
 def main() -> None:
-    """Interactive GTMO processing and date-repair workflows."""
+    """Interactive GTMO workflows, including verified ADB-only Android transfer."""
     enable_vt()
     say(f"\n  {C}{B}{APP} {VER}{R}")
     say(f"  {D}{SUB}{R}\n")
@@ -4542,10 +4632,84 @@ def main() -> None:
     say("    [1] Process all media — preview, then confirm LIVE (default)")
     say("    [2] Process one album — preview, then confirm LIVE")
     say(f"    [3] {G}Repair dates on remaining files — no re-extraction or flattening{R}")
-    say("    [4] Tools & reports")
-    mode = prompt_int("choice", 1, "1/2/3/4")
+    say(f"    [4] {C}Transfer media to Android — ADB only{R}")
+    say("    [5] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3/4/5")
 
     if mode == 4:
+        say(f"\n  {C}{B}Android transfer (ADB){R}")
+        album_folders = discover_flattened_album_folders(target_dir)
+        if album_folders:
+            source_roots = prompt_android_album_folders(target_dir, album_folders)
+            if not source_roots:
+                msg("Android transfer cancelled. No files were selected.", "success")
+                return
+            all_albums = len(source_roots) > 1 and len(source_roots) == len(album_folders)
+            source_dir = target_dir
+            metadata_root = target_dir
+        else:
+            msg("No flattened album folders were detected; using the folder selector instead.", "warning")
+            source_dir = prompt_android_source(target_dir)
+            source_roots = [source_dir]
+            metadata_root = target_dir
+            all_albums = True
+        adb_path = prompt_path("ADB executable (required)", find_adb(), tool_type="adb")
+        if not adb_path:
+            msg("Android transfer cancelled: ADB is required for this workflow.", "error")
+            return
+        try:
+            device_serial = choose_adb_device(adb_path)
+            verify_adb_device(adb_path, device_serial)
+        except Exception as exc:
+            msg(f"Android preflight failed: {exc}", "error")
+            return
+
+        destination = prompt_android_destination("/sdcard/DCIM")
+        cutoff = prompt_android_cutoff()
+        batch_size = prompt_positive_int("Files per batch", 100)
+        exiftool_path = prompt_path(
+            "ExifTool (optional; reads embedded dates when other sources have none)",
+            find_exiftool(), tool_type="exiftool",
+        )
+        cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
+        try:
+            plan = run_android_preview(
+                cfg, adb_path, device_serial, destination, cutoff, batch_size,
+                metadata_root=metadata_root, source_roots=source_roots, all_albums=all_albums,
+            )
+        except Exception as exc:
+            msg(f"Android transfer preview stopped: {exc}", "error")
+            return
+
+        say(f"\n  {C}{B}ANDROID TRANSFER PREVIEW{R}")
+        print_android_summary(plan, "PREVIEW")
+        if not any(record.selection_status == "eligible" for record in plan.records):
+            msg("No files meet the selected transfer criteria. Nothing was transferred.", "warning")
+            return
+        if not prompt_bool(
+            "Proceed with LIVE ADB transfer? Local files are deleted only after remote SHA-256 and timestamp verification",
+            default=False,
+        ):
+            msg("Android transfer not approved. No media files were transferred or deleted.", "success")
+            return
+        try:
+            run_android_live(plan)
+        except Exception as exc:
+            plan.stopped_reason = f"stopped safely: {exc}"
+            write_android_reports(plan, "STOPPED")
+            msg(f"Android transfer stopped safely: {exc}", "error")
+            return
+        say(f"\n  {C}{B}ANDROID TRANSFER RESULTS{R}")
+        print_android_summary(plan, "LIVE")
+        if plan.stopped_reason.startswith("stopped after failure"):
+            msg(plan.stopped_reason, "error")
+        elif plan.stopped_reason.startswith("paused by user"):
+            msg(plan.stopped_reason, "warning")
+        else:
+            msg(plan.stopped_reason or "Android transfer finished.", "success")
+        return
+
+    if mode == 5:
         say(f"\n  {C}{B}Tools & reports{R}")
         say("    [1] Verify metadata.csv")
         say("    [2] Generate full manifest (optional export)")

@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.0.2
+- Add discovery and selection of flattened album folders as Android transfer sources.
+
 ## 5.0.1
 - Add explicit comparison and snapshot helpers for embedded date fields and filesystem timestamp alignment.
 
