@@ -1,6 +1,5 @@
 ## 5.7.0-beta.2 — Flat project layout
 
-
 - Flatten the Python source into root-level modules; remove nested application/domain/infrastructure/desktop package directories.
 - Shorten ordinary module, test, workflow, dependency and documentation filenames. Use lowercase names with no underscores and keep ordinary basenames to eight characters or fewer.
 - Update every import, test, launcher, workflow path, packaging command and documentation reference together.
@@ -20,6 +19,13 @@ This is the first desktop testing preview built on the v5.6.13 processing engine
 - Managed, versioned component storage, offline reuse and checksum verification.
 - Cross-platform Qt window-construction smoke tests and desktop package launcher.
 
+### Foundation and verification
+- Add UI-neutral workflow events, interaction requests and cooperative cancellation.
+- Add cross-platform OS/architecture detection, application-data paths and a shared subprocess runner.
+- Add selective, versioned component installation with HTTPS source restrictions, checksum verification, safe archive extraction and licence-acceptance support.
+- Move canonical media, metadata, configuration, run-statistics models and SQLite storage into shared modules without duplicating definitions.
+- Add regression coverage for platform paths, process execution, component installation and model identity.
+
 ### Preserved
 - v5.6.13 inventory, metadata matching, date resolution, SQLite recovery and ADB transfer algorithms.
 - Surplus and unmatched media remain inventoried and eligible for date processing and Android transfer.
@@ -32,14 +38,6 @@ This is the first desktop testing preview built on the v5.6.13 processing engine
 - macOS/Linux use the official ExifTool Perl distribution and require a Perl runtime; the Windows command-line executable package includes its runtime.
 
 ---
-
-## Unreleased
-- Introduce UI-neutral workflow events, user-interaction requests and cooperative cancellation contracts.
-- Add cross-platform OS/architecture detection, application-data paths and a shared subprocess runner foundation.
-- Add selective, versioned component installation with HTTPS source restrictions, SHA-256 verification, archive-path validation and explicit licence acceptance support.
-- Extract the canonical media, metadata, configuration and run-statistics models into `models.py`; keep the existing CLI importing the same definitions.
-- Add regression coverage for platform paths, process execution, component installation and model identity.
-
 
 ## 5.6.13
 - Remove the duplicate metadata-cache writer so cached media identities remain consistent.

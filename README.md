@@ -6,7 +6,7 @@
 
 GTMO helps preserve, organize, repair and transfer media from Google Photos Takeout exports. It reconciles Takeout media with Google's metadata while keeping every discovered media file accounted for—including unmatched and surplus files.
 
-> **Development status:** v5.7.0-beta.2 is the first desktop testing preview. It introduces a compact PySide6 interface while retaining the v5.6.13 media-processing and ADB workflow logic. Treat this as a beta: test with copies and small batches before using it on a full collection.
+> **Development status:** v5.7.0-beta.2 is the second 5.7.0 desktop beta. It keeps the v5.6.13 media-processing and ADB workflow logic, and follows beta.1 with a flat repository layout and consistent short filenames. Test with copies and small batches before using it on a full collection.
 
 ## Workflows
 
@@ -54,9 +54,9 @@ On macOS/Linux the official ExifTool Perl distribution requires a Perl runtime. 
 
 The original command-line entry point remains available as `python gtmo.py`. The current 5.7.0 beta download is a Windows x64 package. The Windows regression suite, Qt smoke tests and standalone packaging are run before a prerelease is published.
 
-## Desktop direction
+## Desktop interface
 
-The planned desktop interface uses PySide6 / Qt Widgets and is intentionally compact:
+The delivered desktop application uses PySide6 / Qt Widgets and is intentionally compact:
 
 - One small, approximately 420 × 380 px home window.
 - Three primary workflow choices and secondary Settings.
@@ -64,9 +64,7 @@ The planned desktop interface uses PySide6 / Qt Widgets and is intentionally com
 - No tabs, permanent sidebar or always-visible log panels.
 - The GUI and CLI use the same workflows, domain models, state store and transfer implementation.
 
-The distribution goal is a self-contained application. GTMO's own runtime and Qt dependencies will be packaged with it. External tools will be obtained from their official publishers, and only the required files for the detected OS, architecture and selected workflow will be installed. Downloads must be verified and known-good versions retained for offline use.
-
-These are development goals, not features to assume are already delivered.
+The Windows beta is distributed as a self-contained application with its Python and Qt runtime included. GTMO obtains ExifTool and Android Platform-Tools from their official publishers only when a selected workflow needs them, verifies the downloads and retains managed versions for offline reuse. The current downloadable beta is Windows x64; macOS and Linux packages are not included yet.
 
 ## Project layout and versioning
 
