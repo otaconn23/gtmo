@@ -755,6 +755,12 @@ class OfficialComponentProvider:
         self.root = Path(root) if root else application_data_dir() / "components"
         self.target = detect_platform()
         self.allow_system = allow_system
+        self.manager = ComponentManager(
+            self.root,
+            allowed_hosts=EXIFTOOL_HOSTS + ANDROID_HOSTS,
+            max_download_bytes=256 * 1024 * 1024,
+            max_extracted_bytes=768 * 1024 * 1024,
+        )
 
     @staticmethod
     def _bundled(*parts: str) -> Optional[Path]:
