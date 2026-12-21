@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.8.0
+- Introduce reusable operation blocks and workflow recipes for Full Takeout and Date Repair.
+- Separate discovery, extraction, date resolution, metadata writing, verification and reporting into composable stages.
+
 ## 4.7.0
 - Add a dedicated Date Repair workflow with preview plans, validation, summaries and repair reports.
 

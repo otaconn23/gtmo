@@ -14,6 +14,7 @@ nothing is hardcoded.
 Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 workflows with:
 - Typed dataclasses for all data structures
 - Protocol-based tool abstraction (7-Zip, ExifTool)
+- Reusable operation blocks composed into Full Takeout and Date Repair workflows
 - Pipeline stages as focused functions with dependency injection
 - Parallel hashing, batched EXIF reads, persistent-process metadata writes
 - Structured logging with documented error codes
@@ -68,7 +69,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.7.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.8.0"
 SUB = "Organizes Takeout exports, repairs capture dates, and accounts for every media file."
 
 MNF_JSON = "manifest.json"
@@ -316,10 +317,16 @@ class DateSource:
     EXIF = "exif"
     UNKNOWN = "unknown"
 
-# Error codes written to skip log
-ERR_NO_DATE = 1      # no csv / filename / json / exif date
-ERR_FLATTEN = 4      # move / rename failure
-ERR_SYNC = 5         # metadata or OS timestamp failure
+# Error codes written to skip log. Detailed stage outcomes are also recorded
+# independently in reports so one failure never masks another.
+ERR_NO_DATE = 1
+ERR_FLATTEN = 4
+ERR_METADATA_WRITE = 5
+ERR_METADATA_VERIFY = 6
+ERR_FILESYSTEM_MODIFIED = 7
+ERR_WINDOWS_CREATED = 8
+ERR_JSON_ARCHIVE = 9
+ERR_SYNC = ERR_FILESYSTEM_MODIFIED  # compatibility alias
 
 # ═══════════════════════════════════════════════════════════════════════════
 # DATA MODELS
@@ -379,6 +386,15 @@ class MediaItem:
     csv_match: str = ""
     csv_warning: str = ""
     sidecar_archived: bool = False
+    metadata_write_status: str = "not_attempted"
+    metadata_verify_status: str = "not_required"
+    embedded_date_after: Optional[datetime] = None
+    metadata_write_error: str = ""
+    metadata_verify_error: str = ""
+    filesystem_modified_status: str = "not_attempted"
+    filesystem_created_status: str = "not_applicable"
+    filesystem_error: str = ""
+    error_detail: str = ""
 
     @property
     def media_type(self) -> str:
@@ -456,6 +472,10 @@ class RunStats:
     date_apply_failed: int = 0
     metadata_written: int = 0
     metadata_unchanged: int = 0
+    metadata_write_failed: int = 0
+    metadata_verify_failed: int = 0
+    filesystem_modified_failed: int = 0
+    filesystem_created_failed: int = 0
 
 @dataclass(frozen=True)
 class MetadataRecord:
@@ -580,6 +600,7 @@ class ExifToolImpl:
     exe: Path
     chunk_size: int = 500
     create_no_window: bool = True
+    last_errors: dict[str, str] = field(default_factory=dict)
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
         flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
@@ -657,10 +678,17 @@ class ExifToolImpl:
             args = [arg for arg in args if arg not in ("-echo3", "GTMO_STATUS=${status}")]
             try:
                 proc = self._run(args)
+                key = self._path_key(path)
                 if proc.returncode != 0:
-                    failed.add(self._path_key(path))
-            except (OSError, subprocess.SubprocessError):
-                failed.add(self._path_key(path))
+                    failed.add(key)
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    self.last_errors[key] = detail[:1200] or f"ExifTool exited with status {proc.returncode}."
+                else:
+                    self.last_errors.pop(key, None)
+            except (OSError, subprocess.SubprocessError) as exc:
+                key = self._path_key(path)
+                failed.add(key)
+                self.last_errors[key] = str(exc)[:1200]
             finally:
                 if on_progress:
                     on_progress()
@@ -674,6 +702,7 @@ class ExifToolImpl:
         reports an error, that group is retried file-by-file to identify failures.
         Multiple group commands are submitted per pipe flush to reduce IPC overhead.
         """
+        self.last_errors = {}
         if not items:
             return set()
         if any("\n" in str(path) or "\r" in str(path) for path, _ in items):
@@ -919,33 +948,113 @@ def read_json_date(json_path: Path) -> Optional[datetime]:
     return None
 
 
-def sync_os_timestamps(path: Path, dt: datetime) -> bool:
-    """Set file system timestamps (mtime/atime + Windows creation time) to capture date."""
+def _windows_set_file_times(path: Path, local_dt: datetime) -> None:
+    """Set and verify Windows creation + last-write times using typed Win32 APIs."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    utc_dt = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+    epoch = datetime(1601, 1, 1)
+    delta = utc_dt - epoch
+    ticks = ((delta.days * 86400 + delta.seconds) * 10_000_000) + delta.microseconds * 10
+    expected = FILETIME(ticks & 0xFFFFFFFF, (ticks >> 32) & 0xFFFFFFFF)
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.SetFileTime.restype = wintypes.BOOL
+    kernel32.GetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetFileTime.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    FILE_WRITE_ATTRIBUTES = 0x0100
+    SHARE_READ_WRITE_DELETE = 0x00000001 | 0x00000002 | 0x00000004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    handle = kernel32.CreateFileW(
+        str(path), FILE_WRITE_ATTRIBUTES, SHARE_READ_WRITE_DELETE, None,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None,
+    )
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+
     try:
-        local_dt = dt.astimezone() if dt.tzinfo else dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
-        ts = local_dt.timestamp()
-        os.utime(path, (ts, ts))
-        if os.name == "nt":
-            import ctypes
-            utc_dt = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
-            ft_epoch = datetime(1601, 1, 1)
-            hundred_ns = max(0, int((utc_dt - ft_epoch).total_seconds() * 10_000_000))
-            low = hundred_ns & 0xFFFFFFFF
-            high = (hundred_ns >> 32) & 0xFFFFFFFF
+        if not kernel32.SetFileTime(handle, ctypes.byref(expected), None, ctypes.byref(expected)):
+            raise ctypes.WinError(ctypes.get_last_error())
 
-            class FILETIME(ctypes.Structure):
-                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+        actual_created, actual_accessed, actual_written = FILETIME(), FILETIME(), FILETIME()
+        if not kernel32.GetFileTime(
+            handle, ctypes.byref(actual_created), ctypes.byref(actual_accessed),
+            ctypes.byref(actual_written),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
 
-            handle = ctypes.windll.kernel32.CreateFileW(str(path), 256, 7, None, 3, 128, None)
-            if handle and handle != -1:
-                try:
-                    c_ft = FILETIME(low, high)
-                    ctypes.windll.kernel32.SetFileTime(handle, ctypes.byref(c_ft), None, ctypes.byref(c_ft))
-                finally:
-                    ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    except Exception:
-        return False
+        def ticks_of(value: FILETIME) -> int:
+            return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+
+        expected_ticks = ticks_of(expected)
+        if abs(ticks_of(actual_created) - expected_ticks) > 20_000_000:
+            raise OSError("Windows creation timestamp did not verify within two seconds.")
+        if abs(ticks_of(actual_written) - expected_ticks) > 20_000_000:
+            raise OSError("Windows last-write timestamp did not verify within two seconds.")
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def sync_os_timestamps_detailed(path: Path, dt: datetime) -> tuple[str, str, str]:
+    """Set filesystem modified time and (on Windows) creation time independently."""
+    try:
+        # Naive Takeout dates represent wall-clock local time. Let the OS apply
+        # the correct historical DST offset for that date instead of reusing
+        # today's fixed UTC offset.
+        timestamp = dt.timestamp() if dt.tzinfo is None else dt.timestamp()
+        local_dt = datetime.fromtimestamp(timestamp).astimezone()
+    except (OverflowError, OSError, ValueError) as exc:
+        return "failed", "not_attempted" if os.name == "nt" else "not_applicable", str(exc)
+
+    modified_status = "failed"
+    details = []
+    try:
+        os.utime(path, (timestamp, timestamp))
+        actual_mtime = path.stat().st_mtime
+        modified_status = "synced" if abs(actual_mtime - timestamp) <= 2.0 else "failed"
+        if modified_status == "failed":
+            details.append("Filesystem modification time did not verify within two seconds.")
+    except (OSError, OverflowError, ValueError) as exc:
+        details.append(f"Filesystem modification time: {exc}")
+
+    if os.name == "nt":
+        try:
+            _windows_set_file_times(path, local_dt)
+            created_status = "synced"
+        except (OSError, ValueError, OverflowError) as exc:
+            created_status = "failed"
+            details.append(f"Windows creation time: {exc}")
+    else:
+        created_status = "not_applicable"
+
+    return modified_status, created_status, "; ".join(details)
+
+
+def sync_os_timestamps(path: Path, dt: datetime) -> bool:
+    """Compatibility wrapper; success means every supported filesystem date verified."""
+    modified, created, _ = sync_os_timestamps_detailed(path, dt)
+    return modified == "synced" and created in ("synced", "not_applicable")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1596,6 +1705,29 @@ class RepairPlan:
     dated_csv_rows: int = 0
 
 
+@dataclass
+class PipelineContext:
+    """State passed between reusable GTMO operation blocks."""
+    config: Config
+    mode: str
+    stats: RunStats = field(default_factory=RunStats)
+    state: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WorkflowRecipe:
+    """An ordered selection of named operation blocks."""
+    name: str
+    blocks: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OperationBlock:
+    """One reusable operation that can be composed into multiple workflows."""
+    name: str
+    handler: Callable[[PipelineContext], None]
+
+
 # ----- Stage 6: Flatten -----
 
 def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tuple[int, int, int, int]:
@@ -1719,24 +1851,46 @@ def resolve_dates(
 
 # ----- Stage 8: Stamp & Sync -----
 
+def mark_item_error(item: MediaItem, code: int, detail: str) -> None:
+    """Preserve the first error code while retaining every stage-specific detail."""
+    if not item.error_code:
+        item.error_code = code
+    if detail:
+        item.error_detail = " | ".join(part for part in (item.error_detail, detail) if part)
+
+
 def write_metadata(
     items: list[MediaItem],
     exiftool: ExifTool,
     write_video: bool,
     embedded_dates: dict[str, datetime],
 ) -> tuple[set[str], int, int]:
-    """Write only changed metadata; reuse the date scan performed by resolve_dates."""
-    candidates = [it for it in items if it.capture_dt and
-                  (it.media_type == MediaType.PHOTO or (it.media_type == MediaType.VIDEO and write_video))]
+    """Write changed dates once; record a distinct result on every media item."""
+    candidates = [it for it in items if it.capture_dt]
     pending_photos, pending_videos = [], []
     unchanged = 0
     pb = Progress("Checking existing dates", len(candidates))
     for item in candidates:
+        if item.media_type == MediaType.VIDEO and not write_video:
+            item.metadata_write_status = "not_requested"
+            item.metadata_verify_status = "not_required"
+            pb.step()
+            continue
+        if item.media_type not in (MediaType.PHOTO, MediaType.VIDEO):
+            item.metadata_write_status = "not_supported"
+            item.metadata_verify_status = "not_required"
+            pb.step()
+            continue
         existing = embedded_dates.get(item.norm_path)
         if existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
+            item.metadata_write_status = "already_correct"
+            item.metadata_verify_status = "not_required"
+            item.embedded_date_after = existing
             unchanged += 1
             pb.step()
             continue
+        item.metadata_write_status = "pending"
+        item.metadata_verify_status = "pending"
         pair = (item.path, item.capture_dt)
         (pending_videos if item.media_type == MediaType.VIDEO else pending_photos).append(pair)
     pb.done()
@@ -1744,44 +1898,143 @@ def write_metadata(
     total_pending = len(pending_photos) + len(pending_videos)
     pb = Progress("Writing embedded metadata", total_pending)
     failed = exiftool.write_dates(pending_photos, is_video=False, on_progress=pb.step)
-    failed.update(exiftool.write_dates(pending_videos, is_video=True, on_progress=pb.step))
+    failure_details = dict(getattr(exiftool, "last_errors", {}))
+    failed_video = exiftool.write_dates(pending_videos, is_video=True, on_progress=pb.step)
+    failed.update(failed_video)
+    failure_details.update(getattr(exiftool, "last_errors", {}))
     pb.done()
+
+    last_errors = failure_details
+    for item in candidates:
+        if item.metadata_write_status != "pending":
+            continue
+        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        if key in failed:
+            item.metadata_write_status = "failed"
+            item.metadata_verify_status = "not_run"
+            item.metadata_write_error = last_errors.get(key, "ExifTool reported a write failure; no diagnostic was returned.")
+            mark_item_error(item, ERR_METADATA_WRITE, f"Embedded metadata write failed: {item.metadata_write_error}")
+        else:
+            item.metadata_write_status = "written"
+            item.metadata_verify_status = "pending"
     return failed, total_pending - len(failed), unchanged
+
+
+def verify_written_metadata(
+    items: list[MediaItem], exiftool: ExifTool,
+) -> set[str]:
+    """Read back newly written dates and verify each against its resolved capture date."""
+    written = [item for item in items if item.metadata_write_status == "written" and item.path]
+    if not written:
+        return set()
+
+    msg("Verifying newly written embedded dates", "stage")
+    pb = Progress("Verifying embedded dates", len(written))
+    actual_dates = exiftool.read_dates(
+        [item.path for item in written],
+        on_progress=lambda count: pb.step(count),
+    )
+    pb.done()
+
+    failed = set()
+    for item in written:
+        actual = actual_dates.get(item.norm_path)
+        item.embedded_date_after = actual
+        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        if not actual:
+            item.metadata_verify_status = "failed"
+            item.metadata_verify_error = "ExifTool readback returned no supported embedded date tag."
+        elif abs((actual - item.capture_dt).total_seconds()) > 2.0:
+            item.metadata_verify_status = "failed"
+            item.metadata_verify_error = (
+                f"Readback date {actual.isoformat(sep=' ')} differs from expected "
+                f"{item.capture_dt.isoformat(sep=' ')}."
+            )
+        else:
+            item.metadata_verify_status = "verified"
+            continue
+        failed.add(key)
+        mark_item_error(item, ERR_METADATA_VERIFY, f"Embedded metadata verification failed: {item.metadata_verify_error}")
+    return failed
+
+
+def sync_filesystem_timestamps(items: list[MediaItem]) -> tuple[int, int]:
+    """Attempt filesystem timestamps for every resolved file, regardless of EXIF outcome."""
+    fully_synced = modified_synced = 0
+    pb = Progress("Synchronizing filesystem timestamps", len(items))
+    for item in items:
+        pb.step()
+        if not item.capture_dt:
+            continue
+        if not item.path or not item.path.exists():
+            item.filesystem_modified_status = "failed"
+            item.filesystem_created_status = "not_attempted" if os.name == "nt" else "not_applicable"
+            item.synced_ok = False
+            item.filesystem_error = "Media file is missing at timestamp synchronization."
+            mark_item_error(item, ERR_FILESYSTEM_MODIFIED, item.filesystem_error)
+            continue
+
+        modified, created, detail = sync_os_timestamps_detailed(item.path, item.capture_dt)
+        item.filesystem_modified_status = modified
+        item.filesystem_created_status = created
+        item.filesystem_error = detail
+        item.synced_ok = modified == "synced" and created in ("synced", "not_applicable")
+        if modified == "synced":
+            modified_synced += 1
+        else:
+            mark_item_error(item, ERR_FILESYSTEM_MODIFIED, detail or "Filesystem modification time failed.")
+        if created == "failed":
+            mark_item_error(item, ERR_WINDOWS_CREATED, detail or "Windows creation time failed.")
+        if item.synced_ok:
+            fully_synced += 1
+    pb.done()
+    return fully_synced, modified_synced
+
+
+def archive_json_sidecars(
+    items: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
+    target_dir: Path, move_json: bool = True,
+) -> int:
+    """Archive sidecars only when the date write/verification and supported timestamps succeeded."""
+    if not move_json:
+        return 0
+    json_dir = target_dir / "json"
+    moved = 0
+    pb = Progress("Archiving successfully applied JSON sidecars", len(items))
+    for item in items:
+        pb.step()
+        if not item.capture_dt or not item.path or not item.path.exists():
+            continue
+        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        if key in failed_paths or not item.synced_ok:
+            continue
+        if item.metadata_write_status not in ("already_correct", "written", "not_requested"):
+            continue
+        if item.metadata_verify_status in ("failed", "pending"):
+            continue
+        sidecar = json_index.find(item.path, item.album, item.orig_path)
+        item.sidecar_path = sidecar
+        if not sidecar or not sidecar.exists():
+            continue
+        try:
+            json_dir.mkdir(parents=True, exist_ok=True)
+            dest = unique_dest(json_dir, sidecar.name)
+            shutil.move(str(sidecar), str(dest))
+            item.sidecar_archived = True
+            moved += 1
+        except OSError as exc:
+            detail = f"JSON sidecar archive failed ({sidecar.name}): {exc}"
+            mark_item_error(item, ERR_JSON_ARCHIVE, detail)
+            msg(detail, "warning")
+    pb.done()
+    return moved
 
 
 def sync_and_cleanup(resolved: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
                      target_dir: Path, move_json: bool = True) -> tuple[int, int]:
-    """Sync OS dates; archive matching JSON sidecars only after successful sync."""
-    synced = moved = 0
-    json_dir = target_dir / "json"
-    pb = Progress("Syncing OS dates and JSONs", len(resolved))
-    for item in resolved:
-        pb.step()
-        if not item.capture_dt or not item.path.exists():
-            continue
-        key = str(item.path.resolve()).casefold()
-        if key in failed_paths:
-            item.synced_ok = False
-            item.error_code = item.error_code or ERR_SYNC
-            continue
-        if not sync_os_timestamps(item.path, item.capture_dt):
-            item.synced_ok = False
-            item.error_code = item.error_code or ERR_SYNC
-            continue
-        synced += 1
-        if move_json:
-            sidecar = json_index.find(item.path, item.album, item.orig_path)
-            item.sidecar_path = sidecar
-            if sidecar and sidecar.exists():
-                try:
-                    json_dir.mkdir(parents=True, exist_ok=True)
-                    dest = unique_dest(json_dir, sidecar.name)
-                    shutil.move(str(sidecar), str(dest))
-                    item.sidecar_archived = True
-                    moved += 1
-                except OSError as exc:
-                    msg(f"JSON move warning ({sidecar.name}): {exc}", "warning")
-    pb.done()
+    """Compatibility wrapper around the independently reusable sync/archive blocks."""
+    synced, _ = sync_filesystem_timestamps(resolved)
+    moved = archive_json_sidecars(resolved, failed_paths, json_index, target_dir, move_json)
     return synced, moved
 
 
@@ -1907,14 +2160,15 @@ def write_log(config: Config, stats: RunStats, items: list[MediaItem], label: st
     lines = [
         f"ts={datetime.now().strftime('%Y-%m-%dT%H:%M:%S')} | app={APP} {VER} | mode={label} | "
         f"dir={config.target_dir} | skipped={stats.skipped} | logged={len(logged)}",
-        "key: 1=no date | 4=flatten err | 5=sync err (dup mode 2 moves dups to Duplicates\\)",
+        "key: 0001=no date | 0004=flatten | 0005=metadata write | 0006=metadata verify | 0007=filesystem modified | 0008=Windows creation time | 0009=JSON archive",
     ]
     for it in logged:
         code = f"{it.error_code:04d}"
         disp = str(it.path or it.orig_path)
         rel = disp.replace(str(home), "~") if disp.startswith(str(home)) else disp
         sz_kb = f"{(it.size or 0) // 1024:,} KB" if it.size else "? KB"
-        lines.append(f"{code} | {rel} | {sz_kb}")
+        detail = it.error_detail.replace("\n", " ").replace("\r", " ")
+        lines.append(f"{code} | {rel} | {sz_kb} | {detail}")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1959,13 +2213,17 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
         ("Expected dated rows with ambiguous matches", f"{stats.csv_ambiguous_dated:,}"),
         ("Other expected-date failures", f"{stats.csv_other_dated_failure:,}"),
         ("All output media files", f"{stats.output_media:,}"),
-        ("All files with dates successfully synced", f"{stats.dated_output:,}"),
+        ("All files with verified embedded and filesystem dates", f"{stats.dated_output:,}"),
     ])
     say(f"\n{INDENT}{D}Date sources: metadata.csv {stats.from_csv:,} | filename {stats.from_fn:,} | "
         f"JSON {stats.from_json:,} | embedded tags {stats.from_exif:,}{R}")
     pbul([
-        ("Embedded metadata written", f"{stats.metadata_written:,}"),
+        ("Embedded metadata written and verified", f"{stats.metadata_written:,}"),
         ("Already-correct dates left untouched", f"{stats.metadata_unchanged:,}"),
+        ("Embedded metadata write failures", f"{stats.metadata_write_failed:,}"),
+        ("Embedded metadata verification failures", f"{stats.metadata_verify_failed:,}"),
+        ("Filesystem modification-time failures", f"{stats.filesystem_modified_failed:,}"),
+        ("Windows creation-time failures", f"{stats.filesystem_created_failed:,}"),
         ("JSON sidecars moved", f"{stats.cleaned_jsons:,}"),
         ("Skip log", str(config.log_path) if config.log_mode != "none" else "disabled"),
         ("Reports and accounting CSV", str(config.report_dir)),
@@ -2001,49 +2259,12 @@ def _path_signatures(paths: list[Path]) -> dict[str, tuple[int, int]]:
 
 
 def build_repair_plan(config: Config, exiftool: ExifTool) -> RepairPlan:
-    """Inspect only media already in the target folder; never extract or flatten."""
-    msg("Reading metadata.csv from folders and ZIPs", "stage")
-    records, metadata_files = load_metadata_records(config)
-    archives = discover_archives(config.target_dir)
-    archived_records, archive_csv_count = load_archived_metadata_records(archives)
-    records.extend(archived_records)
-    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
-    csv_map, dated_rows = index_metadata_records(records)
+    """Build repair preview state by running the reusable repair-discovery recipe."""
+    context = PipelineContext(config=config, mode="REPAIR_PREVIEW")
+    context.state["exiftool"] = exiftool
+    execute_workflow(context, REPAIR_PREVIEW_WORKFLOW)
+    return context.state["plan"]
 
-    msg("Discovering remaining media and JSON sidecars", "stage")
-    items, json_count = discover_media(config, [config.target_dir])
-    if not items:
-        raise RuntimeError("No existing media files were found in the selected target folder.")
-
-    json_index = JSONIndex(config.target_dir, [config.target_dir])
-    msg("Reading existing embedded dates", "stage")
-    read_pb = Progress("Reading embedded dates", len(items))
-    embedded_dates = exiftool.read_dates(
-        [item.path for item in items if item.path],
-        on_progress=lambda count: read_pb.step(count),
-    )
-    read_pb.done()
-
-    msg("Resolving dates: metadata.csv → filename → JSON → embedded tags", "stage")
-    resolve_dates(items, csv_map, json_index, embedded_dates)
-
-    return RepairPlan(
-        items=items,
-        metadata_records=records,
-        csv_map=csv_map,
-        json_index=json_index,
-        embedded_dates=embedded_dates,
-        metadata_files=metadata_files,
-        archives=archives,
-        media_signatures=_path_signatures([item.path for item in items if item.path]),
-        metadata_signatures=_path_signatures(metadata_files),
-        json_signatures=_path_signatures([path for paths in json_index.by_dir.values() for path in paths]),
-        archive_signatures=archive_signatures(archives),
-        metadata_csv_duplicate_copies=duplicate_csv_copies,
-        metadata_csv_in_archives=archive_csv_count,
-        json_count=json_count,
-        dated_csv_rows=dated_rows,
-    )
 
 
 def validate_repair_plan(config: Config, plan: RepairPlan) -> None:
@@ -2076,38 +2297,36 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                         failed_paths: Optional[set[str]] = None,
                         metadata_written: int = 0, metadata_unchanged: int = 0,
                         synced: int = 0, json_moved: int = 0) -> tuple[Path, Path]:
-    """Write a focused, row-by-row report for the remaining files only."""
+    """Write per-file results for matching, EXIF write/readback, and OS dates."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
-    failed_paths = failed_paths or set()
     report_path = config.report_dir / "date_repair_report.csv"
-    fields = ["filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
-              "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_metadata_action",
-              "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code"]
+    fields = [
+        "filename", "album", "size_bytes", "file_path", "resolved_date", "date_source",
+        "metadata_csv_match", "csv_warning", "embedded_date_before", "embedded_metadata_action",
+        "filesystem_timestamp_status", "json_sidecar", "json_archived", "error_code",
+        "metadata_write_status", "metadata_verify_status", "embedded_date_after",
+        "metadata_write_error", "metadata_verify_error", "filesystem_modified_status",
+        "filesystem_created_status", "filesystem_error", "error_detail",
+    ]
     counts = Counter()
     with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for item in plan.items:
-            key = str(item.path.resolve()).casefold() if item.path else ""
             existing = plan.embedded_dates.get(item.norm_path)
             if mode == "PREVIEW":
                 action = _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata)
                 fs_status = "not_run"
-            elif not item.capture_dt:
-                action, fs_status = "no_date_found", "not_run"
-            elif key in failed_paths:
-                action, fs_status = "write_or_verification_failed", "not_synced"
-            elif item.media_type == MediaType.VIDEO and not config.write_video_metadata:
-                action = "embedded_video_metadata_not_requested"
-                fs_status = "synced" if item.synced_ok else "sync_failed"
-            elif existing and abs((existing - item.capture_dt).total_seconds()) <= 2.0:
-                action = "already_correct"
-                fs_status = "synced" if item.synced_ok else "sync_failed"
-            elif not item.synced_ok:
-                action, fs_status = "sync_failed", "failed"
             else:
-                action = "written"
-                fs_status = "synced"
+                action = item.metadata_write_status
+                if action == "written" and item.metadata_verify_status == "verified":
+                    action = "written_and_verified"
+                elif item.metadata_verify_status == "failed":
+                    action = "verification_failed"
+                fs_status = (
+                    f"modified={item.filesystem_modified_status}; "
+                    f"created={item.filesystem_created_status}"
+                )
             counts[action] += 1
             writer.writerow({
                 "filename": item.name,
@@ -2124,11 +2343,24 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
                 "json_sidecar": str(item.sidecar_path) if item.sidecar_path else "",
                 "json_archived": "yes" if item.sidecar_archived else "no",
                 "error_code": item.error_code,
+                "metadata_write_status": item.metadata_write_status,
+                "metadata_verify_status": item.metadata_verify_status,
+                "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item.embedded_date_after else "",
+                "metadata_write_error": item.metadata_write_error,
+                "metadata_verify_error": item.metadata_verify_error,
+                "filesystem_modified_status": item.filesystem_modified_status,
+                "filesystem_created_status": item.filesystem_created_status,
+                "filesystem_error": item.filesystem_error,
+                "error_detail": item.error_detail,
             })
 
     summary_path = config.report_dir / "date_repair_summary.txt"
     resolved = sum(1 for item in plan.items if item.capture_dt)
     unresolved = len(plan.items) - resolved
+    write_failures = sum(1 for item in plan.items if item.metadata_write_status in ("failed", "unavailable"))
+    verify_failures = sum(1 for item in plan.items if item.metadata_verify_status == "failed")
+    modified_failures = sum(1 for item in plan.items if item.filesystem_modified_status == "failed")
+    created_failures = sum(1 for item in plan.items if item.filesystem_created_status == "failed")
     lines = [
         f"{APP} {VER} — Date Repair {mode}",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
@@ -2146,13 +2378,16 @@ def write_repair_report(config: Config, plan: RepairPlan, mode: str,
         f"Resolved from JSON: {sum(1 for i in plan.items if i.date_source == DateSource.JSON):,}",
         f"Resolved from embedded metadata: {sum(1 for i in plan.items if i.date_source == DateSource.EXIF):,}",
         "",
-        f"Embedded metadata successfully written: {metadata_written:,}",
+        f"Embedded metadata written and verified: {metadata_written:,}",
         f"Embedded metadata already correct: {metadata_unchanged:,}",
-        f"Filesystem timestamps synchronized: {synced:,}",
+        f"Embedded metadata write failures: {write_failures:,}",
+        f"Embedded metadata verification failures: {verify_failures:,}",
+        f"Filesystem modification timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_modified_status == 'synced'):,}",
+        f"Windows creation timestamps synchronized: {sum(1 for i in plan.items if i.filesystem_created_status == 'synced'):,}",
+        f"Filesystem modification timestamp failures: {modified_failures:,}",
+        f"Windows creation timestamp failures: {created_failures:,}",
+        f"Files fully synchronized: {synced:,}",
         f"JSON sidecars archived: {json_moved:,}",
-        f"Still unresolved after repair: {counts.get('no_date_found', unresolved):,}",
-        f"Write/verification failures: {counts.get('write_or_verification_failed', 0):,}",
-        f"Filesystem sync failures: {counts.get('sync_failed', 0):,}",
         "",
         f"Row-by-row report: {report_path}",
     ]
@@ -2194,7 +2429,11 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
         pbul([
             ("Embedded metadata written and verified", f"{metadata_written:,}"),
             ("Already-correct metadata left untouched", f"{metadata_unchanged:,}"),
-            ("Filesystem timestamps synchronized", f"{synced:,}"),
+            ("Filesystem timestamps fully synchronized", f"{synced:,}"),
+            ("Embedded metadata write failures", f"{sum(1 for item in plan.items if item.metadata_write_status in ('failed', 'unavailable')):,}"),
+            ("Embedded metadata verification failures", f"{sum(1 for item in plan.items if item.metadata_verify_status == 'failed'):,}"),
+            ("Filesystem modification-time failures", f"{sum(1 for item in plan.items if item.filesystem_modified_status == 'failed'):,}"),
+            ("Windows creation-time failures", f"{sum(1 for item in plan.items if item.filesystem_created_status == 'failed'):,}"),
             ("JSON sidecars moved into ./json", f"{json_moved:,}"),
             ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
         ])
@@ -2203,7 +2442,7 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
 
 def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
                     plan: Optional[RepairPlan] = None) -> RepairPlan:
-    """Dry preview or targeted date repair; deliberately skips full Takeout stages."""
+    """Execute the native date-repair recipe using the same reusable date blocks."""
     label = "DRY PREVIEW" if is_dry else "LIVE"
     if DASHBOARD:
         DASHBOARD.message(f"DATE REPAIR {label} — {config.target_dir}", "stage")
@@ -2218,57 +2457,9 @@ def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
 
     if plan is None:
         raise RuntimeError("LIVE date repair requires a completed dry-preview plan.")
-    validate_repair_plan(config, plan)
-    resolved = [item for item in plan.items if item.capture_dt]
-    msg("Applying resolved dates to remaining files", "stage")
-    failed_paths, metadata_written, metadata_unchanged = write_metadata(
-        resolved, exiftool, config.write_video_metadata, plan.embedded_dates
-    )
-
-    # Verify newly written dates with a fresh, batched ExifTool read before
-    # marking the repair successful or archiving its JSON sidecar.
-    to_verify = [item for item in resolved
-                 if item.media_type == MediaType.PHOTO or
-                 (item.media_type == MediaType.VIDEO and config.write_video_metadata)]
-    already_correct = {item.norm_path for item in to_verify
-                       if (existing := plan.embedded_dates.get(item.norm_path)) and
-                       abs((existing - item.capture_dt).total_seconds()) <= 2.0}
-    written_items = [item for item in to_verify if item.norm_path not in already_correct
-                     and str(item.path.resolve()).casefold() not in failed_paths]
-    if written_items:
-        msg("Verifying written embedded dates", "stage")
-        verify_pb = Progress("Verifying embedded dates", len(written_items))
-        verified_dates = exiftool.read_dates(
-            [item.path for item in written_items if item.path],
-            on_progress=lambda count: verify_pb.step(count),
-        )
-        verify_pb.done()
-        for item in written_items:
-            actual = verified_dates.get(item.norm_path)
-            if not actual or abs((actual - item.capture_dt).total_seconds()) > 2.0:
-                failed_paths.add(str(item.path.resolve()).casefold())
-    metadata_written = sum(
-        1 for item in written_items
-        if str(item.path.resolve()).casefold() not in failed_paths
-    )
-
-    msg("Synchronizing filesystem dates and archiving matching JSON sidecars", "stage")
-    synced, json_moved = sync_and_cleanup(
-        resolved, failed_paths, plan.json_index, config.target_dir, config.move_json
-    )
-    for item in resolved:
-        if str(item.path.resolve()).casefold() in failed_paths:
-            item.synced_ok = False
-            item.error_code = item.error_code or ERR_SYNC
-
-    stats = RunStats()
-    stats.skipped = sum(1 for item in plan.items if item.error_code != 0)
-    write_repair_report(config, plan, "LIVE", failed_paths, metadata_written,
-                        metadata_unchanged, synced, json_moved)
-    write_log(config, stats, plan.items, "DATE REPAIR")
-    print_repair_summary(config, plan, "LIVE", metadata_written,
-                         metadata_unchanged, synced, json_moved)
-    msg(f"Date repair report: {config.report_dir / 'date_repair_summary.txt'}", "success")
+    context = PipelineContext(config=config, mode="LIVE")
+    context.state.update({"plan": plan, "exiftool": exiftool})
+    execute_workflow(context, configured_workflow(REPAIR_LIVE_WORKFLOW, config))
     return plan
 
 
@@ -2378,11 +2569,19 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
     config.report_dir.mkdir(parents=True, exist_ok=True)
     accounts = account_metadata_rows(records, items, config.target_dir)
     output_items = [it for it in items if is_final_output_file(it, config.target_dir)]
-    dated_items = [it for it in output_items if it.capture_dt and it.synced_ok]
+    dated_items = [
+        it for it in output_items
+        if it.capture_dt and it.synced_ok
+        and it.metadata_write_status in ("already_correct", "written")
+        and it.metadata_verify_status in ("not_required", "verified")
+    ]
     stats.output_media = len(output_items)
     stats.dated_output = len(dated_items)
-    stats.date_apply_failed = sum(1 for it in output_items if it.capture_dt and not it.synced_ok) + sum(
-        1 for it in output_items if not it.capture_dt
+    stats.date_apply_failed = sum(
+        1 for it in output_items
+        if not it.capture_dt or not it.synced_ok
+        or it.metadata_write_status not in ("already_correct", "written")
+        or it.metadata_verify_status not in ("not_required", "verified")
     )
     stats.metadata_rows = len(records)
     stats.csv_inventory_expected = len(accounts)
@@ -2404,6 +2603,10 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
         item, expected = row.item, row.record.taken_dt
         if row.status != "present" or not item or not expected or not item.capture_dt or not item.synced_ok:
             return False
+        if item.metadata_write_status not in ("already_correct", "written"):
+            return False
+        if item.metadata_verify_status not in ("not_required", "verified"):
+            return False
         if not is_final_output_file(item, config.target_dir):
             return False
         return abs((item.capture_dt - expected).total_seconds()) <= 2.0
@@ -2420,7 +2623,10 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
     with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
         fields = ["metadata_file", "csv_row", "filename", "album", "size_bytes",
                   "expected_metadata_date", "output_capture_date", "date_matches_csv",
-                  "accounting_status", "match_method", "output_path", "date_source", "date_applied"]
+                  "accounting_status", "match_method", "output_path", "date_source", "date_applied",
+                  "embedded_write_status", "embedded_verify_status", "embedded_date_after",
+                  "metadata_write_error", "metadata_verify_error", "filesystem_modified_status",
+                  "filesystem_created_status", "filesystem_error", "error_detail"]
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for row in accounts:
@@ -2454,7 +2660,16 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
                 "match_method": row.match_kind,
                 "output_path": output_path,
                 "date_source": item.date_source if item else "",
-                "date_applied": "yes" if is_correct else "no",
+                "date_applied": "yes" if is_correct else "no" if expected else "n/a",
+                "embedded_write_status": item.metadata_write_status if item else "",
+                "embedded_verify_status": item.metadata_verify_status if item else "",
+                "embedded_date_after": item.embedded_date_after.isoformat(sep=" ") if item and item.embedded_date_after else "",
+                "metadata_write_error": item.metadata_write_error if item else "",
+                "metadata_verify_error": item.metadata_verify_error if item else "",
+                "filesystem_modified_status": item.filesystem_modified_status if item else "",
+                "filesystem_created_status": item.filesystem_created_status if item else "",
+                "filesystem_error": item.filesystem_error if item else "",
+                "error_detail": item.error_detail if item else "",
             })
 
     pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
@@ -2483,10 +2698,14 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
         "",
         "OUTPUT FILE CHECK",
         f"Media files present in output: {stats.output_media}",
-        f"Files with a resolved date successfully synced: {stats.dated_output}",
+        f"Files with verified embedded dates and filesystem timestamps: {stats.dated_output}",
         f"Files without an applied date: {stats.date_apply_failed}",
-        f"Embedded metadata writes completed: {stats.metadata_written}",
+        f"Embedded metadata written and verified: {stats.metadata_written}",
         f"Already-correct embedded dates left untouched: {stats.metadata_unchanged}",
+        f"Embedded metadata write failures: {stats.metadata_write_failed}",
+        f"Embedded metadata verification failures: {stats.metadata_verify_failed}",
+        f"Filesystem modification timestamp failures: {stats.filesystem_modified_failed}",
+        f"Windows creation timestamp failures: {stats.filesystem_created_failed}",
         "",
         "GPTK metadata.csv INVENTORY",
         f"Media rows in metadata.csv after exact-inventory deduplication: {stats.metadata_rows}",
@@ -2500,7 +2719,7 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
         "Exact duplicate whole-CSV inventories are counted once; partial overlaps and individual rows are never silently removed.",
         "Media inventory coverage counts every retained metadata.csv media row, including rows without a reference date.",
         "Rows without a CSV date are accounted for but excluded from the expected-date benchmark.",
-        "A successful row means the final output exists, its resolved date matches metadata.csv within 2 seconds, and GTMO reports the date application/sync as successful.",
+        "A successful row means the final output exists, its resolved date matches metadata.csv within 2 seconds, embedded metadata is already correct or was written and verified, and supported filesystem timestamps were verified.",
         f"Row-by-row report: {report_path}",
     ]
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2515,120 +2734,360 @@ def discover_archives(target_dir: Path) -> list[Path]:
     )
 
 
+def execute_workflow(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
+    """Execute the selected operation blocks in recipe order against shared state."""
+    for block_name in recipe.blocks:
+        block = OPERATION_BLOCKS.get(block_name)
+        if block is None:
+            raise RuntimeError(f"Workflow '{recipe.name}' references unknown block '{block_name}'.")
+        try:
+            block.handler(context)
+        except Exception as exc:
+            raise RuntimeError(f"Workflow '{recipe.name}' stopped in block '{block_name}': {exc}") from exc
+    return context
+
+
+def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
+    config, stats = ctx.config, ctx.stats
+    archives = discover_archives(config.target_dir)
+    msg("Reading metadata.csv from folders and ZIPs", "stage")
+    records, metadata_files = load_metadata_records(config)
+    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    records.extend(archived_records)
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    csv_map, csv_dated_rows = index_metadata_records(records)
+    ctx.state.update({
+        "archives": archives, "metadata_records": records, "metadata_files": metadata_files,
+        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
+        "csv_map": csv_map, "csv_dated_rows": csv_dated_rows,
+    })
+    stats.zips = len(archives)
+    stats.metadata_csv_files = len(metadata_files)
+    stats.metadata_csv_in_archives = archive_csv_count
+    stats.metadata_csv_duplicate_copies = duplicate_csv_copies
+    stats.metadata_rows = len(records)
+
+
+def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
+    msg("Building Takeout inventory", "stage")
+    summary, manifest_rows = build_manifest(config, sevenzip)
+    write_manifest_files(config, summary, manifest_rows)
+    list_rows = build_list_rows(manifest_rows, state["csv_map"], album_filter=config.album_filter)
+    write_list_csv(config, list_rows)
+    stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
+    stats.jsons = sum(1 for row in manifest_rows if row.is_json)
+    stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
+    stats.from_fn = sum(1 for row in list_rows if row.date_source == "fn")
+    stats.unresolved = sum(1 for row in list_rows if not row.target_date)
+    stats.needs_attn = sum(1 for row in list_rows if row.needs_attention)
+    stats.skipped = 0
+    ctx.state["plan"] = RunPlan(
+        summary, manifest_rows, state["archives"], archive_signatures(state["archives"]),
+        list_rows, state["metadata_records"], len(state["metadata_files"]), state["archive_csv_count"],
+    )
+    msg(f"Preview ready: {len(list_rows):,} media entries; manifest will be reused for LIVE", "success")
+
+
+def _block_validate_full_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("LIVE requires a completed dry-preview plan; run the preview first.")
+    validate_run_plan(plan)
+    ctx.state.update({
+        "archives": plan.archives, "metadata_records": plan.metadata_records,
+        "csv_map": index_metadata_records(plan.metadata_records)[0],
+        "list_rows": plan.list_rows,
+    })
+    ctx.stats.zips = len(plan.archives)
+    ctx.stats.metadata_csv_files = plan.metadata_csv_files
+    ctx.stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
+    ctx.stats.metadata_rows = len(plan.metadata_records)
+    msg("Reusing dry-run manifest; no second manifest build", "success")
+
+
+def _block_extract_archives(ctx: PipelineContext) -> None:
+    config = ctx.config
+    sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
+    msg("Extracting Takeout archives", "stage")
+    ctx.state["staging_dirs"] = extract_archives(config, sevenzip, ctx.state["archives"])
+
+
+def _block_discover_media(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    scan_roots = [config.target_dir] + state.get("staging_dirs", [])
+    msg("Discovering media and JSON sidecars", "stage")
+    items, json_count = discover_media(config, scan_roots)
+    msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
+    state.update({"scan_roots": scan_roots, "items": items, "json_count": json_count})
+    stats.jsons = json_count
+    root_path = str(config.target_dir.resolve()).casefold()
+    stats.root_media = sum(1 for it in items if it.path and str(it.path.parent.resolve()).casefold() == root_path)
+    stats.nested_media = len(items) - stats.root_media
+
+
+def _block_organize_media(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    items = state["items"]
+    msg("Checking same-size files for duplicate content", "stage")
+    hash_same_size(items, config.workers, config.hash_chunk_mb)
+    msg("Flattening media into album folders", "stage")
+    kept, dups_dir, dups_del, renamed = flatten_items(config, items, config.duplicate_mode)
+    stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
+    state["json_index"] = JSONIndex(config.target_dir, state["scan_roots"])
+    state["active_items"] = [it for it in items if it.path and it.flattened_ok]
+
+
+def _block_load_repair_inventory(ctx: PipelineContext) -> None:
+    config, state = ctx.config, ctx.state
+    msg("Reading metadata.csv from folders and ZIPs", "stage")
+    records, metadata_files = load_metadata_records(config)
+    archives = discover_archives(config.target_dir)
+    archived_records, archive_csv_count = load_archived_metadata_records(archives)
+    records.extend(archived_records)
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    csv_map, dated_rows = index_metadata_records(records)
+    msg("Discovering remaining media and JSON sidecars", "stage")
+    items, json_count = discover_media(config, [config.target_dir])
+    if not items:
+        raise RuntimeError("No existing media files were found in the selected target folder.")
+    state.update({
+        "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
+        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
+        "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
+        "json_count": json_count, "json_index": JSONIndex(config.target_dir, [config.target_dir]),
+    })
+
+
+def _block_read_embedded_dates(ctx: PipelineContext) -> None:
+    state, config = ctx.state, ctx.config
+    items = state.get("active_items", state.get("items", []))
+    exiftool = state.get("exiftool")
+    if exiftool is None and config.exiftool_path:
+        exiftool = ExifToolImpl(config.exiftool_path, chunk_size=config.chunk_size)
+    state["exiftool"] = exiftool
+    if exiftool and items:
+        msg("Reading existing embedded dates", "stage")
+        pb = Progress("Reading embedded dates", len(items))
+        embedded_dates = exiftool.read_dates(
+            [item.path for item in items if item.path],
+            on_progress=lambda count: pb.step(count),
+        )
+        pb.done()
+    else:
+        embedded_dates = {}
+        if not exiftool:
+            msg("ExifTool is unavailable; embedded metadata will not be read or written", "warning")
+    state["embedded_dates"] = embedded_dates
+
+
+def _block_resolve_dates(ctx: PipelineContext) -> None:
+    state, stats = ctx.state, ctx.stats
+    items = state.get("active_items", state.get("items", []))
+    msg("Resolving capture dates: metadata.csv → filename → JSON → embedded EXIF", "stage")
+    stats.from_csv, stats.from_fn, stats.from_json, stats.from_exif, stats.unresolved = resolve_dates(
+        items, state["csv_map"], state["json_index"], state.get("embedded_dates", {})
+    )
+    state["resolved_items"] = [item for item in items if item.capture_dt is not None]
+
+
+def _block_write_embedded_metadata(ctx: PipelineContext) -> None:
+    """Write missing/different embedded dates and retain per-file write outcomes."""
+    state, config = ctx.state, ctx.config
+    resolved = state.get("resolved_items", [])
+    exiftool = state.get("exiftool")
+    if exiftool and resolved:
+        msg("Writing only missing or different embedded metadata", "stage")
+        failed, _, _ = write_metadata(
+            resolved, exiftool, config.write_video_metadata, state.get("embedded_dates", {})
+        )
+    else:
+        failed = set()
+        for item in resolved:
+            if item.media_type == MediaType.VIDEO and not config.write_video_metadata:
+                item.metadata_write_status = "not_requested"
+                item.metadata_verify_status = "not_required"
+            else:
+                item.metadata_write_status = "unavailable"
+                item.metadata_verify_status = "not_run"
+                key = os.path.normcase(os.path.abspath(str(item.path))).casefold() if item.path else ""
+                if key:
+                    failed.add(key)
+                mark_item_error(item, ERR_METADATA_WRITE, "ExifTool is unavailable; embedded metadata was not written.")
+    state["failed_paths"] = failed
+
+
+def _block_verify_embedded_metadata(ctx: PipelineContext) -> None:
+    """Read back only newly written dates and merge verification failures."""
+    state, stats = ctx.state, ctx.stats
+    resolved = state.get("resolved_items", [])
+    exiftool = state.get("exiftool")
+    failed = set(state.get("failed_paths", set()))
+    if exiftool and resolved:
+        failed.update(verify_written_metadata(resolved, exiftool))
+    state["failed_paths"] = failed
+    stats.metadata_written = sum(
+        1 for item in resolved
+        if item.metadata_write_status == "written" and item.metadata_verify_status == "verified"
+    )
+    stats.metadata_unchanged = sum(1 for item in resolved if item.metadata_write_status == "already_correct")
+    stats.metadata_write_failed = sum(
+        1 for item in resolved if item.metadata_write_status in ("failed", "unavailable")
+    )
+    stats.metadata_verify_failed = sum(1 for item in resolved if item.metadata_verify_status == "failed")
+
+
+def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
+    msg("Synchronizing filesystem timestamps independently of embedded metadata results", "stage")
+    synced, modified_synced = sync_filesystem_timestamps(ctx.state.get("resolved_items", []))
+    ctx.state["synced_count"] = synced
+    ctx.state["modified_synced_count"] = modified_synced
+    ctx.stats.synced = synced
+    resolved = ctx.state.get("resolved_items", [])
+    ctx.stats.filesystem_modified_failed = sum(1 for item in resolved if item.filesystem_modified_status == "failed")
+    ctx.stats.filesystem_created_failed = sum(1 for item in resolved if item.filesystem_created_status == "failed")
+
+
+def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    moved = archive_json_sidecars(
+        state.get("resolved_items", []), state.get("failed_paths", set()),
+        state["json_index"], config.target_dir, config.move_json,
+    )
+    state["json_moved"] = moved
+    stats.cleaned_jsons = moved
+
+
+def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
+    state, config = ctx.state, ctx.config
+    items = state["items"]
+    json_paths = [path for paths in state["json_index"].by_dir.values() for path in paths]
+    ctx.state["plan"] = RepairPlan(
+        items=items,
+        metadata_records=state["metadata_records"],
+        csv_map=state["csv_map"],
+        json_index=state["json_index"],
+        embedded_dates=state["embedded_dates"],
+        metadata_files=state["metadata_files"],
+        archives=state["archives"],
+        media_signatures=_path_signatures([item.path for item in items if item.path]),
+        metadata_signatures=_path_signatures(state["metadata_files"]),
+        json_signatures=_path_signatures(json_paths),
+        archive_signatures=archive_signatures(state["archives"]),
+        metadata_csv_duplicate_copies=state["duplicate_csv_copies"],
+        metadata_csv_in_archives=state["archive_csv_count"],
+        json_count=state["json_count"],
+        dated_csv_rows=state["dated_rows"],
+    )
+
+
+def _block_validate_repair_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("LIVE date repair requires a completed dry-preview plan.")
+    validate_repair_plan(ctx.config, plan)
+    ctx.state.update({
+        "items": plan.items, "active_items": plan.items, "resolved_items": [i for i in plan.items if i.capture_dt],
+        "csv_map": plan.csv_map, "json_index": plan.json_index,
+        "embedded_dates": plan.embedded_dates,
+    })
+
+
+def _block_write_full_reports(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    items = state["items"]
+    msg("Updating final work list and metadata.csv accounting", "stage")
+    update_list_csv(config, items, state["list_rows"])
+    stats.skipped = sum(1 for item in items if item.error_code != 0)
+    summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats)
+    write_log(config, stats, items, "LIVE")
+    msg(f"Final accounting report: {summary_path}", "success")
+    cleanup_staging(config, state.get("staging_dirs", []))
+
+
+def _block_write_repair_reports(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    plan = state["plan"]
+    stats.skipped = sum(1 for item in plan.items if item.error_code != 0)
+    write_repair_report(
+        config, plan, "LIVE", state.get("failed_paths", set()), stats.metadata_written,
+        stats.metadata_unchanged, stats.synced, stats.cleaned_jsons,
+    )
+    write_log(config, stats, plan.items, "DATE REPAIR")
+    print_repair_summary(config, plan, "LIVE", stats.metadata_written,
+                         stats.metadata_unchanged, stats.synced, stats.cleaned_jsons)
+    msg(f"Date repair report: {config.report_dir / 'date_repair_summary.txt'}", "success")
+
+
+OPERATION_BLOCKS = {
+    block.name: block for block in (
+        OperationBlock("full_preflight_metadata", _block_full_preflight_metadata),
+        OperationBlock("full_preflight_manifest", _block_full_preflight_manifest),
+        OperationBlock("validate_full_plan", _block_validate_full_plan),
+        OperationBlock("extract_archives", _block_extract_archives),
+        OperationBlock("discover_media", _block_discover_media),
+        OperationBlock("organize_media", _block_organize_media),
+        OperationBlock("load_repair_inventory", _block_load_repair_inventory),
+        OperationBlock("read_embedded_dates", _block_read_embedded_dates),
+        OperationBlock("resolve_dates", _block_resolve_dates),
+        OperationBlock("write_embedded_metadata", _block_write_embedded_metadata),
+        OperationBlock("verify_embedded_metadata", _block_verify_embedded_metadata),
+        OperationBlock("sync_filesystem_timestamps", _block_sync_filesystem_timestamps),
+        OperationBlock("archive_json_sidecars", _block_archive_json_sidecars),
+        OperationBlock("snapshot_repair_plan", _block_snapshot_repair_plan),
+        OperationBlock("validate_repair_plan", _block_validate_repair_plan),
+        OperationBlock("write_full_reports", _block_write_full_reports),
+        OperationBlock("write_repair_reports", _block_write_repair_reports),
+    )
+}
+
+FULL_DRY_WORKFLOW = WorkflowRecipe(
+    "Full Takeout preview", ("full_preflight_metadata", "full_preflight_manifest")
+)
+FULL_LIVE_WORKFLOW = WorkflowRecipe(
+    "Full Takeout processing", (
+        "validate_full_plan", "extract_archives", "discover_media", "organize_media",
+        "read_embedded_dates", "resolve_dates", "write_embedded_metadata",
+        "verify_embedded_metadata", "sync_filesystem_timestamps", "archive_json_sidecars",
+        "write_full_reports",
+    ),
+)
+REPAIR_PREVIEW_WORKFLOW = WorkflowRecipe(
+    "Date repair preview", (
+        "load_repair_inventory", "read_embedded_dates", "resolve_dates", "snapshot_repair_plan",
+    ),
+)
+REPAIR_LIVE_WORKFLOW = WorkflowRecipe(
+    "Date repair", (
+        "validate_repair_plan", "write_embedded_metadata", "verify_embedded_metadata",
+        "sync_filesystem_timestamps", "archive_json_sidecars", "write_repair_reports",
+    ),
+)
+
+
+def configured_workflow(recipe: WorkflowRecipe, config: Config) -> WorkflowRecipe:
+    """Apply Config choices to the recipe before running its ordered operation blocks."""
+    selected = tuple(
+        block for block in recipe.blocks
+        if not (block == "archive_json_sidecars" and not config.move_json)
+    )
+    return WorkflowRecipe(recipe.name, selected)
+
+
 def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
-    """Build one preview plan, then reuse it for LIVE without rebuilding the manifest."""
+    """Run the selected full-processing recipe; dry preview state is reused for LIVE."""
     label = "DRY PREVIEW" if is_dry else "LIVE"
     if DASHBOARD:
         DASHBOARD.message(f"{label} RUN — {config.target_dir}", "stage")
     else:
         say(f"\n{INDENT}{C}{B}{label} RUN{R} {D}— {config.target_dir}{R}")
-    sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
-
-    if is_dry:
-        archives = discover_archives(config.target_dir)
-        msg("Reading metadata.csv from folders and ZIPs", "stage")
-        records, metadata_files = load_metadata_records(config)
-        archived_records, archive_csv_count = load_archived_metadata_records(archives)
-        records.extend(archived_records)
-        records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
-        stats.metadata_csv_duplicate_copies = duplicate_csv_copies
-        csv_map, csv_dated_rows = index_metadata_records(records)
-        msg("Building Takeout inventory", "stage")
-        summary, manifest_rows = build_manifest(config, sevenzip)
-        write_manifest_files(config, summary, manifest_rows)
-        list_rows = build_list_rows(manifest_rows, csv_map, album_filter=config.album_filter)
-        write_list_csv(config, list_rows)
-        stats.zips = len(archives)
-        stats.source_media = sum(1 for row in manifest_rows if not row.is_json and row.ext.casefold() in MEDIA_EXTS)
-        stats.jsons = sum(1 for row in manifest_rows if row.is_json)
-        stats.metadata_csv_files = len(metadata_files)
-        stats.metadata_csv_in_archives = archive_csv_count
-        stats.metadata_rows = len(records)
-        stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
-        stats.from_fn = sum(1 for row in list_rows if row.date_source == "fn")
-        stats.unresolved = sum(1 for row in list_rows if not row.target_date)
-        stats.needs_attn = sum(1 for row in list_rows if row.needs_attention)
-        stats.skipped = 0
-        msg(f"Preview ready: {len(list_rows):,} media entries; manifest will be reused for LIVE", "success")
-        return RunPlan(summary, manifest_rows, archives, archive_signatures(archives), list_rows,
-                       records, len(metadata_files), archive_csv_count)
-
-    if plan is None:
-        raise RuntimeError("LIVE requires a completed dry-preview plan; run the preview first.")
-    validate_run_plan(plan)
-    manifest_rows, archives = plan.manifest_entries, plan.archives
-    stats.zips = len(archives)
-    msg("Reusing dry-run manifest; no second manifest build", "success")
-
-    msg("Extracting Takeout archives", "stage")
-    staging_dirs = extract_archives(config, sevenzip, archives)
-
-    records = plan.metadata_records
-    csv_map, csv_dated_rows = index_metadata_records(records)
-    stats.metadata_csv_files = plan.metadata_csv_files
-    stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
-    stats.metadata_rows = len(records)
-    if csv_dated_rows:
-        msg(f"Reusing {csv_dated_rows:,} dated rows from metadata.csv; no second CSV scan", "success")
-    elif not records:
-        msg("No metadata.csv rows found; using filename, JSON and embedded-date fallbacks", "warning")
-    list_rows = plan.list_rows
-
-    msg("Discovering media and JSON sidecars", "stage")
-    scan_roots = [config.target_dir] + staging_dirs
-    items, json_count = discover_media(config, scan_roots)
-    msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
-    stats.jsons = json_count
-    root_path = str(config.target_dir.resolve()).casefold()
-    stats.root_media = sum(1 for it in items if str(it.path.parent.resolve()).casefold() == root_path)
-    stats.nested_media = len(items) - stats.root_media
-
-    msg("Checking same-size files for duplicate content", "stage")
-    hash_same_size(items, config.workers, config.hash_chunk_mb)
-
-    msg("Flattening media into album folders", "stage")
-    kept, dups_dir, dups_del, renamed = flatten_items(config, items, config.duplicate_mode)
-    stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
-
-    json_index = JSONIndex(config.target_dir, scan_roots)
-    exiftool = ExifToolImpl(config.exiftool_path, chunk_size=config.chunk_size) if config.exiftool_path else None
-    active = [it for it in items if it.path and it.flattened_ok]
-    embedded_dates = {}
-    if exiftool and active:
-        msg("Reading embedded dates in batches (single pass)", "stage")
-        read_pb = Progress("Reading embedded dates", len(active))
-        embedded_dates = exiftool.read_dates(
-            [it.path for it in active], on_progress=lambda count: read_pb.step(count)
-        )
-        read_pb.done()
-
-    msg("Resolving capture dates: metadata.csv → filename → JSON → embedded EXIF", "stage")
-    stats.from_csv, stats.from_fn, stats.from_json, stats.from_exif, stats.unresolved = resolve_dates(
-        active, csv_map, json_index, embedded_dates
-    )
-
-    resolved = [it for it in active if it.capture_dt is not None]
-    if exiftool and resolved:
-        msg("Applying only missing or different embedded metadata", "stage")
-        failed_all, stats.metadata_written, stats.metadata_unchanged = write_metadata(
-            resolved, exiftool, config.write_video_metadata, embedded_dates
-        )
-    else:
-        failed_all = set()
-
-    msg("Synchronizing filesystem dates and archiving applied JSON sidecars", "stage")
-    stats.synced, stats.cleaned_jsons = sync_and_cleanup(
-        resolved, failed_all, json_index, config.target_dir, config.move_json
-    )
-
-    msg("Updating final work list and metadata.csv accounting", "stage")
-    update_list_csv(config, items, list_rows)
-    stats.skipped = sum(1 for it in items if it.error_code != 0)
-    summary_path = write_metadata_accounting(config, records, items, stats)
-    write_log(config, stats, items, "LIVE")
-    msg(f"Final accounting report: {summary_path}", "success")
-    cleanup_staging(config, staging_dirs)
-    return plan
+    context = PipelineContext(config=config, mode=label, stats=stats)
+    if plan is not None:
+        context.state["plan"] = plan
+    recipe = FULL_DRY_WORKFLOW if is_dry else FULL_LIVE_WORKFLOW
+    execute_workflow(context, configured_workflow(recipe, config))
+    return context.state.get("plan")
 
 
 def run_with_ui(config: Config, stats: RunStats, is_dry: bool,
