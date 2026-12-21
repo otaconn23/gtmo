@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.2
+- Extract ZIP members atomically and validate cached outputs using file fingerprints and ExifTool media checks.
+
 ## 5.3.0
 - Add a final-output index and stronger worklist-to-manifest matching.
 
