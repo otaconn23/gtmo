@@ -52,7 +52,7 @@ The GUI uses the same engine workflow functions as the CLI. GTMO manages ExifToo
 
 On macOS/Linux the official ExifTool Perl distribution requires a Perl runtime. The Windows ExifTool command-line executable package includes its runtime. Python ZIP support is used for Takeout archives; 7-Zip is not a normal prerequisite.
 
-The original command-line entry point remains available as `python gtmo.py`.
+The original command-line entry point remains available as `python gtmo.py`. Beta packages are published as GitHub prereleases after the cross-platform build and test workflow succeeds.
 
 ## Desktop direction
 

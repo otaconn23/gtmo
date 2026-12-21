@@ -1,0 +1,91 @@
+name: Desktop release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "release-trigger.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install desktop build dependencies
+        run: python -m pip install --upgrade pip -r requirements-desktop.txt
+      - name: Compile source
+        run: python -m compileall -q src
+      - name: Run regression and desktop smoke tests
+        run: python -m unittest discover -s tests -v
+      - name: Build standalone desktop application
+        shell: bash
+        run: |
+          cd src
+          python -m PyInstaller --clean --noconfirm --windowed --name GTMO --paths . --distpath ../dist --workpath ../build/pyinstaller desktop_launcher.py
+      - name: Package Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/GTMO/*" -DestinationPath "GTMO-Windows-x64.zip"
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ARCH="$(uname -m)"
+          ditto -c -k --sequesterRsrc --keepParent "dist/GTMO.app" "GTMO-macOS-${ARCH}.zip"
+      - name: Package Linux application
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cd dist
+          zip -qr ../GTMO-Linux-x86_64.zip GTMO
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: GTMO-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish beta release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify release assets
+        run: |
+          test "$(find release-assets -maxdepth 1 -type f -name 'GTMO-*.zip' | wc -l)" -eq 3
+          ls -lh release-assets
+      - name: Publish GTMO 5.7.0 beta
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: v5.7.0-beta.1
+          target_commitish: ${{ github.sha }}
+          name: GTMO 5.7.0 Beta 1
+          body_path: docs/releases/5.7.0-beta.1.md
+          prerelease: true
+          draft: false
+          make_latest: false
+          files: release-assets/GTMO-*.zip
+          fail_on_unmatched_files: true
