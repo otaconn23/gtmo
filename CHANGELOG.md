@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.6.0
+- Detect and consolidate identical metadata inventories to avoid repeated processing of equivalent CSV inputs.
+
 ## 4.4.0
 - Add the live Rich dashboard and a shared runner for progress-aware workflows.
 

@@ -68,7 +68,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "4.4.0"
+APP, VER = "GTMO — Google Takeout Media Organizer", "4.6.0"
 SUB = "Unpacks Takeout exports, flattens folders, stamps true dates, and cleans duplicates."
 
 MNF_JSON = "manifest.json"
@@ -432,11 +432,22 @@ class RunStats:
     needs_attn: int = 0
     metadata_csv_files: int = 0
     metadata_csv_in_archives: int = 0
+    metadata_csv_duplicate_copies: int = 0
     metadata_rows: int = 0
+    csv_inventory_expected: int = 0
+    csv_inventory_correct: int = 0
+    csv_inventory_discrepancy: int = 0
     csv_matched: int = 0
     csv_missing: int = 0
     csv_ambiguous: int = 0
-    csv_dated: int = 0
+    csv_dated: int = 0  # metadata.csv rows whose output date was successfully applied
+    csv_expected_dated: int = 0
+    csv_correct: int = 0
+    csv_discrepancy: int = 0
+    csv_missing_dated: int = 0
+    csv_ambiguous_dated: int = 0
+    csv_other_dated_failure: int = 0
+    csv_without_reference_date: int = 0
     output_media: int = 0
     dated_output: int = 0
     date_apply_failed: int = 0
@@ -1214,6 +1225,40 @@ def parse_metadata_stream(stream, source_file: str) -> list[MetadataRecord]:
     return records
 
 
+def deduplicate_identical_metadata_inventories(
+    records: list[MetadataRecord],
+) -> tuple[list[MetadataRecord], int]:
+    """Drop repeated *whole CSV inventories*, never individual matching rows.
+
+    Google Takeout data may be present both inside an archive and as an
+    extracted copy. We only treat two metadata.csv sources as copies when
+    their complete row multisets match (filename, size, album, and parsed
+    capture date). Partial overlap is deliberately retained because it may
+    represent distinct album exports.
+    """
+    by_source: dict[str, list[MetadataRecord]] = defaultdict(list)
+    for record in records:
+        by_source[record.source_file].append(record)
+
+    seen_fingerprints: set[tuple] = set()
+    kept: list[MetadataRecord] = []
+    duplicate_sources = 0
+    for source, source_records in by_source.items():
+        # A Counter-like sorted tuple preserves repeated rows within one CSV.
+        fingerprint = tuple(sorted(
+            ((r.name.casefold(), r.size, (r.album or "").strip().casefold(),
+              r.taken_dt.isoformat() if r.taken_dt else None)
+             for r in source_records),
+            key=repr,
+        ))
+        if fingerprint in seen_fingerprints:
+            duplicate_sources += 1
+            continue
+        seen_fingerprints.add(fingerprint)
+        kept.extend(source_records)
+    return kept, duplicate_sources
+
+
 def load_metadata_records(
     config: Config, extra_roots: Optional[list[Path]] = None
 ) -> tuple[list[MetadataRecord], list[Path]]:
@@ -1828,20 +1873,28 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
         ])
         return
 
-    say(f"{INDENT}{G}{B}OUTPUT FILE CHECK{R} {D}(compare the dated count with your Google Photos album){R}")
+    pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
+    inventory_pct = (stats.csv_inventory_correct / stats.csv_inventory_expected * 100) if stats.csv_inventory_expected else 0.0
+    say(f"{INDENT}{G}{B}GOOGLE PHOTOS DATE SUCCESS{R} {D}(metadata.csv benchmark){R}")
     pbul([
-        ("Media files present in output", f"{stats.output_media:,}"),
-        ("GOOGLE PHOTOS COMPARISON COUNT", f"{stats.dated_output:,} files successfully dated"),
-        ("Date unresolved or not applied", f"{stats.date_apply_failed:,}"),
+        ("Media inventory accounted for", f"{stats.csv_inventory_correct:,} / {stats.csv_inventory_expected:,} ({inventory_pct:.2f}%)"),
+        ("Unaccounted inventory items", f"{stats.csv_inventory_discrepancy:,}"),
+        ("Expected files with valid CSV dates", f"{stats.csv_expected_dated:,}"),
+        ("Successfully output with correct dates", f"{stats.csv_correct:,}"),
+        ("DISCREPANCY", f"{stats.csv_discrepancy:,} files"),
+        ("Date success rate", f"{pct:.2f}%"),
+        ("Rows without CSV dates (excluded)", f"{stats.csv_without_reference_date:,}"),
     ])
-    say(f"\n{INDENT}{C}{B}GPTK metadata.csv ACCOUNTING{R}")
+    say(f"\n{INDENT}{C}{B}DISCREPANCY DETAILS{R}")
     pbul([
-        ("Media rows in metadata.csv", f"{stats.metadata_rows:,}"),
-        ("Rows matched to output files", f"{stats.csv_matched:,}"),
-        ("Matched rows successfully dated", f"{stats.csv_dated:,}"),
-        ("Matched rows without an applied date", f"{stats.csv_matched - stats.csv_dated:,}"),
-        ("Rows missing from output", f"{stats.csv_missing:,}"),
-        ("Ambiguous matches", f"{stats.csv_ambiguous:,}"),
+        ("Exact duplicate CSV inventories ignored", f"{stats.metadata_csv_duplicate_copies:,}"),
+        ("Media inventory accounted for", f"{stats.csv_inventory_correct:,} / {stats.csv_inventory_expected:,} ({inventory_pct:.2f}%)"),
+        ("Rows matched to output", f"{stats.csv_matched:,}"),
+        ("Expected dated rows missing from output", f"{stats.csv_missing_dated:,}"),
+        ("Expected dated rows with ambiguous matches", f"{stats.csv_ambiguous_dated:,}"),
+        ("Other expected-date failures", f"{stats.csv_other_dated_failure:,}"),
+        ("All output media files", f"{stats.output_media:,}"),
+        ("All files with dates successfully synced", f"{stats.dated_output:,}"),
     ])
     say(f"\n{INDENT}{D}Date sources: metadata.csv {stats.from_csv:,} | filename {stats.from_fn:,} | "
         f"JSON {stats.from_json:,} | embedded tags {stats.from_exif:,}{R}")
@@ -1949,7 +2002,7 @@ def account_metadata_rows(records: list[MetadataRecord], items: list[MediaItem],
 
 def write_metadata_accounting(config: Config, records: list[MetadataRecord], items: list[MediaItem],
                                stats: RunStats) -> Path:
-    """Write row-by-row evidence that every metadata.csv media row was considered."""
+    """Compare final output against every dated media row in metadata.csv."""
     config.report_dir.mkdir(parents=True, exist_ok=True)
     accounts = account_metadata_rows(records, items, config.target_dir)
     output_items = [it for it in items if is_final_output_file(it, config.target_dir)]
@@ -1960,55 +2013,122 @@ def write_metadata_accounting(config: Config, records: list[MetadataRecord], ite
         1 for it in output_items if not it.capture_dt
     )
     stats.metadata_rows = len(records)
+    stats.csv_inventory_expected = len(accounts)
     stats.csv_matched = sum(1 for row in accounts if row.status == "present")
+    stats.csv_inventory_correct = stats.csv_matched
+    stats.csv_inventory_discrepancy = stats.csv_inventory_expected - stats.csv_inventory_correct
     stats.csv_missing = sum(1 for row in accounts if row.status in ("missing_from_output", "missing_after_processing", "duplicate_removed"))
     stats.csv_ambiguous = sum(1 for row in accounts if row.status == "ambiguous")
-    stats.csv_dated = sum(1 for row in accounts if row.status == "present" and row.item and row.item.capture_dt and row.item.synced_ok)
+
+    # Only rows with a valid metadata.csv capture date belong in the expected
+    # denominator. A row counts as correct only when its output exists, the
+    # resolved date agrees with the CSV date (within the same 2-second
+    # tolerance used by the embedded-metadata comparison), and syncing/writing
+    # completed successfully.
+    stats.csv_expected_dated = sum(1 for row in accounts if row.record.taken_dt is not None)
+    stats.csv_without_reference_date = len(accounts) - stats.csv_expected_dated
+
+    def correct(row: MetadataAccount) -> bool:
+        item, expected = row.item, row.record.taken_dt
+        if row.status != "present" or not item or not expected or not item.capture_dt or not item.synced_ok:
+            return False
+        if not is_final_output_file(item, config.target_dir):
+            return False
+        return abs((item.capture_dt - expected).total_seconds()) <= 2.0
+
+    stats.csv_correct = sum(1 for row in accounts if correct(row))
+    stats.csv_dated = stats.csv_correct
+    stats.csv_missing_dated = sum(1 for row in accounts if row.record.taken_dt and row.status in
+                                  ("missing_from_output", "missing_after_processing", "duplicate_removed"))
+    stats.csv_ambiguous_dated = sum(1 for row in accounts if row.record.taken_dt and row.status == "ambiguous")
+    stats.csv_discrepancy = stats.csv_expected_dated - stats.csv_correct
+    stats.csv_other_dated_failure = max(0, stats.csv_discrepancy - stats.csv_missing_dated - stats.csv_ambiguous_dated)
 
     report_path = config.report_dir / "metadata_accounting.csv"
     with report_path.open("w", encoding="utf-8-sig", newline="") as stream:
-        fields = ["metadata_file", "csv_row", "filename", "album", "size_bytes", "metadata_date",
+        fields = ["metadata_file", "csv_row", "filename", "album", "size_bytes",
+                  "expected_metadata_date", "output_capture_date", "date_matches_csv",
                   "accounting_status", "match_method", "output_path", "date_source", "date_applied"]
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for row in accounts:
             item = row.item
             output_path = str(item.path) if item and is_final_output_file(item, config.target_dir) else ""
-            dated = bool(item and output_path and item.capture_dt and item.synced_ok)
+            is_correct = correct(row)
+            expected = row.record.taken_dt
+            actual = item.capture_dt if item else None
+            if expected is None:
+                result = "no_reference_date"
+            elif is_correct:
+                result = "correct"
+            elif row.status != "present":
+                result = row.status
+            elif not item or not item.capture_dt:
+                result = "date_not_resolved"
+            elif abs((item.capture_dt - expected).total_seconds()) > 2.0:
+                result = "date_mismatch"
+            else:
+                result = "date_not_successfully_applied"
             writer.writerow({
-                "metadata_file": row.record.source_file, "csv_row": row.record.row_number,
-                "filename": row.record.name, "album": row.record.album,
+                "metadata_file": row.record.source_file,
+                "csv_row": row.record.row_number,
+                "filename": row.record.name,
+                "album": row.record.album,
                 "size_bytes": "" if row.record.size is None else row.record.size,
-                "metadata_date": row.record.taken_dt.isoformat(sep=" ") if row.record.taken_dt else "",
-                "accounting_status": "dated" if dated else row.status if row.status != "present" else "date_not_applied",
-                "match_method": row.match_kind, "output_path": output_path,
+                "expected_metadata_date": expected.isoformat(sep=" ") if expected else "",
+                "output_capture_date": actual.isoformat(sep=" ") if actual else "",
+                "date_matches_csv": "yes" if is_correct else "no" if expected else "n/a",
+                "accounting_status": result,
+                "match_method": row.match_kind,
+                "output_path": output_path,
                 "date_source": item.date_source if item else "",
-                "date_applied": "yes" if dated else "no",
+                "date_applied": "yes" if is_correct else "no",
             })
 
+    pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
+    inventory_pct = (stats.csv_inventory_correct / stats.csv_inventory_expected * 100) if stats.csv_inventory_expected else 0.0
     summary_path = config.report_dir / "run_summary.txt"
     lines = [
         f"{APP} {VER} — Final Output & Metadata Accounting",
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Target: {config.target_dir}",
         "",
+        "GOOGLE PHOTOS INVENTORY COVERAGE — every retained media row",
+        f"Media inventory accounted for: {stats.csv_inventory_correct} / {stats.csv_inventory_expected} ({inventory_pct:.2f}%)",
+        f"Unaccounted inventory items: {stats.csv_inventory_discrepancy}",
+        "",
+        "GOOGLE PHOTOS DATE SUCCESS — metadata.csv is the benchmark",
+        f"Expected files with a valid date in metadata.csv: {stats.csv_expected_dated}",
+        f"Successfully output with the matching date: {stats.csv_correct}",
+        f"Discrepancy (expected minus successful): {stats.csv_discrepancy}",
+        f"Date success rate: {pct:.2f}%",
+        f"Rows without a valid reference date (excluded from benchmark): {stats.csv_without_reference_date}",
+        "",
+        "DISCREPANCY BREAKDOWN",
+        f"Expected dated rows missing from output / removed as duplicates: {stats.csv_missing_dated}",
+        f"Expected dated rows with ambiguous matches: {stats.csv_ambiguous_dated}",
+        f"Other expected-date failures (not applied or date mismatch): {stats.csv_other_dated_failure}",
+        "",
         "OUTPUT FILE CHECK",
         f"Media files present in output: {stats.output_media}",
-        f"Files successfully dated (filesystem timestamps synced; embedded metadata write succeeded when enabled): {stats.dated_output}",
+        f"Files with a resolved date successfully synced: {stats.dated_output}",
         f"Files without an applied date: {stats.date_apply_failed}",
         f"Embedded metadata writes completed: {stats.metadata_written}",
-        f"Already-correct embedded dates left unchanged: {stats.metadata_unchanged}",
+        f"Already-correct embedded dates left untouched: {stats.metadata_unchanged}",
         "",
-        "GPTK metadata.csv ACCOUNTING",
-        f"Media rows in metadata.csv: {stats.metadata_rows}",
+        "GPTK metadata.csv INVENTORY",
+        f"Media rows in metadata.csv after exact-inventory deduplication: {stats.metadata_rows}",
+        f"Media inventory accounted for: {stats.csv_inventory_correct} / {stats.csv_inventory_expected} ({inventory_pct:.2f}%)",
+        f"Unaccounted inventory items: {stats.csv_inventory_discrepancy}",
+        f"Exact duplicate metadata.csv inventory copies ignored: {stats.metadata_csv_duplicate_copies}",
         f"Rows matched to output files: {stats.csv_matched}",
-        f"Matched rows successfully dated: {stats.csv_dated}",
-        f"Matched rows without an applied date: {stats.csv_matched - stats.csv_dated}",
         f"Rows missing from output: {stats.csv_missing}",
         f"Ambiguous filename/album/size matches: {stats.csv_ambiguous}",
-        "",
         f"Rows with an explicit accounting status: {stats.csv_matched + stats.csv_missing + stats.csv_ambiguous} / {stats.metadata_rows}",
-        "Every metadata.csv media row is represented in metadata_accounting.csv, including missing and ambiguous rows.",
+        "Exact duplicate whole-CSV inventories are counted once; partial overlaps and individual rows are never silently removed.",
+        "Media inventory coverage counts every retained metadata.csv media row, including rows without a reference date.",
+        "Rows without a CSV date are accounted for but excluded from the expected-date benchmark.",
+        "A successful row means the final output exists, its resolved date matches metadata.csv within 2 seconds, and GTMO reports the date application/sync as successful.",
         f"Row-by-row report: {report_path}",
     ]
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2038,6 +2158,8 @@ def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPl
         records, metadata_files = load_metadata_records(config)
         archived_records, archive_csv_count = load_archived_metadata_records(archives)
         records.extend(archived_records)
+        records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+        stats.metadata_csv_duplicate_copies = duplicate_csv_copies
         csv_map, csv_dated_rows = index_metadata_records(records)
         msg("Building Takeout inventory", "stage")
         summary, manifest_rows = build_manifest(config, sevenzip)
@@ -2368,6 +2490,9 @@ def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_
     records, metadata_files = load_metadata_records(config)
     archived_records, archive_csv_count = load_archived_metadata_records(discover_archives(config.target_dir))
     records.extend(archived_records)
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    if duplicate_csv_copies:
+        msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
     csv_map, csv_rows = index_metadata_records(records)
 
     # Build manifest (reads ZIPs, no extraction)
@@ -2510,6 +2635,9 @@ def main() -> None:
             records, _ = load_metadata_records(cfg)
             archived_records, _ = load_archived_metadata_records(discover_archives(target_dir))
             records.extend(archived_records)
+            records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+            if duplicate_csv_copies:
+                msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
             msg("Building Takeout manifest", "stage")
             summary, entries = build_manifest(cfg, sevenzip)
             write_manifest_files(cfg, summary, entries)
