@@ -39,6 +39,8 @@ import subprocess
 import sys
 import time
 import zipfile
+import zlib
+import tempfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -70,8 +72,8 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.0.2"
-SUB = "Organizes Takeout media and normalizes all supported capture-date fields."
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.2.0"
+SUB = "Organizes Takeout media, normalizes capture dates, and supports controlled ADB transfer loops."
 
 MNF_JSON = "manifest.json"
 MNF_CSV = "manifest.csv"
@@ -85,7 +87,7 @@ PROGRESS_LABEL_WIDTH = 30
 
 # ANSI terminal styling, restored from the original v2.14 interface.
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
-C, G, Y, RD, W = "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[97m"
+C, G, Y, RD, BL, W = "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[34m", "\033[97m"
 
 PHOTO_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
@@ -454,6 +456,9 @@ class RunStats:
     metadata_csv_in_archives: int = 0
     metadata_csv_duplicate_copies: int = 0
     metadata_rows: int = 0
+    metadata_dated_rows: int = 0
+    takeout_groups: int = 0
+    missing_takeout_parts: int = 0
     csv_inventory_expected: int = 0
     csv_inventory_correct: int = 0
     csv_inventory_discrepancy: int = 0
@@ -1572,52 +1577,549 @@ def lookup_csv_date(
     return lookup_csv_match(csv_map, name, size, album)[0]
 
 
+
+
+# ----- Persistent recovery checkpoint and Takeout part grouping -----
+
+CHECKPOINT_NAME = "GTMO_Recovery.json"
+CHECKPOINT_SCHEMA = 1
+TAKEOUT_PART_RE = re.compile(r"^(?P<group>.+)-(?P<part>\d{3})$", re.IGNORECASE)
+
+
+class RecoveryCheckpoint:
+    """Atomic, human-readable run journal. Filesystem/archive verification remains authoritative."""
+
+    def __init__(self, target_dir: Path):
+        self.target_dir = target_dir.resolve()
+        self.path = self.target_dir / REPORT_DIR_NAME / CHECKPOINT_NAME
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.data = self._load()
+        self.current_run: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if (data.get("schema") == CHECKPOINT_SCHEMA
+                        and str(Path(data.get("target_dir", "")).resolve()).casefold() == str(self.target_dir).casefold()):
+                    return data
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return {
+            "schema": CHECKPOINT_SCHEMA,
+            "app_version": VER,
+            "target_dir": str(self.target_dir),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "last_run": None,
+            "previous_run": None,
+        }
+
+    def save(self) -> None:
+        self.data["app_version"] = VER
+        self.data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".gtmo_checkpoint_", suffix=".tmp", dir=str(self.path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_name, self.path)
+        finally:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def begin_run(self, workflow: str) -> None:
+        previous = self.data.get("last_run")
+        if previous:
+            self.data["previous_run"] = previous
+        self.current_run = {
+            "workflow": workflow,
+            "status": "in_progress",
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": None,
+            "last_stage": None,
+            "stages": {},
+            "archives": {},
+        }
+        self.data["last_run"] = self.current_run
+        self.save()
+
+    def stage_started(self, name: str) -> None:
+        if self.current_run is None:
+            return
+        self.current_run["last_stage"] = name
+        self.current_run["stages"][name] = {
+            "status": "in_progress",
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.save()
+
+    def stage_completed(self, name: str) -> None:
+        if self.current_run is None:
+            return
+        item = self.current_run["stages"].setdefault(name, {})
+        item.update({"status": "completed", "finished_at": datetime.now().isoformat(timespec="seconds")})
+        self.save()
+
+    def stage_failed(self, name: str, error: str) -> None:
+        if self.current_run is None:
+            return
+        item = self.current_run["stages"].setdefault(name, {})
+        item.update({"status": "interrupted_or_failed", "error": str(error)[:1200],
+                     "updated_at": datetime.now().isoformat(timespec="seconds")})
+        self.save()
+
+    def archive_progress(self, archive: Path, **details) -> None:
+        if self.current_run is None:
+            return
+        existing = self.current_run["archives"].setdefault(archive.name, {})
+        existing.update(details)
+        existing["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        self.save()
+
+    def finish_run(self, status: str = "completed") -> None:
+        if self.current_run is None:
+            return
+        self.current_run["status"] = status
+        self.current_run["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        self.save()
+
+
+def group_takeout_archives(archives: list[Path]) -> list[dict]:
+    """Group numbered ZIP volumes by their shared export name; do not concatenate them."""
+    groups: dict[str, list[tuple[Optional[int], Path]]] = defaultdict(list)
+    for archive in archives:
+        match = TAKEOUT_PART_RE.match(archive.stem)
+        if match:
+            group_name = match.group("group")
+            part_number = int(match.group("part"))
+        else:
+            group_name = archive.stem
+            part_number = None
+        groups[group_name.casefold()].append((part_number, archive))
+
+    result = []
+    for _, members in sorted(groups.items()):
+        members.sort(key=lambda pair: (pair[0] is None, pair[0] or 0, pair[1].name.casefold()))
+        numbered = [number for number, _ in members if number is not None]
+        numbered_set = set(numbered)
+        # Takeout volume numbering starts at 001. We can detect gaps up to the
+        # highest supplied part, but cannot infer a missing final part number.
+        missing = [n for n in range(1, max(numbered) + 1) if n not in numbered_set] if numbered else []
+        part_counts = Counter(numbered)
+        duplicates = sorted(n for n, count in part_counts.items() if count > 1)
+        result.append({
+            "group": members[0][1].stem.rsplit("-", 1)[0] if members[0][0] is not None else members[0][1].stem,
+            "archives": [path for _, path in members],
+            "parts": numbered,
+            "missing_parts_between_found": missing,
+            "duplicate_parts": duplicates,
+            "part_numbers_known": all(number is not None for number, _ in members),
+        })
+    return result
+
+
+def _crc32_file(path: Path) -> tuple[int, int]:
+    crc = 0
+    size = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            crc = zlib.crc32(chunk, crc)
+    return size, crc & 0xFFFFFFFF
+
+
+def _file_matches_zip_member(path: Path, member: zipfile.ZipInfo) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size != member.file_size:
+            return False
+        size, crc = _crc32_file(path)
+        return size == member.file_size and crc == member.CRC
+    except (OSError, ValueError):
+        return False
+
+
+def _stage_tag(archive: Path) -> str:
+    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:48].strip("._-") or "archive"
+    digest = hashlib.sha1(archive.name.casefold().encode("utf-8")).hexdigest()[:8]
+    return f"_stage_{readable}_{digest}"
+
+
+def _matching_final_candidates(target_dir: Path, stage_hint: Path, rel: Path,
+                               member: zipfile.ZipInfo) -> list[Path]:
+    """Locate possible already-flattened/extracted outputs without assuming their CRC is unchanged."""
+    ext = rel.suffix.casefold()
+    candidates: list[Path] = []
+    direct = target_dir / rel
+    if direct.is_file():
+        candidates.append(direct)
+
+    if ext in MEDIA_EXTS:
+        album = detect_album(target_dir, stage_hint / rel)
+        roots = [target_dir / album] if album else [target_dir]
+        for root in roots:
+            if not root.is_dir():
+                continue
+            try:
+                children = list(root.iterdir())
+            except OSError:
+                continue
+            # GTMO's normal flattened destination and its collision/duplicate locations.
+            search_roots = [root]
+            dup = root / "Duplicates"
+            if dup.is_dir():
+                search_roots.append(dup)
+            wanted_stem = rel.stem.casefold()
+            wanted_ext = rel.suffix.casefold()
+            for search_root in search_roots:
+                try:
+                    for child in search_root.iterdir():
+                        if not child.is_file() or child.suffix.casefold() != wanted_ext:
+                            continue
+                        child_stem = child.stem.casefold()
+                        if child_stem == wanted_stem or re.fullmatch(re.escape(wanted_stem) + r"_\d+", child_stem):
+                            candidates.append(child)
+                except OSError:
+                    pass
+    elif ext == ".json":
+        json_root = target_dir / "json"
+        if json_root.is_dir():
+            try:
+                wanted_stem = rel.stem.casefold()
+                for child in json_root.iterdir():
+                    if child.is_file() and child.suffix.casefold() == ".json":
+                        child_stem = child.stem.casefold()
+                        if child_stem == wanted_stem or re.fullmatch(re.escape(wanted_stem) + r"_\d+", child_stem):
+                            candidates.append(child)
+            except OSError:
+                pass
+    # Preserve order while removing duplicate path references.
+    unique = {}
+    for candidate in candidates:
+        try:
+            unique[str(candidate.resolve()).casefold()] = candidate
+        except OSError:
+            continue
+    return list(unique.values())
+
+
+def inspect_target_structure(target_dir: Path) -> dict:
+    """Use on-disk artifacts as independent evidence when no checkpoint exists or one is stale."""
+    archives = discover_archives(target_dir)
+    groups = group_takeout_archives(archives)
+    stage_dirs = sorted((p for p in target_dir.iterdir() if p.is_dir() and p.name.casefold().startswith("_stage_")),
+                        key=lambda p: p.name.casefold())
+    takeout_dirs = sorted((p for p in target_dir.iterdir() if p.is_dir() and
+                           (p.name.casefold() == "takeout" or p.name.casefold().startswith("takeout-"))),
+                          key=lambda p: p.name.casefold())
+    ignored = {"json", REPORT_DIR_NAME.casefold(), "duplicates", "bin"}
+    albums = []
+    for folder in target_dir.iterdir():
+        if not folder.is_dir() or folder.name.casefold() in ignored or folder.name.casefold().startswith(("_stage_", "takeout")):
+            continue
+        try:
+            count = sum(1 for child in folder.iterdir() if child.is_file() and child.suffix.casefold() in MEDIA_EXTS)
+        except OSError:
+            count = 0
+        if count:
+            albums.append((folder.name, count))
+    metadata_files = []
+    for root in [target_dir, *takeout_dirs]:
+        try:
+            metadata_files.extend(p for p in root.rglob("metadata.csv") if p.is_file() and "_stage_" not in str(p))
+        except OSError:
+            pass
+    json_root = target_dir / "json"
+    archived_json = 0
+    if json_root.is_dir():
+        try:
+            archived_json = sum(1 for p in json_root.rglob("*.json") if p.is_file())
+        except OSError:
+            pass
+    report_dir = target_dir / REPORT_DIR_NAME
+    checkpoint_path = report_dir / CHECKPOINT_NAME
+    checkpoint = None
+    if checkpoint_path.is_file():
+        try:
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            checkpoint = {"invalid": True}
+    return {
+        "archives": archives, "groups": groups, "stage_dirs": stage_dirs,
+        "takeout_dirs": takeout_dirs, "albums": sorted(albums, key=lambda x: x[0].casefold()),
+        "metadata_files": sorted(set(metadata_files)), "archived_json": archived_json,
+        "report_dir_exists": report_dir.is_dir(), "audit_exists": (report_dir / "GTMO_Audit.csv").is_file(),
+        "summary_exists": (report_dir / "GTMO_Summary.txt").is_file(),
+        "checkpoint": checkpoint,
+    }
+
+
+def show_recovery_assessment(target_dir: Path) -> None:
+    """Brief startup diagnosis; actual decisions are made by per-file verification."""
+    try:
+        state = inspect_target_structure(target_dir)
+    except OSError as exc:
+        msg(f"Recovery scan could not inspect the target folder: {exc}", "warning")
+        return
+    has_evidence = bool(state["archives"] or state["stage_dirs"] or state["takeout_dirs"] or
+                        state["albums"] or state["metadata_files"] or state["archived_json"] or
+                        state["report_dir_exists"])
+    if not has_evidence:
+        return
+    groups = state["groups"]
+    stage_count = len(state["stage_dirs"])
+    album_count = sum(count for _, count in state["albums"])
+    say(f"\n  {C}{B}TARGET STRUCTURE / RECOVERY CHECK{R}")
+    say(f"    Takeout ZIP parts: {len(state['archives']):,} across {len(groups):,} export group(s)")
+    say(f"    Existing extracted Takeout folders: {len(state['takeout_dirs']):,}")
+    say(f"    Staging folders: {stage_count:,}")
+    say(f"    Flattened album folders: {len(state['albums']):,} ({album_count:,} direct media files)")
+    say(f"    metadata.csv files detected: {len(state['metadata_files']):,}")
+    say(f"    Archived JSON sidecars: {state['archived_json']:,}")
+    say(f"    Previous audit/summary: {'yes' if state['audit_exists'] and state['summary_exists'] else 'not both present'}")
+    checkpoint = state.get("checkpoint") or {}
+    last_run = checkpoint.get("last_run") or {}
+    previous_run = checkpoint.get("previous_run") or {}
+    candidate = last_run if last_run else previous_run
+    if candidate:
+        status = candidate.get("status", "unknown")
+        last_stage = candidate.get("last_stage") or "not recorded"
+        say(f"    Checkpoint: {status}; last stage: {last_stage}")
+    elif state["archives"] and (state["stage_dirs"] or state["albums"] or state["takeout_dirs"]):
+        say("    Checkpoint: none found; previous work will be inferred from files and archive contents")
+    for group in groups:
+        if group["missing_parts_between_found"]:
+            missing_text = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
+            msg(f"Takeout part gap in {group['group']}: missing {missing_text}", "warning")
+        if group.get("duplicate_parts"):
+            duplicate_text = ", ".join(f"{n:03d}" for n in group["duplicate_parts"])
+            msg(f"Duplicate Takeout part number(s) in {group['group']}: {duplicate_text}", "warning")
+        if len(group["archives"]) > 1:
+            parts = ", ".join(f"{n:03d}" for n in group["parts"])
+            msg(f"Recognized one Takeout export with {len(group['archives'])} ZIP parts ({parts}); parts remain separate archives.", "info")
+    msg("GTMO will verify existing files and resume missing work; folder names alone will never mark a stage complete.", "info")
+
+
 # ----- Stage 3: Extract -----
 
-def extract_archives(config: Config, sevenzip: Optional[SevenZip], archives: list[Path]) -> list[Path]:
-    """Safely extract selected ZIP members into run-owned staging folders."""
-    staging_dirs = []
+def extract_archives(
+    config: Config, sevenzip: Optional[SevenZip], archives: list[Path],
+    recovery: Optional[RecoveryCheckpoint] = None,
+) -> list[Path]:
+    """Resume ZIP extraction entry-by-entry using persistent staging and CRC verification.
+
+    Existing staging files must match the ZIP member's size and CRC. Files already
+    flattened into album folders are preserved even when their CRC changed after
+    GTMO embedded metadata updates; later date/readback stages verify those outputs.
+    """
+    staging_dirs: list[Path] = []
     album_filter = config.album_filter.strip().casefold() if config.album_filter else None
+    archive_groups = group_takeout_archives(archives)
+    group_by_archive = {path.name: group["group"] for group in archive_groups for path in group["archives"]}
+
+    # Reuse staging folders from interrupted v5.1 runs as well as the stable v5.2 folder.
+    stage_map: dict[str, list[Path]] = {}
+    stable_map: dict[str, Path] = {}
+    for archive in archives:
+        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:48].strip("._-") or "archive"
+        prefix = f"_stage_{tag}_"
+        old = sorted((p for p in config.target_dir.glob(prefix + "*") if p.is_dir()),
+                     key=lambda p: p.name.casefold())
+        stable = config.target_dir / _stage_tag(archive)
+        roots = list(dict.fromkeys([*old, stable]))
+        stage_map[archive.name] = roots
+        stable_map[archive.name] = stable
+
     total_members = 0
     for archive in archives:
         try:
-            with zipfile.ZipFile(archive) as zf:
-                total_members += sum(not member.is_dir() for member in zf.infolist())
-        except (OSError, zipfile.BadZipFile):
-            pass
-    pb = Progress("Extracting archives", total_members)
-    for idx, archive in enumerate(archives):
-        tag = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem)[:60]
-        stage = config.target_dir / f"_stage_{tag}_{os.getpid()}_{idx}"
-        stage.mkdir(parents=True, exist_ok=False)
-        staging_dirs.append(stage)
-        try:
-            with zipfile.ZipFile(archive) as zf:
-                for member in zf.infolist():
-                    if member.is_dir():
-                        continue
+            with zipfile.ZipFile(archive, "r") as zf:
+                total_members += sum(1 for member in zf.infolist() if not member.is_dir())
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise RuntimeError(f"Cannot read Takeout archive {archive.name}: {exc}") from exc
+
+    structure = inspect_target_structure(config.target_dir)
+    has_prior_layout = bool(structure["stage_dirs"] or structure["albums"] or structure["takeout_dirs"])
+    flattened_album_names = {name.casefold() for name, _ in structure["albums"]}
+    pb = Progress("Verifying / resuming extraction", total_members)
+    total_verified = total_extracted = total_final_present = total_repaired = 0
+
+    try:
+        for archive in archives:
+            verified = extracted = final_present = repaired = 0
+            roots = stage_map[archive.name]
+            stable = stable_map[archive.name]
+            # Include all pre-existing staging roots in discovery, but only write new data
+            # into the deterministic v5.2 stage directory.
+            for root in roots:
+                if root.is_dir() and root not in staging_dirs:
+                    staging_dirs.append(root)
+
+            with zipfile.ZipFile(archive, "r") as zf:
+                members = [member for member in zf.infolist() if not member.is_dir()]
+                if recovery:
+                    recovery.archive_progress(
+                        archive, group=group_by_archive.get(archive.name, archive.stem),
+                        status="in_progress", expected_entries=len(members),
+                        verified_entries=0, extracted_entries=0, existing_outputs=0,
+                    )
+
+                for index, member in enumerate(members, 1):
                     pb.step()
                     rel = safe_member_path(member.filename)
                     if rel is None:
                         msg(f"Skipping unsafe ZIP path: {archive.name} :: {member.filename}", "warning")
                         continue
                     if album_filter:
+                        stage_hint = stable / rel
                         parts = rel.parts
                         i = 0
-                        while i < len(parts) and (parts[i].casefold() in ("takeout", "google photos") or parts[i].casefold().startswith("takeout-")):
+                        while i < len(parts) and (
+                            parts[i].casefold() in ("takeout", "google photos")
+                            or parts[i].casefold().startswith("takeout-")
+                        ):
                             i += 1
                         if i >= len(parts) or parts[i].strip().casefold() != album_filter:
                             continue
-                    dest = stage / rel
+
+                    # First recover from any old/new staging root. A .partial file is
+                    # never considered complete and is always replaced on restart.
+                    staged_match = False
+                    for root in roots:
+                        dest = root / rel
+                        partial = dest.with_name(dest.name + ".partial")
+                        if partial.exists():
+                            try:
+                                partial.unlink()
+                                repaired += 1
+                            except OSError as exc:
+                                raise RuntimeError(f"Cannot remove interrupted partial file {partial}: {exc}") from exc
+                        if dest.is_file():
+                            if _file_matches_zip_member(dest, member):
+                                staged_match = True
+                                verified += 1
+                                break
+                            try:
+                                dest.unlink()
+                                repaired += 1
+                            except OSError as exc:
+                                raise RuntimeError(f"Cannot replace incomplete staged file {dest}: {exc}") from exc
+                    if staged_match:
+                        if recovery and index % 25 == 0:
+                            recovery.archive_progress(
+                                archive, group=group_by_archive.get(archive.name, archive.stem),
+                                status="in_progress", expected_entries=len(members),
+                                verified_entries=verified, extracted_entries=extracted,
+                                existing_outputs=final_present, repaired_entries=repaired,
+                                current_member=member.filename,
+                            )
+                        continue
+
+                    ext = rel.suffix.casefold()
+                    relevant = ext in MEDIA_EXTS or ext == ".json" or Path(rel.name).name.casefold() == "metadata.csv"
+                    # If earlier processing already flattened the album tree and no staged
+                    # copy remains, unrelated Takeout documents are no longer pipeline inputs.
+                    # Media/JSON/metadata entries remain individually accounted for.
+                    if has_prior_layout and not relevant:
+                        continue
+
+                    # If the expected file is already in its final extracted/flattened
+                    # location, don't re-extract it. A changed CRC is expected after date
+                    # metadata has been written, so preserve and send it through later checks.
+                    final_candidates = _matching_final_candidates(config.target_dir, stable, rel, member)
+                    if final_candidates:
+                        exact = next((candidate for candidate in final_candidates
+                                      if _file_matches_zip_member(candidate, member)), None)
+                        final_present += 1
+                        if exact:
+                            verified += 1
+                        else:
+                            msg(
+                                f"Preserving existing output whose ZIP CRC differs (possibly post-metadata): {final_candidates[0].name}; date/readback verification will follow.",
+                                "info",
+                            )
+                        continue
+
+                    # Extract to a .partial sibling, verify size and CRC, then atomically
+                    # publish the completed entry. A power loss leaves only .partial.
+                    stable.mkdir(parents=True, exist_ok=True)
+                    dest = stable / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    # Do not follow a pre-existing symlink inside staging.
-                    if any(parent.is_symlink() for parent in (dest, *dest.parents) if parent != stage.parent):
+                    if any(parent.is_symlink() for parent in (dest, *dest.parents) if parent != stable.parent):
                         raise RuntimeError(f"Symlink encountered in staging path: {dest}")
-                    with zf.open(member) as src, dest.open("xb") as out:
-                        shutil.copyfileobj(src, out, 1024 * 1024)
-        except Exception as exc:
-            msg(f"Extraction warning ({archive.name}): {exc}", "warning")
+                    partial = dest.with_name(dest.name + ".partial")
+                    partial.unlink(missing_ok=True)
+                    crc = 0
+                    size = 0
+                    try:
+                        with zf.open(member, "r") as src, partial.open("wb") as out:
+                            while True:
+                                chunk = src.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                size += len(chunk)
+                                crc = zlib.crc32(chunk, crc)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        crc &= 0xFFFFFFFF
+                        if size != member.file_size or crc != member.CRC:
+                            raise zipfile.BadZipFile(
+                                f"Extracted entry verification failed (size {size}/{member.file_size}, CRC {crc:08X}/{member.CRC:08X})."
+                            )
+                        os.replace(partial, dest)
+                    except Exception:
+                        partial.unlink(missing_ok=True)
+                        raise
+                    extracted += 1
+                    total_extracted += 1
+
+                    if recovery and (index % 25 == 0 or index == len(members)):
+                        recovery.archive_progress(
+                            archive, group=group_by_archive.get(archive.name, archive.stem),
+                            status="in_progress", expected_entries=len(members),
+                            verified_entries=verified, extracted_entries=extracted,
+                            existing_outputs=final_present, repaired_entries=repaired,
+                            current_member=member.filename,
+                        )
+
+            total_verified += verified
+            total_final_present += final_present
+            total_repaired += repaired
+            if stable.is_dir() and stable not in staging_dirs:
+                staging_dirs.append(stable)
+            if recovery:
+                recovery.archive_progress(
+                    archive, group=group_by_archive.get(archive.name, archive.stem),
+                    status="verified", expected_entries=len(members),
+                    verified_entries=verified, extracted_entries=extracted,
+                    existing_outputs=final_present, repaired_entries=repaired,
+                    stage_dirs=[str(p) for p in roots if p.is_dir()],
+                )
+            msg(
+                f"{archive.name}: {verified:,} verified, {final_present:,} already in output, "
+                f"{extracted:,} extracted, {repaired:,} incomplete staging file(s) repaired.",
+                "success",
+            )
+    except Exception as exc:
+        if recovery:
+            recovery.archive_progress(archive, status="interrupted_or_failed", error=str(exc)[:1200])
+        pb.done()
+        raise RuntimeError(f"Resumable extraction stopped safely: {exc}") from exc
+
     pb.done()
+    msg(
+        f"Extraction check complete: {total_verified:,} archive entries CRC-verified, "
+        f"{total_final_present:,} existing flattened outputs preserved, "
+        f"{total_extracted:,} entries newly extracted, {total_repaired:,} incomplete staging files repaired.",
+        "success",
+    )
     return staging_dirs
 
 
@@ -1812,6 +2314,8 @@ class AndroidTransferPlan:
     initial_batch_size: int
     records: list[AndroidTransferRecord]
     accounts: list[MetadataAccount]
+    transfer_loop_enabled: bool = False
+    inter_batch_wait_seconds: int = 60
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     batches_completed: int = 0
     stopped_reason: str = ""
@@ -2389,15 +2893,19 @@ def write_preflight_summary(config: Config, stats: RunStats) -> Path:
         f"Completed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Target: {config.target_dir}",
         "",
-        f"Takeout ZIP archives: {stats.zips:,}",
+        f"Takeout ZIP archives/parts: {stats.zips:,}",
+        f"Logical Takeout export groups: {stats.takeout_groups:,}",
+        f"Missing numbered ZIP parts detected: {stats.missing_takeout_parts:,}",
         f"Media entries inventoried: {stats.source_media:,}",
         f"JSON sidecars inventoried: {stats.jsons:,}",
         f"metadata.csv files outside ZIPs: {stats.metadata_csv_files:,}",
         f"metadata.csv files inside ZIPs: {stats.metadata_csv_in_archives:,}",
         f"metadata.csv media rows read: {stats.metadata_rows:,}",
+        f"metadata.csv media rows with valid dates: {stats.metadata_dated_rows:,}",
         f"Dates identified from metadata.csv: {stats.from_csv:,}",
         f"Dates identified from filenames: {stats.from_fn:,}",
-        f"Additional date checks required during LIVE: {stats.unresolved:,}",
+        f"Projected files with dates currently resolved: {stats.from_csv + stats.from_fn:,} / {stats.metadata_rows:,} metadata.csv media rows ({'MATCH' if stats.from_csv + stats.from_fn == stats.metadata_rows else 'BELOW' if stats.from_csv + stats.from_fn < stats.metadata_rows else 'ABOVE'})",
+        f"Additional files awaiting JSON/embedded date checks during LIVE: {stats.unresolved:,}",
         "",
         "No media files have been changed.",
         "The row-level GTMO_Audit.csv is generated after LIVE processing.",
@@ -2417,12 +2925,28 @@ def print_summary(config: Config, stats: RunStats, label: str) -> None:
             ("Media entries in ZIPs/folders", f"{stats.source_media:,}"),
             ("metadata.csv files found outside ZIPs", f"{stats.metadata_csv_files:,}"),
             ("metadata.csv files inside ZIPs", f"{stats.metadata_csv_in_archives:,}"),
+            ("Takeout export groups", f"{stats.takeout_groups:,}"),
+            ("Missing numbered ZIP parts detected", f"{stats.missing_takeout_parts:,}"),
             ("metadata.csv media rows read now", f"{stats.metadata_rows:,}"),
+            ("metadata.csv rows with valid dates", f"{stats.metadata_dated_rows:,}"),
             ("Dates identified from metadata.csv", f"{stats.from_csv:,}"),
             ("Dates identified from filenames", f"{stats.from_fn:,}"),
             ("Further date checks during LIVE", f"{stats.unresolved:,}"),
-            ("Reports folder", str(config.report_dir)),
         ])
+        projected = stats.from_csv + stats.from_fn
+        expected = stats.metadata_rows
+        projection_colour = G if projected == expected else RD if projected < expected else BL
+        projection_status = "MATCH" if projected == expected else "BELOW" if projected < expected else "ABOVE"
+        say(
+            f"{INDENT}{D}• Projected files with dates currently resolved : "
+            f"{projection_colour}{B}{projected:,}{R}{D} / {expected:,} metadata.csv media rows "
+            f"({projection_status}){R}"
+        )
+        say(
+            f"{INDENT}{D}  Additional files may be resolved by JSON/embedded-date checks during LIVE: "
+            f"{stats.unresolved:,}. The projection is conservative, not a guarantee.{R}"
+        )
+        pbul([("Reports folder", str(config.report_dir))])
         return
 
     pct = (stats.csv_correct / stats.csv_expected_dated * 100) if stats.csv_expected_dated else 0.0
@@ -3098,21 +3622,49 @@ def discover_archives(target_dir: Path) -> list[Path]:
 
 
 def execute_workflow(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
-    """Execute the selected operation blocks in recipe order against shared state."""
+    """Execute operation blocks with an atomic stage journal for Windows/full-run recovery."""
+    recovery = None
+    if context.mode == "LIVE":
+        recovery = RecoveryCheckpoint(context.config.target_dir)
+        recovery.begin_run(recipe.name)
+        context.state["recovery"] = recovery
+        prior = recovery.data.get("previous_run") or {}
+        if prior.get("status") in ("in_progress", "interrupted_or_failed"):
+            msg(
+                f"Previous run was interrupted during '{prior.get('last_stage') or 'an unknown stage'}'. "
+                "Existing files will be verified before any work is repeated.",
+                "warning",
+            )
     for block_name in recipe.blocks:
         block = OPERATION_BLOCKS.get(block_name)
         if block is None:
             raise RuntimeError(f"Workflow '{recipe.name}' references unknown block '{block_name}'.")
+        if recovery:
+            recovery.stage_started(block_name)
         try:
             block.handler(context)
         except Exception as exc:
+            if recovery:
+                recovery.stage_failed(block_name, str(exc))
             raise RuntimeError(f"Workflow '{recipe.name}' stopped in block '{block_name}': {exc}") from exc
+        if recovery:
+            recovery.stage_completed(block_name)
+    if recovery:
+        recovery.finish_run("completed")
     return context
 
 
 def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
     config, stats = ctx.config, ctx.stats
     archives = discover_archives(config.target_dir)
+    groups = group_takeout_archives(archives)
+    ctx.state["takeout_groups"] = groups
+    if archives:
+        msg(f"Recognized {len(archives):,} ZIP part(s) across {len(groups):,} logical Takeout export(s). Parts are processed independently, not joined.", "info")
+        for group in groups:
+            if group["missing_parts_between_found"]:
+                missing = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
+                msg(f"Missing ZIP part number(s) in {group['group']}: {missing}", "warning")
     msg("Reading metadata.csv from folders and ZIPs", "stage")
     records, metadata_files = load_metadata_records(config)
     archived_records, archive_csv_count = load_archived_metadata_records(archives)
@@ -3125,10 +3677,13 @@ def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
         "csv_map": csv_map, "csv_dated_rows": csv_dated_rows,
     })
     stats.zips = len(archives)
+    stats.takeout_groups = len(groups)
+    stats.missing_takeout_parts = sum(len(group["missing_parts_between_found"]) for group in groups)
     stats.metadata_csv_files = len(metadata_files)
     stats.metadata_csv_in_archives = archive_csv_count
     stats.metadata_csv_duplicate_copies = duplicate_csv_copies
     stats.metadata_rows = len(records)
+    stats.metadata_dated_rows = csv_dated_rows
 
 
 def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
@@ -3176,6 +3731,10 @@ def _block_validate_full_plan(ctx: PipelineContext) -> None:
     ctx.stats.metadata_csv_files = plan.metadata_csv_files
     ctx.stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
     ctx.stats.metadata_rows = len(plan.metadata_records)
+    _, ctx.stats.metadata_dated_rows = index_metadata_records(plan.metadata_records)
+    groups = group_takeout_archives(plan.archives)
+    ctx.stats.takeout_groups = len(groups)
+    ctx.stats.missing_takeout_parts = sum(len(group["missing_parts_between_found"]) for group in groups)
     msg("Reusing dry-run manifest; no second manifest build", "success")
 
 
@@ -3183,7 +3742,7 @@ def _block_extract_archives(ctx: PipelineContext) -> None:
     config = ctx.config
     sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
     msg("Extracting Takeout archives", "stage")
-    ctx.state["staging_dirs"] = extract_archives(config, sevenzip, ctx.state["archives"])
+    ctx.state["staging_dirs"] = extract_archives(config, sevenzip, ctx.state["archives"], ctx.state.get("recovery"))
 
 
 def _block_discover_media(ctx: PipelineContext) -> None:
@@ -3734,6 +4293,8 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
         f"Android destination: {plan.destination}",
         f"Transfer files dated before: {cutoff_text}",
         f"Initial batch size: {plan.initial_batch_size}",
+        f"Automatic transfer loop: {'Yes' if plan.transfer_loop_enabled else 'No (manual batch continuation)'}",
+        f"Wait between batches: {plan.inter_batch_wait_seconds if plan.transfer_loop_enabled else 0} seconds",
         "",
         "SELECTION",
         f"Media files scanned: {len(plan.records):,}",
@@ -3838,6 +4399,8 @@ def _block_android_build_plan(ctx: PipelineContext) -> None:
         initial_batch_size=state["android_batch_size"],
         records=records,
         accounts=accounts,
+        transfer_loop_enabled=state.get("android_transfer_loop", False),
+        inter_batch_wait_seconds=state.get("android_inter_batch_wait", 60),
     )
     state["android_plan"] = transfer_plan
     ctx.state["android_candidates"] = [r for r in records if r.selection_status == "eligible"]
@@ -3852,6 +4415,7 @@ def _block_android_write_preview(ctx: PipelineContext) -> None:
 
 
 def _block_android_transfer_batches(ctx: PipelineContext) -> None:
+    """Transfer Android files in batches, optionally waiting between automatic batches."""
     plan: AndroidTransferPlan = ctx.state["android_plan"]
     pending = [record for record in plan.records if record.selection_status == "eligible"]
     pending = [record for record in pending if record.source_delete_status != "deleted_after_verification"]
@@ -3865,8 +4429,8 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
     while pending:
         batch = pending[:batch_size]
         msg(
-            f"Starting Android batch of {len(batch):,} files "
-            f"({len(pending):,} eligible files remaining)", "stage"
+            f"Starting Android batch {plan.batches_completed + 1:,} "
+            f"({len(batch):,} files; {len(pending):,} eligible files remaining)", "stage"
         )
         progress = Progress("ADB transfer batch", len(batch))
         failed_record = None
@@ -3897,13 +4461,34 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         completed_ids = {id(record) for record in batch}
         pending = [record for record in pending if id(record) not in completed_ids]
         msg(
-            f"Batch complete. Verified and removed {sum(1 for r in batch if r.source_delete_status == 'deleted_after_verification'):,} local file(s). "
-            f"{len(pending):,} eligible files remain.", "success"
+            f"Batch complete. Verified and removed "
+            f"{sum(1 for r in batch if r.source_delete_status == 'deleted_after_verification'):,} "
+            f"local file(s). {len(pending):,} eligible files remain.", "success"
         )
         if not pending:
             plan.stopped_reason = "all eligible files transferred and verified"
             break
 
+        if plan.transfer_loop_enabled:
+            wait_seconds = plan.inter_batch_wait_seconds
+            if wait_seconds > 0:
+                msg(
+                    f"Waiting {wait_seconds:,} second(s) before the next batch. "
+                    "Press CTRL+C to pause safely.", "stage"
+                )
+                try:
+                    time.sleep(wait_seconds)
+                except KeyboardInterrupt:
+                    plan.stopped_reason = "paused by user during inter-batch wait; remaining source files are intact"
+                    write_android_reports(plan, "LIVE")
+                    msg("Transfer paused. Verified batches remain complete; unprocessed source files are intact.", "warning")
+                    return
+            else:
+                msg("No inter-batch wait configured; starting the next batch.", "stage")
+            # Automatic mode reuses the configured batch size and continues without another prompt.
+            continue
+
+        # Non-loop mode retains the existing manual batch/continue interaction.
         while True:
             try:
                 choice = input(
@@ -4056,6 +4641,7 @@ def run_android_preview(
     config: Config, adb_path: Path, device_serial: str, destination: str,
     cutoff: Optional[date], batch_size: int, metadata_root: Optional[Path] = None,
     source_roots: Optional[list[Path]] = None, all_albums: bool = True,
+    transfer_loop: bool = False, inter_batch_wait_seconds: int = 60,
 ) -> AndroidTransferPlan:
     """Build the Android transfer preview through reusable GTMO inventory/date blocks."""
     context = PipelineContext(config=config, mode="ANDROID PREVIEW")
@@ -4065,6 +4651,8 @@ def run_android_preview(
         "android_destination": destination,
         "android_cutoff": cutoff,
         "android_batch_size": batch_size,
+        "android_transfer_loop": transfer_loop,
+        "android_inter_batch_wait": inter_batch_wait_seconds,
         "android_metadata_root": metadata_root or config.target_dir,
         "android_source_roots": source_roots or [config.target_dir],
         "android_all_albums": all_albums,
@@ -4218,6 +4806,36 @@ def prompt_positive_int(label: str, default: int) -> int:
         msg("Enter a positive whole number.", "warning")
 
 
+def prompt_int_range(label: str, default: int, minimum: int, maximum: int) -> int:
+    """Read an integer within an inclusive range; Enter accepts the default."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}; {minimum}-{maximum}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and minimum <= int(raw) <= maximum:
+            return int(raw)
+        msg(f"Enter a whole number from {minimum} to {maximum}.", "warning")
+
+
+def prompt_nonnegative_int(label: str, default: int) -> int:
+    """Read a non-negative whole number; zero disables the wait."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default} seconds; 0 = no wait]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit():
+            return int(raw)
+        msg("Enter zero or a positive whole number of seconds.", "warning")
+
+
 def choose_adb_device(adb_path: Path) -> str:
     """Select one authorized device; never guess between multiple devices."""
     ready, unavailable = adb_devices(adb_path)
@@ -4258,6 +4876,8 @@ def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> N
         ("Excluded by cutoff", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_after_cutoff'):,}"),
         ("Unknown date excluded", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_unknown_date'):,}"),
         ("Batch size", f"{plan.initial_batch_size:,}"),
+        ("Automatic transfer loop", "Yes" if plan.transfer_loop_enabled else "No — manual continuation"),
+        ("Wait between batches", f"{plan.inter_batch_wait_seconds:,} seconds" if plan.transfer_loop_enabled else "Not applicable"),
         ("Audit and summary", str(plan.repair_plan.json_index.target_dir / REPORT_DIR_NAME)),
     ])
     if mode == "LIVE":
@@ -4627,6 +5247,7 @@ def main() -> None:
     moved_reports = move_legacy_reports(Config(target_dir=target_dir))
     if moved_reports:
         msg(f"Archived {moved_reports:,} legacy report file(s) under {REPORT_DIR_NAME}/legacy_v4", "success")
+    show_recovery_assessment(target_dir)
 
     say(f"\n  {C}{B}Choose a workflow{R}")
     say("    [1] Process all media — preview, then confirm LIVE (default)")
@@ -4666,7 +5287,14 @@ def main() -> None:
 
         destination = prompt_android_destination("/sdcard/DCIM")
         cutoff = prompt_android_cutoff()
-        batch_size = prompt_positive_int("Files per batch", 100)
+        transfer_loop = prompt_bool("Use an automatic transfer loop?", default=False)
+        if transfer_loop:
+            batch_size = prompt_int_range("Files per transfer batch (maximum 500)", 100, 1, 500)
+            inter_batch_wait = prompt_nonnegative_int("Wait between batches", 60)
+        else:
+            # Preserve the previous manual batch workflow when automatic looping is declined.
+            batch_size = prompt_positive_int("Files per batch", 100)
+            inter_batch_wait = 0
         exiftool_path = prompt_path(
             "ExifTool (optional; reads embedded dates when other sources have none)",
             find_exiftool(), tool_type="exiftool",
@@ -4676,6 +5304,7 @@ def main() -> None:
             plan = run_android_preview(
                 cfg, adb_path, device_serial, destination, cutoff, batch_size,
                 metadata_root=metadata_root, source_roots=source_roots, all_albums=all_albums,
+                transfer_loop=transfer_loop, inter_batch_wait_seconds=inter_batch_wait,
             )
         except Exception as exc:
             msg(f"Android transfer preview stopped: {exc}", "error")

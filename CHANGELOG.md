@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.2.0
+- Add persistent run-recovery checkpoints, target-structure assessment and grouped Takeout archive handling.
+- Add ZIP-member validation to support safer resumable extraction.
+
 ## 5.0.2
 - Add discovery and selection of flattened album folders as Android transfer sources.
 
