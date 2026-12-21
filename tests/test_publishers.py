@@ -1,8 +1,21 @@
+import hashlib
+import io
+import sys
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
 from gtmo.infrastructure.components import ComponentInstallError, _ApprovedRedirectHandler
-from gtmo.infrastructure.publishers import _find_exiftool_sha256, _select_sdk_platform_tools
+from gtmo.infrastructure.platform import PlatformTarget
+from gtmo.infrastructure.publishers import (
+    OfficialComponentProvider, _find_exiftool_sha256, _select_sdk_platform_tools,
+)
 
 
 class PublisherMetadataTests(unittest.TestCase):
@@ -58,6 +71,83 @@ SHA256 (exiftool-13.69_64.zip) = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
             request, None, 302, "Found", {}, "https://mirror.dl.sourceforge.net/tool.zip"
         )
         self.assertEqual(accepted.full_url, "https://mirror.dl.sourceforge.net/tool.zip")
+
+
+class OfficialComponentInstallTests(unittest.TestCase):
+    def test_exiftool_windows_archive_is_verified_and_installed_with_companion_files(self):
+        archive_bytes = io.BytesIO()
+        with zipfile.ZipFile(archive_bytes, "w") as archive:
+            archive.writestr("exiftool-13.69/exiftool(-k).exe", b"exiftool-executable")
+            archive.writestr("exiftool-13.69/exiftool_files/perl532.dll", b"perl-runtime")
+            archive.writestr("unneeded/readme.txt", b"not-needed")
+        payload = archive_bytes.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        checksums = f"SHA256 (exiftool-13.69_64.zip) = {digest}\n".encode()
+
+        with tempfile.TemporaryDirectory() as folder:
+            provider = OfficialComponentProvider(Path(folder))
+            provider.target = PlatformTarget("windows", "x86_64")
+            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
+                "gtmo.infrastructure.publishers._fetch_bytes",
+                side_effect=[b"13.69", checksums, payload],
+            ):
+                executable = provider.ensure_exiftool()
+
+            self.assertEqual(
+                executable,
+                Path(folder) / "exiftool" / "13.69" / "exiftool-13.69" / "exiftool.exe",
+            )
+            self.assertTrue(executable.is_file())
+            self.assertTrue(executable.with_name("exiftool_files").joinpath("perl532.dll").is_file())
+            self.assertFalse((executable.parents[1] / "unneeded").exists())
+
+            from gtmo.infrastructure.components import ComponentInstallError
+            with patch(
+                "gtmo.infrastructure.publishers._fetch_bytes",
+                side_effect=ComponentInstallError("offline"),
+            ), patch("gtmo.infrastructure.publishers.shutil.which", return_value=None):
+                offline_executable = provider.ensure_exiftool()
+            self.assertEqual(offline_executable, executable)
+
+    def test_android_platform_tools_requires_acceptance_then_installs_verified_files(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("platform-tools/adb.exe", b"adb")
+            archive.writestr("platform-tools/AdbWinApi.dll", b"api")
+            archive.writestr("platform-tools/AdbWinUsbApi.dll", b"usb")
+            archive.writestr("platform-tools/source.properties", b"unused")
+        archive_bytes = payload.getvalue()
+        checksum = hashlib.sha1(archive_bytes).hexdigest()
+        xml = f"""<sdk-repository>
+          <remotePackage path="platform-tools">
+            <revision><major>37</major><minor>0</minor><micro>3</micro></revision>
+            <archives><archive><host-os>windows</host-os>
+              <complete><checksum type="sha1">{checksum}</checksum>
+              <url>platform-tools_r37.0.3-windows.zip</url></complete>
+            </archive></archives>
+          </remotePackage>
+        </sdk-repository>""".encode()
+
+        with tempfile.TemporaryDirectory() as folder:
+            provider = OfficialComponentProvider(Path(folder))
+            provider.target = PlatformTarget("windows", "x86_64")
+            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
+                "gtmo.infrastructure.publishers._fetch_bytes", return_value=xml
+            ) as fetch:
+                with self.assertRaises(ComponentInstallError):
+                    provider.ensure_adb(license_accepted=False)
+                self.assertEqual(fetch.call_count, 1)
+
+            with patch("gtmo.infrastructure.publishers.shutil.which", return_value=None), patch(
+                "gtmo.infrastructure.publishers._fetch_bytes",
+                side_effect=[xml, archive_bytes],
+            ):
+                adb = provider.ensure_adb(license_accepted=True)
+
+            self.assertTrue(adb.is_file())
+            self.assertTrue((adb.parent / "AdbWinApi.dll").is_file())
+            self.assertTrue((adb.parent / "AdbWinUsbApi.dll").is_file())
+            self.assertEqual(provider.find_cached_adb(), adb)
 
 
 if __name__ == "__main__":
