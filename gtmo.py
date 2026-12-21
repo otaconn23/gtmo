@@ -83,7 +83,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.3.10"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.4.0"
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
 MNF_JSON = "manifest_export.json"
@@ -601,7 +601,7 @@ class StateStore:
     never relies on a checkpoint alone when deciding that a file is complete.
     """
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, target_dir: Path):
         self.target_dir = target_dir.resolve()
@@ -776,6 +776,14 @@ class StateStore:
                         )
                 except ValueError:
                     raise RuntimeError("state.db contains an invalid schema version; refusing to overwrite its state.")
+            # v5 keeps the v4 table layout intact. The migration records the
+            # new path/reconciliation semantics without rewriting or pruning data.
+            if current_schema and str(current_schema[0]) == "4":
+                conn.execute(
+                    "INSERT INTO db_meta(key,value) VALUES('schema_migration_5',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (datetime.now().isoformat(timespec="seconds"),),
+                )
             conn.execute(
                 "INSERT INTO db_meta(key,value) VALUES('schema_version',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1524,13 +1532,30 @@ class ExifToolImpl:
             return result
 
         tag_args = [f"-{tag}" for tag in EMBEDDED_DATE_TAGS]
-        for i in range(0, len(paths), self.chunk_size):
-            chunk = paths[i:i + self.chunk_size]
+        # Windows CreateProcess has a ~32,767-character command-line ceiling.
+        # A fixed file count is unsafe because full paths vary considerably.
+        # Keep a conservative budget and retain chunk_size as an upper bound.
+        command_budget = 24000 if os.name == "nt" else 120000
+        batches: list[list[Path]] = []
+        current: list[Path] = []
+        fixed_args = ["-a", "-G1", "-s", "-j", "-api", "QuickTimeUTC=1", *tag_args]
+        if fast:
+            fixed_args.insert(4, "-fast2")
+        fixed_len = len(subprocess.list2cmdline(fixed_args)) + 2
+        current_len = fixed_len
+        for path in paths:
+            arg_len = len(subprocess.list2cmdline([str(path)])) + 1
+            if current and (len(current) >= self.chunk_size or current_len + arg_len > command_budget):
+                batches.append(current)
+                current = []
+                current_len = fixed_len
+            current.append(path)
+            current_len += arg_len
+        if current:
+            batches.append(current)
+        for chunk in batches:
             try:
-                read_args = ["-a", "-G1", "-s", "-j", "-api", "QuickTimeUTC=1",
-                             *tag_args, *[str(path) for path in chunk]]
-                if fast:
-                    read_args.insert(4, "-fast2")
+                read_args = [*fixed_args, *[str(path) for path in chunk]]
                 proc = self._run(read_args)
                 if proc.returncode != 0:
                     detail = (proc.stderr or proc.stdout or "").strip()
@@ -4013,6 +4038,26 @@ def extract_archives(
                             raise RuntimeError(f"Cannot replace invalid staged file {staged}: {exc}") from exc
 
                 if staged_match_path is not None:
+                    # A verified legacy staged entry is promoted to its permanent
+                    # destination. Never delete the source until the destination
+                    # is published and independently checked.
+                    if ext == ".json":
+                        final_dest = config.target_dir / "json" / rel.name
+                    else:
+                        album_name = album_keys[0] if album_keys else "Unsorted"
+                        final_dest = config.target_dir / album_name / rel.name
+                    final_dest.parent.mkdir(parents=True, exist_ok=True)
+                    if final_dest.exists():
+                        # Existing destination is only accepted when byte-identical.
+                        same = (final_dest.stat().st_size == staged_match_path.stat().st_size and
+                                hashlib.sha256(final_dest.read_bytes()).digest() ==
+                                hashlib.sha256(staged_match_path.read_bytes()).digest())
+                        if not same:
+                            raise RuntimeError(f"Cannot safely migrate staged entry; destination differs: {final_dest}")
+                        staged_match_path.unlink()
+                    else:
+                        os.replace(staged_match_path, final_dest)
+                    staged_match_path = final_dest
                     total_reused += 1
                     archive_reused += 1
                     archive_staged += 1
@@ -4021,7 +4066,7 @@ def extract_archives(
                         archive_json_found += 1
                     else:
                         archive_media_found += 1
-                    queue_entry(member, "present_in_staging_size_or_crc_verified", staged_match_path)
+                    queue_entry(member, "legacy_staging_migrated_and_crc_verified", staged_match_path)
                     continue
 
                 if pending_json_candidate is not None:
@@ -4034,7 +4079,11 @@ def extract_archives(
                 # No matching existing file at any recognized folder depth.
                 # Do not create thousands of empty paths during the check pass;
                 # only create the persistent stage directory when extraction begins.
-                dest = stable / rel
+                if ext == ".json":
+                    dest = config.target_dir / "json" / rel.name
+                else:
+                    album_name = album_keys[0] if album_keys else "Unsorted"
+                    dest = config.target_dir / album_name / rel.name
                 pending_extractions.append((archive, member.filename, dest))
                 if ext == ".json":
                     archive_json_missing += 1
@@ -4910,22 +4959,15 @@ def archive_json_sidecars(
     items: list[MediaItem], failed_paths: set[str], json_index: JSONIndex,
     target_dir: Path, move_json: bool = True,
 ) -> int:
-    """Archive sidecars only when the date write/verification and supported timestamps succeeded."""
+    """Archive matched JSON sidecars independently of media date-write success."""
     if not move_json:
         return 0
     json_dir = target_dir / "json"
     moved = 0
-    pb = Progress("Archiving successfully applied JSON sidecars", len(items))
+    pb = Progress("Archiving JSON sidecars", len(items))
     for item in items:
         pb.step()
-        if not item.capture_dt or not item.path or not item.path.exists():
-            continue
-        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
-        if key in failed_paths or not item.synced_ok:
-            continue
-        if item.metadata_write_status not in ("already_correct", "written", "cached_written", "cached_already_correct", "not_requested"):
-            continue
-        if item.metadata_verify_status in ("failed", "pending"):
+        if not item.path or not item.path.exists():
             continue
         sidecar = json_index.find(item.path, item.album, item.orig_path)
         item.sidecar_path = sidecar
@@ -4933,8 +4975,6 @@ def archive_json_sidecars(
             continue
         try:
             json_dir.mkdir(parents=True, exist_ok=True)
-            # A sidecar already under target/json is archived; do not move it
-            # again or create collision copies on every subsequent run.
             try:
                 already_archived = sidecar.resolve().is_relative_to(json_dir.resolve())
             except (OSError, ValueError):
@@ -4944,6 +4984,7 @@ def archive_json_sidecars(
                 continue
             dest = unique_dest(json_dir, sidecar.name)
             shutil.move(str(sidecar), str(dest))
+            item.sidecar_path = dest
             item.sidecar_archived = True
             moved += 1
         except OSError as exc:
