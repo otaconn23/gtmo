@@ -2,11 +2,17 @@
 
 Google Takeout Media Organizer.
 
-The application is being reconstructed incrementally from its earliest Quota-processing tools. Git commit history is the development record; superseded source files are not retained in a separate snapshots folder.
+GTMO processes Google Takeout media, resolves capture dates, organizes media into album folders, handles duplicates and synchronizes metadata and filesystem dates.
 
-## Current stage
+## Current development stage
 
-The early Python processor supports archive extraction, media discovery, filename and JSON-sidecar date resolution, optional embedded metadata reads, ExifTool writes, filesystem-date synchronization, duplicate handling and dry-run/live modes.
+The current Python workflow supports:
+- Google Takeout CSV date matching, including timezone offsets
+- Filename, JSON sidecar and embedded metadata date sources
+- ZIP extraction and staged media processing
+- Album-aware flattening and duplicate policies
+- ExifTool metadata writes and filesystem date synchronization
+- Rename ledger, CSV verification and dry-run/live modes
 
 ## Requirements
 
