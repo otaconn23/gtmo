@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.5
+- Add an Android-only inventory snapshot so transfer planning skips unrelated Takeout CSV, JSON and archive metadata work.
+- Verify transferred files in batches rather than requiring a separate remote verification call for each file.
+
 ## 5.6.4
 - Show the active Android filename, extension and file size in the live transfer progress panel.
 

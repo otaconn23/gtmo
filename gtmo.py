@@ -85,7 +85,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.4"
+APP, VER = "GTMO — Google Takeout Media Organizer", "5.6.5"
 WORKLIST_LOGIC_VERSION = 2
 SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
 
@@ -4286,6 +4286,12 @@ class RepairPlan:
     media_roots: list[Path] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class AndroidIndexRoot:
+    """Minimal path context for Android transfers; sidecar indexing is not needed."""
+    target_dir: Path
+
+
 @dataclass
 class AndroidTransferRecord:
     """Per-file Android transfer outcome retained for the unified audit."""
@@ -6232,7 +6238,8 @@ def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
 def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
     state, config = ctx.state, ctx.config
     items = state["items"]
-    json_paths = [path for paths in state["json_index"].by_dir.values() for path in paths]
+    android_only = bool(state.get("android_only_snapshot"))
+    json_paths = [] if android_only else [path for paths in state["json_index"].by_dir.values() for path in paths]
     msg("Prepare transfer snapshot", "stage")
     ctx.state["plan"] = RepairPlan(
         items=items,
@@ -6243,15 +6250,29 @@ def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
         metadata_files=state["metadata_files"],
         archives=state["archives"],
         media_signatures=_path_signatures([item.path for item in items if item.path], "Check media files"),
-        metadata_signatures=_path_signatures(state["metadata_files"], "Check metadata files"),
-        json_signatures=_path_signatures(json_paths, "Check JSON sidecars"),
-        archive_signatures=archive_signatures(state["archives"]),
+        metadata_signatures={} if android_only else _path_signatures(state["metadata_files"], "Check metadata files"),
+        json_signatures={} if android_only else _path_signatures(json_paths, "Check JSON sidecars"),
+        archive_signatures={} if android_only else archive_signatures(state["archives"]),
         metadata_csv_duplicate_copies=state["duplicate_csv_copies"],
         metadata_csv_in_archives=state["archive_csv_count"],
         json_count=state["json_count"],
         dated_csv_rows=state["dated_rows"],
         media_roots=state.get("scan_roots", [config.target_dir]),
     )
+
+
+def validate_android_repair_plan(plan: RepairPlan) -> None:
+    """Validate only media sources used by ADB; sidecars, CSVs and ZIPs are irrelevant here."""
+    current = _path_signatures([item.path for item in plan.items if item.path], "Validate Android media")
+    if current != plan.media_signatures:
+        raise RuntimeError("The media files changed after the Android preview. Run a new preview before LIVE.")
+
+
+def _block_validate_android_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("Android LIVE requires a completed transfer preview.")
+    validate_android_repair_plan(plan)
 
 
 def _block_validate_repair_plan(ctx: PipelineContext) -> None:
@@ -6634,24 +6655,19 @@ def _transfer_one_android_file(
     plan: AndroidTransferPlan, record: AndroidTransferRecord,
     existing: Optional[tuple[int, str]] = None,
 ) -> None:
-    """Push and verify efficiently; SHA-256 is reserved for pre-existing collisions.
-
-    A successful adb push plus matching remote byte count verifies a new transfer
-    without reading every large video a second time on the phone. Existing remote
-    files still receive full SHA-256 comparison before they can be accepted.
-    """
+    """Push one source file; remote size/date verification is deferred to a batch."""
     item = record.item
     if not item.path or not item.path.is_file():
         raise RuntimeError("Local source file no longer exists.")
+    before = item.path.stat()
     signature_key = str(item.path.resolve()).casefold()
     expected_signature = plan.repair_plan.media_signatures.get(signature_key)
-    before = item.path.stat()
     if expected_signature and (before.st_size, before.st_mtime_ns) != expected_signature:
         raise RuntimeError("Local source changed after the preview; refusing to transfer it.")
 
     if existing is not None:
-        # Only hash the local file when a destination already exists and collision
-        # identity must be established. New files avoid this full extra disk read.
+        # Existing destinations are uncommon on a first run. Retain full identity
+        # checking here so a same-name file is never silently accepted/overwritten.
         local_hash = sha256_file(item.path)
         remote_size, remote_hash = existing
         if remote_size != before.st_size or remote_hash != local_hash:
@@ -6663,54 +6679,140 @@ def _transfer_one_android_file(
         record.remote_sha256 = remote_hash
         record.transfer_status = "already_present"
         record.integrity_status = "verified"
-    else:
-        push_proc = adb_run(
-            plan.adb_path, plan.device_serial,
-            "push", "-a", str(item.path), record.remote_path, timeout=900,
-        )
-        if push_proc.returncode != 0:
-            record.transfer_status = "failed"
-            detail = (push_proc.stderr or push_proc.stdout or "adb push failed.").strip()
-            raise RuntimeError(detail[-1200:])
-        record.transfer_status = "pushed"
+        return
 
-    expected_dt = _expected_remote_datetime(item)
-    expected_epoch = int(expected_dt.timestamp())
-    iso_value = expected_dt.isoformat(timespec="seconds")
-    quoted_path = shlex.quote(record.remote_path)
-    quoted_date = shlex.quote(iso_value)
-    proc = adb_shell(
+    push_proc = adb_run(
         plan.adb_path, plan.device_serial,
-        f"if [ -f {quoted_path} ]; then printf 'GTMO_SIZE='; stat -c %s {quoted_path}; "
-        f"touch -m -d {quoted_date} {quoted_path} && printf 'GTMO_MTIME=' && stat -c %Y {quoted_path}; "
-        f"else printf 'GTMO_MISSING\\n'; exit 4; fi",
-        timeout=180,
+        "push", "-a", str(item.path), record.remote_path, timeout=900,
     )
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Remote size or timestamp verification failed.").strip())
-    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
-    time_match = re.search(r"(?m)^GTMO_MTIME=(\d{9,12})\s*$", proc.stdout)
-    if not size_match or not time_match:
-        raise RuntimeError(f"Incomplete remote verification for {record.remote_path}.")
-    remote_size = int(size_match.group(1))
-    if remote_size != before.st_size:
-        record.integrity_status = "failed"
-        raise RuntimeError(f"Remote size mismatch: expected {before.st_size:,} bytes, received {remote_size:,}.")
-    if record.integrity_status != "verified":
-        record.integrity_status = "size_verified"
-    record.timestamp_expected = iso_value
-    actual_epoch = int(time_match.group(1))
-    record.timestamp_actual = str(actual_epoch)
-    if abs(actual_epoch - expected_epoch) > 2:
-        raise RuntimeError(f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds.")
-    record.timestamp_status = "verified"
+    if push_proc.returncode != 0:
+        record.transfer_status = "failed"
+        detail = (push_proc.stderr or push_proc.stdout or "adb push failed.").strip()
+        raise RuntimeError(detail[-1200:])
+    record.transfer_status = "pushed"
 
-    record.media_scan_status = "queued"
-    final_stat = item.path.stat()
-    if (final_stat.st_size, final_stat.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
-        raise RuntimeError("Local source changed after transfer; source retained for safety.")
-    item.path.unlink()
-    record.source_delete_status = "deleted_after_verification"
+
+def _verify_android_transfer_batch(
+    plan: AndroidTransferPlan, records: list[AndroidTransferRecord], progress: Optional[Progress] = None,
+) -> Optional[AndroidTransferRecord]:
+    """Verify remote size and timestamp in grouped shell calls, then safely delete sources.
+
+    adb push -a already carries the source mtime. The remote touch is therefore
+    conditional and is only run when the resolved capture date differs. One shell
+    process verifies up to 20 files, instead of one shell process per file.
+    """
+    candidates = [r for r in records if r.transfer_status in ("pushed", "already_present") and not r.error]
+    if not candidates:
+        return None
+    first_failure = None
+    for base in range(0, len(candidates), 20):
+        chunk = candidates[base:base + 20]
+        commands = []
+        expected = {}
+        for offset, record in enumerate(chunk):
+            index = base + offset
+            item = record.item
+            if not item.path:
+                record.error = "Local source path is unavailable after transfer."
+                record.integrity_status = "not_verified"
+                first_failure = first_failure or record
+                continue
+            try:
+                local_stat = item.path.stat()
+            except OSError as exc:
+                record.error = f"Could not inspect local source for batch verification: {exc}"
+                record.integrity_status = "not_verified"
+                record.timestamp_status = "not_verified"
+                record.source_delete_status = "retained"
+                first_failure = first_failure or record
+                continue
+            expected_size = local_stat.st_size
+            expected_dt = _expected_remote_datetime(item)
+            expected_epoch = int(expected_dt.timestamp())
+            iso_value = expected_dt.isoformat(timespec="seconds")
+            expected[index] = (expected_size, expected_epoch, iso_value, local_stat.st_mtime_ns)
+            path_q = shlex.quote(record.remote_path)
+            date_q = shlex.quote(iso_value)
+            commands.append(
+                f"if [ -f {path_q} ]; then "
+                f"s=$(stat -c %s {path_q} 2>/dev/null); "
+                f"if [ \"$s\" = {expected_size} ]; then "
+                f"t=$(stat -c %Y {path_q} 2>/dev/null); "
+                f"if [ \"$t\" != {expected_epoch} ]; then "
+                f"touch -m -d {date_q} {path_q} 2>/dev/null && t=$(stat -c %Y {path_q} 2>/dev/null) || t=''; "
+                f"fi; printf 'GTMO_RESULT_{index}=%s,%s\\n' \"$s\" \"$t\"; "
+                f"else printf 'GTMO_SIZE_ERROR_{index}=%s\\n' \"$s\"; fi; "
+                f"else printf 'GTMO_MISSING_{index}\\n'; fi"
+            )
+        if commands:
+            if progress:
+                progress.set_detail(f"Verifying remote batch {base + 1:,}–{base + len(chunk):,}")
+            proc = adb_shell(plan.adb_path, plan.device_serial, "; ".join(commands), timeout=240)
+            output = proc.stdout or ""
+            for offset, record in enumerate(chunk):
+                index = base + offset
+                if index not in expected:
+                    continue
+                expected_size, expected_epoch, iso_value, before_mtime_ns = expected[index]
+                result = re.search(rf"(?m)^GTMO_RESULT_{index}=(\d+),(\d{{9,12}})\s*$", output)
+                size_error = re.search(rf"(?m)^GTMO_SIZE_ERROR_{index}=(\d*)\s*$", output)
+                if proc.returncode != 0 or not result:
+                    if size_error:
+                        detail = f"Remote size mismatch: expected {expected_size:,} bytes, received {size_error.group(1) or 'unknown'}."
+                        record.integrity_status = "failed"
+                    elif f"GTMO_MISSING_{index}" in output:
+                        detail = "Remote file is missing after adb push."
+                        record.integrity_status = "failed"
+                    else:
+                        detail = (proc.stderr or "Remote batch verification did not return a valid result.").strip()[-800:]
+                        record.integrity_status = "not_verified"
+                    record.timestamp_status = "not_verified"
+                    record.source_delete_status = "retained"
+                    record.error = detail
+                    first_failure = first_failure or record
+                    continue
+                remote_size, actual_epoch = int(result.group(1)), int(result.group(2))
+                if remote_size != expected_size:
+                    record.integrity_status = "failed"
+                    record.timestamp_status = "not_verified"
+                    record.error = f"Remote size mismatch: expected {expected_size:,} bytes, received {remote_size:,}."
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                if abs(actual_epoch - expected_epoch) > 2:
+                    record.timestamp_status = "not_verified"
+                    record.error = f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds."
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                if record.integrity_status != "verified":
+                    record.integrity_status = "size_verified"
+                record.timestamp_expected = iso_value
+                record.timestamp_actual = str(actual_epoch)
+                record.timestamp_status = "verified"
+                # Confirm the local source remained unchanged while ADB was working.
+                try:
+                    after = record.item.path.stat()
+                except OSError as exc:
+                    record.error = f"Could not recheck local source after transfer: {exc}"
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                if (after.st_size, after.st_mtime_ns) != (expected_size, before_mtime_ns):
+                    record.error = "Local source changed during transfer; source retained for safety."
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                try:
+                    record.item.path.unlink()
+                except OSError as exc:
+                    record.error = f"Remote transfer verified, but local source could not be deleted: {exc}"
+                    record.source_delete_status = "retained"
+                    first_failure = first_failure or record
+                    continue
+                record.source_delete_status = "deleted_after_verification"
+                record.media_scan_status = "queued"
+    return first_failure
 
 def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
     """Persist transfer results for all selected media, including unmatched extras."""
@@ -6776,8 +6878,11 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
     source_roots = list(dict.fromkeys(path.resolve() for path in (state.get("android_source_roots") or [config.target_dir])))
     msg("Read metadata.csv", "stage")
     records, metadata_files = load_metadata_records(config)
-    msg("Find ZIP archives", "stage")
-    archives = discover_archives(config.target_dir)
+    if state.get("android_only_snapshot"):
+        archives = []
+    else:
+        msg("Find ZIP archives", "stage")
+        archives = discover_archives(config.target_dir)
     records, duplicate_copies = deduplicate_identical_metadata_inventories(records)
     normalize_album = _album_key
     if metadata_root.resolve() != config.target_dir.resolve():
@@ -6808,7 +6913,7 @@ def _block_android_load_inventory(ctx: PipelineContext) -> None:
         "archive_csv_count": 0, "duplicate_csv_copies": duplicate_copies,
         "csv_map": index_metadata_records(records)[0], "dated_rows": stats.metadata_dated_rows,
         "items": items, "json_count": json_count, "scan_roots": source_roots,
-        "json_index": JSONIndex(config.target_dir, source_roots),
+        "json_index": AndroidIndexRoot(config.target_dir) if state.get("android_only_snapshot") else JSONIndex(config.target_dir, source_roots),
         "android_additional_count": additional,
         "android_accounts": accounts,
         "embedded_dates": {}, "embedded_date_fields": {},
@@ -6874,10 +6979,10 @@ def _block_android_write_preview(ctx: PipelineContext) -> None:
 
 
 def _block_android_transfer_batches(ctx: PipelineContext) -> None:
-    """Transfer Android files in batches, optionally waiting between automatic batches."""
+    """Transfer in batches; defer remote verification to grouped shell calls."""
     plan: AndroidTransferPlan = ctx.state["android_plan"]
-    pending = [record for record in plan.records if record.selection_status == "eligible"]
-    pending = [record for record in pending if record.source_delete_status != "deleted_after_verification"]
+    pending = [r for r in plan.records if r.selection_status == "eligible"
+               and r.source_delete_status != "deleted_after_verification"]
     batch_size = plan.initial_batch_size
     if not pending:
         plan.stopped_reason = "no eligible files remaining"
@@ -6891,7 +6996,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             f"Starting Android batch {plan.batches_completed + 1:,} "
             f"({len(batch):,} files; {len(pending):,} eligible files remaining)", "stage"
         )
-        batch_bytes = sum(max(0, record.item.size or 0) for record in batch)
+        batch_bytes = sum(max(0, r.item.size or 0) for r in batch)
         ext_counts = defaultdict(int)
         for record in batch:
             ext_counts[(record.item.ext or Path(record.item.name).suffix).lower() or "[no ext]"] += 1
@@ -6899,17 +7004,21 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         msg(f"Batch payload: {batch_bytes / (1024 ** 3):.2f} GiB across {len(batch):,} files · {ext_summary}", "info")
         progress = Progress("ADB batch", len(batch))
         failed_record = None
-        batch_operations = []
         try:
             destination_checks = _inspect_remote_batch(plan, batch)
         except Exception as exc:
             plan.stopped_reason = f"destination preflight failed: {exc}"
             msg(f"ADB batch preflight failed: {exc}", "error")
+            progress.done()
             write_android_reports(plan, "LIVE")
             return
+
+        # Keep adb push -a as the transfer primitive (one push per file, as in the
+        # user's fast PowerShell loop), but do no per-file follow-up shell calls.
         for batch_offset, record in enumerate(batch):
             file_size = max(0, record.item.size or (record.item.path.stat().st_size if record.item.path else 0))
-            progress.set_detail(f"{record.item.name} · {(file_size / (1024 ** 2)):.1f} MiB · {record.item.ext or Path(record.item.name).suffix}")
+            ext = record.item.ext or Path(record.item.name).suffix or "[no ext]"
+            progress.set_detail(f"{record.item.name} · {ext} · {file_size / (1024 ** 2):.1f} MiB")
             try:
                 _transfer_one_android_file(plan, record, destination_checks.get(batch_offset))
             except Exception as exc:
@@ -6921,7 +7030,20 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                 if record.timestamp_status == "not_attempted":
                     record.timestamp_status = "not_verified"
                 record.source_delete_status = "retained"
-                failed_record = record
+                failed_record = failed_record or record
+            progress.step()
+            if failed_record:
+                break
+
+        # One Android shell call verifies up to 20 pushed files, applies only
+        # necessary capture-date corrections, and confirms timestamps.
+        verify_failure = _verify_android_transfer_batch(plan, batch, progress)
+        failed_record = failed_record or verify_failure
+        verified_for_scan = [r for r in batch if r.source_delete_status == "deleted_after_verification"]
+        _request_android_media_scans(plan, verified_for_scan)
+
+        batch_operations = []
+        for record in batch:
             source_key_path = record.item.orig_path or record.item.path
             if source_key_path:
                 try:
@@ -6934,12 +7056,6 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                      "timestamp": record.timestamp_status, "source_delete": record.source_delete_status,
                      "error": record.error[:500] if record.error else ""},
                 ))
-            progress.step()
-            if failed_record:
-                break
-        _request_android_media_scans(
-            plan, [r for r in batch if r.integrity_status in ("verified", "size_verified") and r.timestamp_status == "verified"]
-        )
         if batch_operations:
             get_state_store(plan.repair_plan.json_index.target_dir).record_operations(batch_operations)
         progress.done()
@@ -6960,14 +7076,10 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
         if not pending:
             plan.stopped_reason = "all eligible files transferred and verified"
             break
-
         if plan.transfer_loop_enabled:
             wait_seconds = plan.inter_batch_wait_seconds
             if wait_seconds > 0:
-                msg(
-                    f"Waiting {wait_seconds:,} second(s) before the next batch. "
-                    "Press CTRL+C to pause safely.", "stage"
-                )
+                msg(f"Waiting {wait_seconds:,} second(s) before the next batch. Press CTRL+C to pause safely.", "stage")
                 try:
                     time.sleep(wait_seconds)
                 except KeyboardInterrupt:
@@ -6977,10 +7089,7 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
                     return
             else:
                 msg("Next batch", "stage")
-            # Automatic mode reuses the configured batch size and continues without another prompt.
             continue
-
-        # Non-loop mode retains the existing manual batch/continue interaction.
         while True:
             try:
                 choice = input(
@@ -7002,7 +7111,6 @@ def _block_android_transfer_batches(ctx: PipelineContext) -> None:
             msg("Enter a positive number, press ENTER for 100, or type 'q' to pause.", "warning")
     write_android_reports(plan, "LIVE")
 
-
 def _block_android_write_reports(ctx: PipelineContext) -> None:
     plan: AndroidTransferPlan = ctx.state["android_plan"]
     write_android_reports(plan, "LIVE")
@@ -7020,7 +7128,7 @@ ANDROID_PREVIEW_NO_CUTOFF_WORKFLOW = WorkflowRecipe(
 )
 ANDROID_LIVE_WORKFLOW = WorkflowRecipe(
     "Android ADB transfer",
-    ("validate_repair_plan", "android_transfer_batches", "android_write_reports"),
+    ("validate_android_plan", "android_transfer_batches", "android_write_reports"),
 )
 
 
@@ -7041,6 +7149,7 @@ OPERATION_BLOCKS = {
         OperationBlock("archive_json_sidecars", _block_archive_json_sidecars),
         OperationBlock("snapshot_repair_plan", _block_snapshot_repair_plan),
         OperationBlock("validate_repair_plan", _block_validate_repair_plan),
+        OperationBlock("validate_android_plan", _block_validate_android_plan),
         OperationBlock("write_full_reports", _block_write_full_reports),
         OperationBlock("write_repair_reports", _block_write_repair_reports),
         OperationBlock("android_load_inventory", _block_android_load_inventory),
@@ -7142,6 +7251,7 @@ def run_android_preview(
     """Build an ADB preview; date lookup runs only when a cutoff requires it."""
     context = PipelineContext(config=config, mode="ANDROID PREVIEW")
     context.state.update({
+        "android_only_snapshot": True,
         "adb_path": adb_path, "android_device": device_serial,
         "android_destination": destination, "android_cutoff": cutoff,
         "android_cutoff_only": cutoff is not None, "android_batch_size": batch_size,
