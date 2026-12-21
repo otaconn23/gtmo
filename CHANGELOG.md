@@ -1,5 +1,8 @@
 # Changelog
 
+## 5.3.0
+- Add a final-output index and stronger worklist-to-manifest matching.
+
 ## 5.2.5
 - Introduce SQLite `StateStore` for persistent manifests, worklists, operation records and recovery metadata.
 - Add migration/promotion helpers for existing manifest and worklist data.
