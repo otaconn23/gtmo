@@ -12,9 +12,13 @@ permissions:
   contents: read
 
 jobs:
-  build-windows:
-    name: Test and build GTMO.exe (Windows x64)
-    runs-on: windows-latest
+  build:
+    name: Build GTMO (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -30,29 +34,27 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Build standalone executable
         run: python build.py
-      - name: Verify single-file output
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "dist/GTMO.exe" -PathType Leaf)) { throw "GTMO.exe was not produced." }
-          if ((Get-Item "dist/GTMO.exe").Length -lt 10000000) { throw "GTMO.exe is unexpectedly small." }
+      - name: Verify native single-file output
+        run: python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'"
       - uses: actions/upload-artifact@v4
         with:
-          name: gtmo-exe
-          path: dist/GTMO.exe
+          name: gtmo-${{ matrix.os }}
+          path: dist/${{ matrix.os == 'windows-latest' && 'GTMO.exe' || format('GTMO-linux-{0}', 'x86_64') }}
           if-no-files-found: error
           retention-days: 14
 
   attach-release-asset:
     name: Attach GTMO.exe to the published release
-    needs: build-windows
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: gtmo-exe
+          pattern: gtmo-*
           path: release-assets
+          merge-multiple: true
       - name: Verify release asset
         run: test -s release-assets/GTMO.exe
       - name: Upload executable to the release
@@ -60,6 +62,6 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ github.event.release.tag_name }}
-          files: release-assets/GTMO.exe
+          files: release-assets/*
           fail_on_unmatched_files: true
           overwrite_files: true
