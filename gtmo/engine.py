@@ -66,6 +66,7 @@ class WorkflowCancelled(Exception):
     """Raised when a workflow observes cancellation at a safe checkpoint."""
 
 from .store import StateStore
+from .tools import resolve_tool_path
 from .data import (
     extract_filename_date, parse_taken_dt, _candidate_sidecar_names,
     _album_key, _filename_aliases, _item_csv_identity,
@@ -5500,7 +5501,7 @@ def find_adb() -> Optional[Path]:
                 path = base / "platform-tools" / filename
                 if path.is_file():
                     return path.resolve()
-    return resolve_tool_path(candidates, "ANDROID_ADB_PATH", None, "adb")
+    return resolve_tool_path(candidates, "ANDROID_ADB_PATH", None)
 
 
 def adb_devices(adb_path: Path) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
