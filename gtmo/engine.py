@@ -276,24 +276,6 @@ class LiveDashboard:
             # forcing an immediate redraw avoids terminal overhead on every file.
             self.live.update(self.render(), refresh=False)
 
-@contextmanager
-def dashboard_session():
-    global DASHBOARD
-    if PLAIN_MODE:
-        yield
-        return
-    previous = DASHBOARD
-    ui = LiveDashboard()
-    with ui:
-        DASHBOARD = ui if ui.rich_ok else None
-        if not ui.rich_ok:
-            msg("Rich is unavailable; using plain progress.", "warning")
-        try:
-            yield
-        finally:
-            DASHBOARD = previous
-
-
     def render(self):
         if not self.rich_ok:
             return "GTMO running"
@@ -350,6 +332,24 @@ def dashboard_session():
             self.Panel(stages, border_style="green", title="[bold]Processing stages[/bold]"),
             self.Panel(events, border_style="dim", title="[bold]Recent activity[/bold]"),
         )
+
+
+@contextmanager
+def dashboard_session():
+    global DASHBOARD
+    if PLAIN_MODE:
+        yield
+        return
+    previous = DASHBOARD
+    ui = LiveDashboard()
+    with ui:
+        DASHBOARD = ui if ui.rich_ok else None
+        if not ui.rich_ok:
+            msg("Rich is unavailable; using plain progress.", "warning")
+        try:
+            yield
+        finally:
+            DASHBOARD = previous
 
 
 class Progress:
