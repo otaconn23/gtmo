@@ -39,7 +39,7 @@ def main() -> int:
 
     executable = dist / EXECUTABLE_NAME
     if not executable.is_file() or executable.stat().st_size < 10_000_000:
-        raise RuntimeError(f"PyInstaller did not produce a complete {EXECUTABLE_NAME}.")
+        raise RuntimeError(f"PyInstaller did not produce a complete native executable: {EXECUTABLE_NAME}.")
 
     if SYSTEM == "linux":
         executable.chmod(executable.stat().st_mode | 0o111)
