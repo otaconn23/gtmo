@@ -45,23 +45,23 @@ Both workflows share the same date-resolution and metadata-writing engine wherev
 - Android transfer does not run unrelated date-repair work.
 - A local source is deleted only after successful remote verification.
 
-## Windows desktop app
+## Desktop app (Windows and Linux)
 
-The release is a single GTMO.exe containing the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
+The release provides a native single-file application for Windows x64 (`GTMO.exe`) and Linux x86_64 (`GTMO-linux-x86_64`). Each includes the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
 
-PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts.
+PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts. On Linux, make the downloaded file executable with `chmod +x GTMO-linux-x86_64` and launch it with `./GTMO-linux-x86_64`.
 
 For development:
 
     python -m pip install -e .
     python -m gtmo.app
 
-Run the command-line interface with python -m gtmo. Build the Windows executable on Windows with:
+Run the command-line interface with python -m gtmo. Build the native single-file application on the current platform (Windows or Linux) with:
 
     python -m pip install -e ".[build]"
     python build.py
 
-The current downloadable beta is Windows x64. macOS and Linux executables are not included yet.
+Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a supported target.
 
 ## Project structure
 
@@ -74,7 +74,7 @@ The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
     python -m unittest discover -s tests -p "test_*.py" -v
     python -m compileall -q gtmo tests build.py
 
-GitHub Actions runs regression and desktop tests across Windows, macOS and Ubuntu with Python 3.10–3.13. The standalone one-file executable is built on Windows x64.
+GitHub Actions runs regression and desktop tests on Windows and Ubuntu with Python 3.10–3.13. Native single-file builds are checked on both platforms.
 
 ## Documentation
 
