@@ -17,7 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            artifact: gtmo-windows
+            asset: GTMO.exe
+          - os: ubuntu-latest
+            artifact: gtmo-linux
+            asset: GTMO-linux-x86_64
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
@@ -38,8 +44,8 @@ jobs:
         run: python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'"
       - uses: actions/upload-artifact@v4
         with:
-          name: gtmo-${{ matrix.os }}
-          path: dist/${{ matrix.os == 'windows-latest' && 'GTMO.exe' || format('GTMO-linux-{0}', 'x86_64') }}
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
           retention-days: 14
 
