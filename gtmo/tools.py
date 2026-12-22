@@ -1,4 +1,4 @@
-"""Platform integration, verified component management and subprocess tools."""
+"""Platform integration and verified external-component management."""
 
 from __future__ import annotations
 
@@ -107,21 +107,7 @@ def executable_name(name: str, target: Optional[PlatformTarget] = None) -> str:
     return name
 
 
-import hashlib
-import json
-import os
-import re
-import shutil
-import stat
-import tarfile
-import tempfile
-import urllib.request
-from urllib.error import HTTPError
-import zipfile
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from typing import Callable, Optional
-from urllib.parse import urlparse
+
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
