@@ -10,10 +10,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from tools import OfficialComponentProvider
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from gtmo.tools import OfficialComponentProvider
 
 
 ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
 
 
 def _add(command: list[str], option: str, source: Path, destination: str) -> None:
@@ -51,7 +54,7 @@ def main() -> int:
             sys.executable, "-m", "PyInstaller",
             "--clean", "--noconfirm", "--onefile", "--windowed",
             "--name", "GTMO",
-            "--paths", str(ROOT),
+            "--paths", str(SRC),
             "--distpath", str(dist),
             "--workpath", str(work),
             "--specpath", str(work),
@@ -62,8 +65,13 @@ def main() -> int:
         _add(command, "--add-binary", adb_api, "tools/platform-tools")
         _add(command, "--add-binary", adb_usb, "tools/platform-tools")
         _add(command, "--add-data", adb_notice, "licenses")
-        _add(command, "--add-data", ROOT / "notice.md", "licenses")
-        command.append(str(ROOT / "app.py"))
+        _add(command, "--add-data", ROOT / "NOTICE.md", "licenses")
+        launcher = Path(temp) / "gtmo_launcher.py"
+        launcher.write_text(
+            "from gtmo.app import main\n\nif __name__ == '__main__':\n    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        command.append(str(launcher))
 
         print("Building the single-file GTMO.exe…", flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
