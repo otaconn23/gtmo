@@ -15,6 +15,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
+from .tools import resolve_tool_path
+
 from .engine import (
     B, C, D, G, INDENT, R, RD, SUB, VER, W, Y,
     AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RunStats,
@@ -244,32 +246,6 @@ def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> N
 # ═══════════════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════════════
-
-def resolve_tool_path(
-    candidates: list[str], env_var: str, default: Optional[Path]
-) -> Optional[Path]:
-    if env_val := os.environ.get(env_var):
-        p = Path(env_val).expanduser()
-        if p.is_file():
-            return p
-        if p.is_dir():
-            for c in candidates:
-                fp = p / c
-                if fp.is_file():
-                    return fp
-    for c in candidates:
-        if found := shutil.which(c):
-            return Path(found)
-    if default:
-        d = default.expanduser()
-        if d.is_file():
-            return d
-        if d.is_dir():
-            for c in candidates:
-                fp = d / c
-                if fp.is_file():
-                    return fp
-    return None
 
 def find_exiftool() -> Optional[Path]:
     return resolve_tool_path(
