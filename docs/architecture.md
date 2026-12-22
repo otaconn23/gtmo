@@ -11,7 +11,6 @@ GTMO uses a small Python package at the repository root in gtmo/. This keeps app
 | gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
 | gtmo/store.py | SQLite processing state and recovery |
 | gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
-| gtmo/events.py | Shared workflow cancellation exception |
 | gtmo/__init__.py | Single runtime version source |
 | gtmo/__main__.py | CLI module entry point |
 | tests/ | Automated regression and desktop smoke tests |
