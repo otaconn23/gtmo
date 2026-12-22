@@ -6,6 +6,9 @@
 - Provide one native executable per supported platform; no adjacent dependency folder or manual tool installation is required.
 - Consolidate the previous ten test scripts into four grouped test modules and add Windows and Linux native build checks to CI.
 - Preserve the shared processing engine, SQLite recovery, Takeout and ordinary-folder workflows, and existing ADB transfer implementation.
+- Add a single `run.py` desktop launcher shared by source runs and PyInstaller builds; keep `python -m gtmo` for CLI use.
+- Build and publish native Windows x64 and Linux x86_64 executables; remove macOS from CI.
+- Remove unused event/subprocess abstractions and obsolete Android helpers, consolidate duplicate imports, and share one terminal-dashboard lifecycle across workflows.
 
 ## 5.7.0-beta.3 — General media folders and single-file Windows app
 
