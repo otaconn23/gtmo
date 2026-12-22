@@ -66,12 +66,11 @@ from .events import WorkflowCancelled
 APP_ROOT = Path(__file__).resolve().parents[1]
 
 from .store import StateStore
-from .data import extract_filename_date, parse_taken_dt
 from .data import (
+    extract_filename_date, parse_taken_dt,
     _album_key, _filename_aliases, _item_csv_identity,
     lookup_csv_date, lookup_csv_match, metadata_unique_count,
 )
-from .data import _candidate_sidecar_names
 
 from .data import (
     Config, DateSource, DuplicateMode, ListRow, ManifestEntry, ManifestSummary,
@@ -5576,13 +5575,7 @@ def normalize_android_destination(raw: str) -> str:
     return normalized.rstrip("/")
 
 
-def _inspect_remote_file(plan: AndroidTransferPlan, remote_path: str) -> Optional[tuple[int, str]]:
-    """Create the parent and inspect existence, size and hash in one device round-trip."""
-    quoted = shlex.quote(remote_path)
-    parent = shlex.quote(str(PurePosixPath(remote_path).parent))
-    command = (
-        f"mkdir -p {parent} && if [ -f {quoted} ]; then "
-        f"printf 'GTMO_EXISTS\\n'; printf 'GTMO_SIZE='; wc -c < {quoted}; "
+ZE='; wc -c < {quoted}; "
         f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
     )
     proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=180)
@@ -5597,11 +5590,7 @@ def _inspect_remote_file(plan: AndroidTransferPlan, remote_path: str) -> Optiona
     return int(size_match.group(1)), hash_match.group(1).lower()
 
 
-def _verify_remote_file(plan: AndroidTransferPlan, remote_path: str) -> tuple[int, str]:
-    """Read remote size and SHA-256 together after push."""
-    quoted = shlex.quote(remote_path)
-    command = (
-        f"if [ -f {quoted} ]; then printf 'GTMO_SIZE='; wc -c < {quoted}; "
+ZE='; wc -c < {quoted}; "
         f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
     )
     proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=240)
@@ -5655,32 +5644,6 @@ def _expected_remote_datetime(item: MediaItem) -> datetime:
             raise RuntimeError("Source path is unavailable for timestamp preservation.")
         timestamp = item.path.stat().st_mtime
     return datetime.fromtimestamp(timestamp).astimezone()
-
-
-def _set_and_verify_android_timestamp(plan: AndroidTransferPlan, record: AndroidTransferRecord) -> None:
-    """Set remote mtime using Android Toybox touch and verify it with stat."""
-    expected_dt = _expected_remote_datetime(record.item)
-    expected_epoch = int(expected_dt.timestamp())
-    iso_value = expected_dt.isoformat(timespec="seconds")
-    quoted_date = shlex.quote(iso_value)
-    quoted_path = shlex.quote(record.remote_path)
-    record.timestamp_expected = iso_value
-    timestamp_proc = adb_shell(
-        plan.adb_path, plan.device_serial,
-        f"touch -m -d {quoted_date} {quoted_path} && printf 'GTMO_MTIME=' && stat -c %Y {quoted_path}",
-    )
-    if timestamp_proc.returncode != 0:
-        raise RuntimeError((timestamp_proc.stderr or timestamp_proc.stdout or "Android timestamp set/read-back failed.").strip())
-    match = re.search(r"(?m)^GTMO_MTIME=(\d{9,12})\s*$", timestamp_proc.stdout)
-    if not match:
-        raise RuntimeError(f"Android returned an unreadable timestamp for {record.remote_path}.")
-    actual_epoch = int(match.group(1))
-    record.timestamp_actual = str(actual_epoch)
-    if abs(actual_epoch - expected_epoch) > 2:
-        raise RuntimeError(
-            f"Android timestamp differs from expected by {abs(actual_epoch - expected_epoch)} seconds."
-        )
-    record.timestamp_status = "verified"
 
 
 def _request_android_media_scans(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> None:
