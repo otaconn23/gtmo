@@ -11,14 +11,14 @@ GTMO uses a small Python package at the repository root in gtmo/. This keeps app
 | gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
 | gtmo/store.py | SQLite processing state and recovery |
 | gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
-| gtmo/events.py | Cancellation and UI-neutral workflow events |
+| gtmo/events.py | Shared workflow cancellation exception |
 | gtmo/__init__.py | Single runtime version source |
 | gtmo/__main__.py | CLI module entry point |
 | tests/ | Automated regression and desktop smoke tests |
 | docs/ | Architecture, interface and release documentation |
 | .github/workflows/ | GitHub Actions CI and release automation |
 
-The root is reserved for the README, build configuration, build script, licensing notices and Git configuration.
+The root contains the README, build configuration, native build script, desktop launcher, licensing notices and Git configuration.
 
 ## Design boundaries
 
@@ -54,6 +54,6 @@ The build uses the Qt Essentials distribution rather than the full PySide6 Addon
     python -m pip install -e .
     python -m unittest discover -s tests -p "test_*.py" -v
     python -m gtmo
-    python -m gtmo.app
+    python run.py
     python -m pip install -e ".[build]"
     python build.py
