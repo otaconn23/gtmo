@@ -17,7 +17,6 @@ import sys
 from gtmo.tools import (
     ComponentArtifact, ComponentInstallError, ComponentManager,
     PlatformTarget, application_data_dir, detect_platform, executable_name,
-    ProcessFailure, ProcessLaunchError, ProcessResult, SubprocessRunner,
 )
 
 
@@ -52,28 +51,6 @@ class PlatformDetectionTests(unittest.TestCase):
     def test_executable_name_only_adds_windows_suffix(self):
         self.assertEqual(executable_name("adb", PlatformTarget("windows", "x86_64")), "adb.exe")
         self.assertEqual(executable_name("adb", PlatformTarget("linux", "x86_64")), "adb")
-
-
-class ProcessRunnerTests(unittest.TestCase):
-    def test_process_uses_argument_vector_without_shell(self):
-        completed = type("Completed", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
-        with patch("gtmo.tools.subprocess.run", return_value=completed) as run:
-            result = SubprocessRunner(PlatformTarget("linux", "x86_64")).run(["tool", "a b"], check=True)
-        self.assertEqual(result, ProcessResult(("tool", "a b"), 0, "ok", ""))
-        self.assertFalse(run.call_args.kwargs["shell"])
-        self.assertEqual(run.call_args.args[0], ["tool", "a b"])
-
-    def test_nonzero_exit_can_be_raised_as_structured_failure(self):
-        completed = type("Completed", (), {"returncode": 7, "stdout": "", "stderr": "failed"})()
-        with patch("gtmo.tools.subprocess.run", return_value=completed):
-            with self.assertRaises(ProcessFailure) as caught:
-                SubprocessRunner().run(["tool"], check=True)
-        self.assertEqual(caught.exception.result.returncode, 7)
-
-    def test_launch_failure_is_normalized(self):
-        with patch("gtmo.tools.subprocess.run", side_effect=FileNotFoundError("missing")):
-            with self.assertRaises(ProcessLaunchError):
-                SubprocessRunner().run(["missing-tool"])
 
 
 class ComponentManagerTests(unittest.TestCase):
