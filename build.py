@@ -26,7 +26,7 @@ def main() -> int:
     command = [
         sys.executable, "-m", "PyInstaller",
         "--clean", "--noconfirm", "--onefile", "--windowed",
-        "--name", "GTMO",
+        "--name", EXECUTABLE_NAME.removesuffix(".exe"),
         "--paths", str(ROOT),
         "--distpath", str(dist),
         "--workpath", str(work),
