@@ -18,6 +18,7 @@ class RepositoryLayoutTests(unittest.TestCase):
     def test_development_resources_are_outside_the_package(self):
         self.assertTrue((ROOT / "tests").is_dir())
         self.assertTrue((ROOT / "docs").is_dir())
+        self.assertTrue((ROOT / "run.py").is_file())
         self.assertFalse((ROOT / "gtmo.py").exists())
         self.assertFalse((ROOT / "app.py").exists())
 
