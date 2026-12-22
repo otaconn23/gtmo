@@ -11,8 +11,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-SRC = ROOT / "src"
-
 
 def main() -> int:
     if os.name != "nt":
@@ -33,7 +31,7 @@ def main() -> int:
             sys.executable, "-m", "PyInstaller",
             "--clean", "--noconfirm", "--onefile", "--windowed",
             "--name", "GTMO",
-            "--paths", str(SRC),
+            "--paths", str(ROOT),
             "--distpath", str(dist),
             "--workpath", str(work),
             "--specpath", str(work),

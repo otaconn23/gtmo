@@ -65,14 +65,14 @@ The current downloadable beta is Windows x64. macOS and Linux executables are no
 
 ## Project structure
 
-Application modules live in src/gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+Application modules live in gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
-The runtime version has one source: gtmo.__version__ in src/gtmo/__init__.py.
+The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
 ## Development checks
 
     python -m unittest discover -s tests -p "test_*.py" -v
-    python -m compileall -q src tests build.py
+    python -m compileall -q gtmo tests build.py
 
 GitHub Actions runs regression and desktop tests across Windows, macOS and Ubuntu with Python 3.10–3.13. The standalone one-file executable is built on Windows x64.
 

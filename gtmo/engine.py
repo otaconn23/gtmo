@@ -63,7 +63,7 @@ from typing import Callable, Optional, Protocol
 
 from .events import WorkflowCancelled
 
-APP_ROOT = Path(__file__).resolve().parents[2]
+APP_ROOT = Path(__file__).resolve().parents[1]
 
 from .store import StateStore
 from .data import extract_filename_date, parse_taken_dt

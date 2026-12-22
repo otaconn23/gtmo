@@ -2,18 +2,18 @@
 
 ## Repository layout
 
-GTMO uses a small Python package under src/gtmo. This keeps application modules out of the repository root without creating a deep package hierarchy.
+GTMO uses a small Python package at the repository root in gtmo/. This keeps application modules out of the repository root without creating a deep package hierarchy.
 
 | Location | Responsibility |
 |---|---|
-| src/gtmo/engine.py | Shared processing engine, Takeout and folder workflows, Android transfer and CLI |
-| src/gtmo/app.py | Compact Qt desktop interface |
-| src/gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
-| src/gtmo/store.py | SQLite processing state and recovery |
-| src/gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
-| src/gtmo/events.py | Cancellation and UI-neutral workflow events |
-| src/gtmo/__init__.py | Single runtime version source |
-| src/gtmo/__main__.py | CLI module entry point |
+| gtmo/engine.py | Shared processing engine, Takeout and folder workflows, Android transfer and CLI |
+| gtmo/app.py | Compact Qt desktop interface |
+| gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
+| gtmo/store.py | SQLite processing state and recovery |
+| gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
+| gtmo/events.py | Cancellation and UI-neutral workflow events |
+| gtmo/__init__.py | Single runtime version source |
+| gtmo/__main__.py | CLI module entry point |
 | tests/ | Automated regression and desktop smoke tests |
 | docs/ | Architecture, interface and release documentation |
 | .github/workflows/ | GitHub Actions CI and release automation |
@@ -30,7 +30,7 @@ Modules are grouped by responsibility. Avoid creating extra modules for isolated
 
 ## Versioning
 
-The runtime version is defined once as gtmo.__version__ in src/gtmo/__init__.py. Build metadata reads that value. Each published release has its own immutable Git tag and matching file in docs/releases/.
+The runtime version is defined once as gtmo.__version__ in gtmo/__init__.py. Build metadata reads that value. Each published release has its own immutable Git tag and matching file in docs/releases/.
 
 ## Windows executable
 
