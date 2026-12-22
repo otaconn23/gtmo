@@ -1,22 +1,23 @@
-import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
 import hashlib
 import io
+import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.request import Request
 
-import sys
-
+from gtmo import data as models
+from gtmo import engine as GTMO
+from gtmo.store import StateStore as PackageStateStore
 from gtmo.tools import (
     ComponentArtifact, ComponentInstallError, ComponentManager,
-    PlatformTarget, application_data_dir, detect_platform, executable_name,
+    OfficialComponentProvider, PlatformTarget, _ApprovedRedirectHandler,
+    _find_exiftool_sha256, _select_sdk_platform_tools,
+    application_data_dir, detect_platform, executable_name,
 )
 
 
@@ -154,7 +155,7 @@ class ComponentManagerTests(unittest.TestCase):
             base = Path(temp)
             archive_path = base / "release.zip"
             digest = self._archive(archive_path)
-            from gtmo.tools import _sha1_file
+            from GTMO.tools import _sha1_file
             sha1 = _sha1_file(archive_path)
 
             def downloader(url, destination, limit, hosts):
@@ -255,16 +256,6 @@ class ComponentManagerTests(unittest.TestCase):
 
 
 
-import sys
-import unittest
-from pathlib import Path
-
-
-from gtmo import data as models
-from gtmo import engine as GTMO
-from gtmo.store import StateStore as PackageStateStore
-
-
 class DomainModelExtractionTests(unittest.TestCase):
     def test_legacy_cli_imports_the_canonical_package_models(self):
         self.assertIs(GTMO.Config, models.Config)
@@ -281,23 +272,6 @@ class DomainModelExtractionTests(unittest.TestCase):
         self.assertEqual(config.state_db.name, "state.db")
         self.assertEqual(config.manifest_json.name, "manifest_export.json")
 
-
-
-import hashlib
-import io
-import sys
-import tempfile
-import unittest
-import zipfile
-from pathlib import Path
-from unittest.mock import patch
-from urllib.request import Request
-
-
-from gtmo.tools import (
-    ComponentInstallError, _ApprovedRedirectHandler, PlatformTarget,
-    OfficialComponentProvider, _find_exiftool_sha256, _select_sdk_platform_tools,
-)
 
 
 class PublisherMetadataTests(unittest.TestCase):
@@ -441,18 +415,6 @@ class OfficialComponentInstallTests(unittest.TestCase):
 
 
 
-import hashlib
-import sys
-import tempfile
-import unittest
-from datetime import datetime
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
-
-from gtmo import engine as GTMO
-
-
 class MetadataCacheTests(unittest.TestCase):
     def test_cache_round_trip_preserves_stable_media_keys(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -565,14 +527,6 @@ class ProgressCancellationTests(unittest.TestCase):
             progress.done()
             GTMO.reset_cancel_request()
 
-
-
-import tempfile
-import unittest
-from datetime import datetime
-from pathlib import Path
-
-from gtmo import engine as gtmo
 
 
 class ExistingMediaFolderTests(unittest.TestCase):
