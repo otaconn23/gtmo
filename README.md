@@ -4,7 +4,7 @@
 
 GTMO organizes, repairs and transfers photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing media folder.
 
-> **Development status:** v5.7.0-beta.3 adds the existing-folder workflow, a compact desktop interface and a single-file Windows executable. Test with copies and small batches before using it on a full collection.
+> **Development status:** v5.7.0-beta.4 adds the existing-folder workflow, a compact desktop interface and a single-file Windows executable. Test with copies and small batches before using it on a full collection.
 
 ## Choose a source
 
@@ -47,9 +47,9 @@ Both workflows share the same date-resolution and metadata-writing engine wherev
 
 ## Windows desktop app
 
-The release is a single GTMO.exe. It bundles the Python and Qt runtime plus verified Windows ExifTool and Android Debug Bridge components. There is no ZIP to extract or adjacent dependency folder to manage.
+The release is a single GTMO.exe containing the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
 
-PyInstaller extracts bundled resources to a private temporary location automatically when the executable starts.
+PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts.
 
 For development:
 

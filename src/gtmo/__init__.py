@@ -1,3 +1,3 @@
 """GTMO media organization and date-repair application."""
 
-__version__ = "5.7.0-beta.3"
+__version__ = "5.7.0-beta.4"
