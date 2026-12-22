@@ -65,7 +65,7 @@ Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a sup
 
 ## Project structure
 
-Application modules live in gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+Application modules live in gtmo/. The shared processing engine is in engine.py; CLI prompts and terminal workflows are in cli.py; the compact desktop interface is in app.py. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
 The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
