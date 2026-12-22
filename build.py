@@ -26,7 +26,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="gtmo-build-") as temp:
         launcher = Path(temp) / "gtmo_launcher.py"
         launcher.write_text(
-            "from gtmo.app import main\\n\\nif __name__ == '__main__':\\n    raise SystemExit(main())\\n",
+            "from gtmo.app import main\n\nif __name__ == '__main__':\n    raise SystemExit(main())\n",
             encoding="utf-8",
         )
         command = [
