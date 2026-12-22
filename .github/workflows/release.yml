@@ -6,9 +6,8 @@ concurrency:
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "rel573.md"
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -25,11 +24,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip -r deps.txt
+        run: python -m pip install --upgrade ".[build]"
       - name: Compile source
-        run: python -m compileall -q .
-      - name: Run regression and desktop smoke tests
-        run: python -m unittest discover -s . -p "test*.py" -v
+        run: python -m compileall -q src tests build.py
+      - name: Run regression and desktop tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Build standalone executable
         run: python build.py
       - name: Verify single-file output
@@ -45,7 +44,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: Publish Windows beta release
+    name: Publish tagged GTMO release
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:
@@ -58,14 +57,14 @@ jobs:
           path: release-assets
       - name: Verify release asset
         run: test -s release-assets/GTMO.exe
-      - name: Publish GTMO 5.7.0 Beta 3
+      - name: Publish tagged GTMO release
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: v5.7.0-beta.3
+          tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          name: GTMO 5.7.0 Beta 3
-          body_path: rel573.md
+          name: GTMO ${{ github.ref_name }}
+          body_path: docs/releases/${{ github.ref_name }}.md
           prerelease: true
           draft: false
           make_latest: false

@@ -2,37 +2,35 @@
 
 **Media Organizer & Date Repair**
 
-GTMO helps organize, repair and transfer photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing folder of media.
+GTMO organizes, repairs and transfers photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing media folder.
 
-> **Development status:** v5.7.0-beta.3 introduces a general existing-folder workflow, a simpler root-level source layout and a single-file Windows executable. Test with copies and small batches before using it on a full collection.
+> **Development status:** v5.7.0-beta.4 reorganizes the application package and reduces the Windows executable footprint while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
 
-## Choose what you are working with
-
-The desktop app begins with two source choices:
+## Choose a source
 
 - **Google Takeout export** — inventory ZIP archives, rebuild album folders, reconcile Google Photos metadata and preserve every discovered media file.
-- **Existing photo/video folder** — select any folder and scan its supported media. A Takeout export or `metadata.csv` is not required.
+- **Existing photo/video folder** — scan and date-repair an ordinary folder without requiring Takeout archives or metadata.csv.
 
 Both workflows share the same date-resolution and metadata-writing engine wherever their operations overlap.
 
 ## Workflows
 
-### Google Takeout export
+### Google Takeout
 - Inventory single and multipart Takeout ZIP exports.
 - Resume interrupted extraction using validated manifests and SQLite recovery state.
-- Match `metadata.csv` records without dropping media that has no CSV match.
+- Match metadata.csv records without dropping unmatched media.
 - Derive album folders from Takeout paths and handle filename collisions safely.
 - Resolve capture dates from CSV metadata, filenames, JSON sidecars and embedded tags.
 - Archive JSON sidecars separately and produce accounting/audit reports.
 
-### Existing photo/video folder
-- Scan supported photo and video formats recursively in the selected folder.
-- Use a matching `metadata.csv` when one is available, but never require it.
-- Resolve dates from reference CSV data, filenames, associated JSON sidecars and embedded media tags.
+### Existing media folders
+- Recursively scan supported photo and video formats.
+- Use a matching metadata.csv when available, but never require it.
+- Resolve dates from reference CSV data, filenames, JSON sidecars and embedded tags.
 - Preview date changes before writing metadata or synchronizing filesystem timestamps.
 - Do not extract archives, flatten folders or reorganize the collection.
 
-### Transfer to Android
+### Android transfer
 - Preview eligible media, destinations and conflicts.
 - Use batched ADB preflight, transfer, remote verification and media-scanner requests.
 - Retain local files unless remote verification succeeds.
@@ -40,72 +38,47 @@ Both workflows share the same date-resolution and metadata-writing engine wherev
 
 ## Safety and accounting
 
-- **Every discovered media file matters.** Unmatched or surplus Takeout media remains inventoried and eligible for date processing and transfer; it is not treated as disposable orphan data.
+- Every discovered media file remains accounted for, including unmatched and surplus Takeout media.
 - SQLite is the authoritative processing and recovery store.
-- Preview is performed before live changes.
+- Preview precedes live changes.
 - JSON archival is independent of date correction.
 - Android transfer does not run unrelated date-repair work.
-- A local transfer source is deleted only after successful remote verification.
-- Reports retain the counts and outcomes needed to investigate discrepancies.
+- A local source is deleted only after successful remote verification.
 
 ## Windows desktop app
 
-The release download is a single `GTMO.exe`. It contains the Python and Qt runtime plus the verified Windows ExifTool and Android Debug Bridge components needed by the workflows. There is no ZIP to extract and no adjacent dependency folder to keep beside the executable.
+The release is a single GTMO.exe containing the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
 
-PyInstaller unpacks its internal runtime resources to a private temporary location when the EXE starts. This is automatic and does not create an install folder you need to manage. Startup can be slightly slower than a folder-based application.
+PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts.
 
 For development:
 
-```bash
-python -m pip install -r deps.txt
-python app.py
-```
+    python -m pip install -e .
+    python -m gtmo.app
 
-Build the self-contained Windows executable on Windows:
+Run the command-line interface with python -m gtmo. Build the Windows executable on Windows with:
 
-```bash
-python build.py
-```
+    python -m pip install -e ".[build]"
+    python build.py
 
-The build retrieves the required tools from their official publishers, verifies the published checksums and embeds the selected files into the EXE. Keep the included third-party notices with any redistribution.
+The current downloadable beta is Windows x64. macOS and Linux executables are not included yet.
 
-The current downloadable beta is Windows x64. macOS and Linux executables are not included yet. The original command-line entry point remains available as `python gtmo.py`.
+## Project structure
 
-## Desktop interface
+Application modules live in src/gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
-The delivered desktop application uses PySide6 / Qt Widgets and remains intentionally compact:
+The runtime version has one source: gtmo.__version__ in src/gtmo/__init__.py.
 
-- One small, native-looking utility window.
-- Two radio-button choices for the source type.
-- A folder picker and separate Android transfer action.
-- Workflow-specific setup, preview, progress and completion views.
-- No tabs, permanent sidebar or always-visible log panels.
-- The GUI and CLI use the same processing engine.
+## Development checks
 
-## Project layout and versioning
+    python -m unittest discover -s tests -p "test_*.py" -v
+    python -m compileall -q src tests build.py
 
-All seven production scripts live directly in the repository root: `gtmo.py`, `app.py`, `data.py`, `store.py`, `tools.py`, `events.py` and `ver.py`. Tests and project notes are also root-level. GitHub Actions workflows remain under the required `.github/workflows` path.
+GitHub Actions runs regression and desktop tests across Windows, macOS and Ubuntu with Python 3.10–3.13. The standalone one-file executable is built on Windows x64.
 
-Runtime version information has one source: `ver.py`. The CLI, desktop application and processing engine read the same value. Every published build receives a matching immutable Git tag and version-history entry; existing release tags are never rewritten.
+## Documentation
 
-## Development
-
-Run the regression suite:
-
-```bash
-python -m unittest discover -s . -p "test*.py" -v
-```
-
-Compile the application:
-
-```bash
-python -m compileall -q .
-```
-
-GitHub Actions runs the regression suite across Windows, macOS and Ubuntu with Python 3.10–3.13. Qt window-construction tests run on all three platforms. The packaged one-file executable is built and tested on Windows x64.
-
-Project notes:
-- [Project layout and versioning](arch.md)
-- [Desktop interface design](gui.md)
-- [Version history](history.md)
-- [Third-party software notices](notice.md)
+- Architecture: docs/architecture.md
+- Desktop interface: docs/gui.md
+- Version history: docs/CHANGELOG.md
+- Third-party notices: NOTICE.md

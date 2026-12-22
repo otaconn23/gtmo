@@ -1,25 +1,17 @@
-"""Build the single-file Windows desktop release with verified official tools."""
+"""Build the compact single-file Windows desktop release."""
 
 from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from tools import OfficialComponentProvider
-
 
 ROOT = Path(__file__).resolve().parent
-
-
-def _add(command: list[str], option: str, source: Path, destination: str) -> None:
-    if not source.exists():
-        raise RuntimeError(f"Required bundled component is missing: {source}")
-    command.extend((option, f"{source};{destination}"))
+SRC = ROOT / "src"
 
 
 def main() -> int:
@@ -32,39 +24,22 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="gtmo-build-") as temp:
-        provider = OfficialComponentProvider(root=Path(temp) / "components", allow_system=False)
-        print("Downloading and verifying the official ExifTool package…", flush=True)
-        exiftool = provider.ensure_exiftool()
-        exif_files = exiftool.parent / "exiftool_files"
-
-        print("Downloading and verifying Android Platform-Tools…", flush=True)
-        adb = provider.ensure_adb(license_accepted=True)
-        adb_api = adb.parent / "AdbWinApi.dll"
-        adb_usb = adb.parent / "AdbWinUsbApi.dll"
-        adb_notice = adb.parent / "NOTICE.txt"
-
-        for required in (exif_files, adb, adb_api, adb_usb, adb_notice):
-            if not required.exists():
-                raise RuntimeError(f"Required bundled component is missing: {required}")
-
+        launcher = Path(temp) / "gtmo_launcher.py"
+        launcher.write_text(
+            "from gtmo.app import main\n\nif __name__ == '__main__':\n    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
         command = [
             sys.executable, "-m", "PyInstaller",
             "--clean", "--noconfirm", "--onefile", "--windowed",
             "--name", "GTMO",
-            "--paths", str(ROOT),
+            "--paths", str(SRC),
             "--distpath", str(dist),
             "--workpath", str(work),
             "--specpath", str(work),
+            "--add-data", f"{ROOT / 'NOTICE.md'};licenses",
+            str(launcher),
         ]
-        _add(command, "--add-binary", exiftool, "tools")
-        _add(command, "--add-data", exif_files, "tools/exiftool_files")
-        _add(command, "--add-binary", adb, "tools/platform-tools")
-        _add(command, "--add-binary", adb_api, "tools/platform-tools")
-        _add(command, "--add-binary", adb_usb, "tools/platform-tools")
-        _add(command, "--add-data", adb_notice, "licenses")
-        _add(command, "--add-data", ROOT / "notice.md", "licenses")
-        command.append(str(ROOT / "app.py"))
-
         print("Building the single-file GTMO.exe…", flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
 
@@ -76,10 +51,9 @@ def main() -> int:
     with executable.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(chunk)
-    digest = hasher.hexdigest()
     print(f"Built: {executable}")
     print(f"Size: {executable.stat().st_size:,} bytes")
-    print(f"SHA-256: {digest}")
+    print(f"SHA-256: {hasher.hexdigest()}")
     return 0
 
 

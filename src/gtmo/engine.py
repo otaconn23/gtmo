@@ -61,19 +61,19 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional, Protocol
 
-from events import WorkflowCancelled
+from .events import WorkflowCancelled
 
-APP_ROOT = Path(__file__).resolve().parent
+APP_ROOT = Path(__file__).resolve().parents[2]
 
-from store import StateStore
-from data import extract_filename_date, parse_taken_dt
-from data import (
+from .store import StateStore
+from .data import extract_filename_date, parse_taken_dt
+from .data import (
     _album_key, _filename_aliases, _item_csv_identity,
     lookup_csv_date, lookup_csv_match, metadata_unique_count,
 )
-from data import _candidate_sidecar_names
+from .data import _candidate_sidecar_names
 
-from data import (
+from .data import (
     Config, DateSource, DuplicateMode, ListRow, ManifestEntry, ManifestSummary,
     MediaItem, MediaType, MetadataAccount, MetadataRecord, RunPlan, RunStats,
     PHOTO_EXTS, VIDEO_EXTS, MEDIA_EXTS, MNF_CSV, MNF_JSON, MNF_TXT, STATE_DB_NAME,
@@ -106,7 +106,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
 
-from ver import __version__
+from . import __version__
 
 APP, VER = "GTMO — Google Takeout Media Organizer", __version__
 WORKLIST_LOGIC_VERSION = 2

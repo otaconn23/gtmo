@@ -16,11 +16,11 @@ from PySide6.QtWidgets import (
     QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
-import gtmo as _engine
-from events import WorkflowCancelled
-from ver import __version__
+from . import engine as _engine
+from .events import WorkflowCancelled
+from . import __version__
 
-from tools import (
+from .tools import (
     ANDROID_LICENSE_NAME, ANDROID_LICENSE_URL, OfficialComponentProvider,
     application_data_dir,
 )
