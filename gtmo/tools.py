@@ -107,6 +107,32 @@ def executable_name(name: str, target: Optional[PlatformTarget] = None) -> str:
     return name
 
 
+def resolve_tool_path(candidates: list[str], env_var: str, default: Optional[Path]) -> Optional[Path]:
+    """Find a tool from an environment override, PATH or a conventional location."""
+    if env_value := os.environ.get(env_var):
+        path = Path(env_value).expanduser()
+        if path.is_file():
+            return path.resolve()
+        if path.is_dir():
+            for candidate in candidates:
+                executable = path / candidate
+                if executable.is_file():
+                    return executable.resolve()
+    for candidate in candidates:
+        if found := shutil.which(candidate):
+            return Path(found).resolve()
+    if default:
+        path = default.expanduser()
+        if path.is_file():
+            return path.resolve()
+        if path.is_dir():
+            for candidate in candidates:
+                executable = path / candidate
+                if executable.is_file():
+                    return executable.resolve()
+    return None
+
+
 
 
 
