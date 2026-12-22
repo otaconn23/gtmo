@@ -32,11 +32,11 @@ Modules are grouped by responsibility. Avoid creating extra modules for isolated
 
 The runtime version is defined once as gtmo.__version__ in gtmo/__init__.py. Build metadata reads that value. Each published release has its own immutable Git tag and matching file in docs/releases/.
 
-## Windows executable
+## Native desktop builds
 
-build.py builds a one-file Windows executable with PyInstaller. Python and Qt are embedded. ExifTool and Android Debug Bridge are managed separately: GTMO downloads them from their official publishers, verifies them and caches them in the user's application-data directory on first use. This avoids shipping two large external tool distributions inside every application update while keeping installation automatic. PyInstaller extracts those resources automatically into a private temporary runtime directory at launch.
+build.py builds a native one-file desktop executable with PyInstaller on Windows or Linux. Python and Qt are embedded. ExifTool and Android Debug Bridge are managed separately: GTMO downloads them from their official publishers, verifies them and caches them in the user's application-data directory on first use. This avoids shipping two large external tool distributions inside every application update while keeping installation automatic. PyInstaller extracts those resources automatically into a private temporary runtime directory at launch.
 
-The build uses the Qt Essentials distribution rather than the full PySide6 Addons distribution because the current interface uses QtCore, QtGui and QtWidgets. ExifTool and ADB are not embedded; the desktop app manages their verified downloads and cache. These packaging choices remain covered by cross-platform desktop smoke tests.
+The build uses the Qt Essentials distribution rather than the full PySide6 Addons distribution because the current interface uses QtCore, QtGui and QtWidgets. ExifTool and ADB are not embedded; the desktop app manages their verified downloads and cache. These packaging choices remain covered by Windows and Linux desktop smoke tests. macOS is not a supported target.
 
 ## Safety and performance invariants
 
