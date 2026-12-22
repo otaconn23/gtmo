@@ -672,12 +672,6 @@ def _find_exiftool_sha256(checksum_text: str, filename: str) -> str:
     raise ComponentInstallError(f"The official ExifTool checksum file did not contain SHA-256 for {filename}")
 
 
-def _version_parts(version: str) -> tuple[int, ...]:
-    if not re.fullmatch(r"\d+(?:\.\d+){1,2}", version):
-        raise ComponentInstallError(f"Invalid upstream version string: {version!r}")
-    return tuple(int(part) for part in version.split("."))
-
-
 def _child(element, name: str):
     for child in list(element):
         if child.tag.rsplit("}", 1)[-1] == name:
