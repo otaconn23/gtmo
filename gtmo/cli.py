@@ -1,0 +1,657 @@
+"""Interactive command-line interface for GTMO.
+
+The CLI is an adapter over the shared processing engine. It owns prompts and
+terminal interaction; media discovery, repair, recovery and transfer stay in
+the engine.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+
+from .engine import (
+    APP, APP_ROOT, B, C, D, G, INDENT, R, RD, SUB, VER, W, Y,
+    AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RunStats,
+    SevenZipImpl, adb_devices, build_manifest,
+    deduplicate_identical_metadata_inventories, find_adb, get_state_store,
+    index_metadata_records, load_metadata_records, msg,
+    normalize_android_destination, pbul, print_repair_summary, print_summary,
+    reconcile_albums, run_android_live, run_android_preview, run_repair_with_ui,
+    run_with_ui, say, show_recovery_assessment, verify_adb_device,
+    write_android_reports, write_manifest_files,
+)
+
+
+def discover_flattened_album_folders(target_root: Path) -> list[tuple[Path, int]]:
+    """Find direct child folders that contain flattened media files.
+
+    GTMO places flattened media directly inside target_root/<album name>.
+    Takeout archives/extraction roots and GTMO support folders are deliberately
+    excluded so they cannot be mistaken for album choices.
+    """
+    ignored = {"json", "duplicates", "google photos", "bin"}
+    found: list[tuple[Path, int]] = []
+    if not target_root.is_dir():
+        return found
+    try:
+        children = sorted(target_root.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return found
+    for folder in children:
+        if not folder.is_dir():
+            continue
+        name = folder.name.casefold()
+        if (name in ignored or name.startswith("_stage_") or name.startswith("takeout")
+                or name.startswith(".")):
+            continue
+        try:
+            count = sum(
+                1 for file in folder.iterdir()
+                if file.is_file() and file.suffix.casefold() in MEDIA_EXTS
+            )
+        except OSError:
+            continue
+        if count:
+            found.append((folder.resolve(), count))
+    return found
+
+def prompt_android_album_folders(target_root: Path, albums: list[tuple[Path, int]]) -> list[Path]:
+    """Automatically choose the sole flattened album or prompt for one/all."""
+    if len(albums) == 1:
+        folder, count = albums[0]
+        msg(f"One flattened album found; selected automatically: {folder.name} ({count:,} files)", "success")
+        return [folder]
+
+    total = sum(count for _, count in albums)
+    say(f"\n  {C}{B}FLATTENED ALBUM FOLDERS{R}")
+    for index, (folder, count) in enumerate(albums, 1):
+        say(f"    [{index}] {folder.name}  {D}({count:,} media files){R}")
+    say(f"    [A] All albums  {D}({total:,} media files){R}")
+    say("    [0] Cancel")
+    while True:
+        try:
+            choice = input(f"  {C}?{R} Select album: ").strip().casefold()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if choice in ("0", "q", "quit", "cancel"):
+            return []
+        if choice in ("a", "all"):
+            return [folder for folder, _ in albums]
+        if choice.isdigit() and 1 <= int(choice) <= len(albums):
+            return [albums[int(choice) - 1][0]]
+        msg(f"Enter a number from 1 to {len(albums)}, A for all albums, or 0 to cancel.", "warning")
+
+def prompt_android_source(default_source: Path) -> Path:
+    """Choose an existing local folder to scan for Android transfer."""
+    shown = str(default_source).replace(str(Path.home()), "$HOME")
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Android source folder [{D}Enter = {shown}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default_source.resolve()
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = default_source / path
+        path = path.resolve()
+        if path.is_dir():
+            return path
+        msg(f"Source folder not found or not a directory: {path}", "warning")
+
+def prompt_android_destination(default: str = "/sdcard/DCIM") -> str:
+    """Choose and validate the Android-side destination directory."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Android destination [{D}{default}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        try:
+            return normalize_android_destination(raw or default)
+        except ValueError as exc:
+            msg(str(exc), "warning")
+
+def prompt_android_cutoff() -> Optional[date]:
+    """Optional inclusive-format date input; blank deliberately means no filter."""
+    while True:
+        try:
+            raw = input(
+                f"  {C}?{R} Transfer files dated before (YYYY-MM-DD) "
+                f"[{D}Enter = no date limit{R}]: "
+            ).strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return None
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m-%d").date()
+            if parsed.isoformat() != raw:
+                raise ValueError
+            return parsed
+        except ValueError:
+            msg("Enter a valid date in YYYY-MM-DD format, or press ENTER for no date limit.", "warning")
+
+def prompt_positive_int(label: str, default: int) -> int:
+    """Read a positive integer, accepting the displayed default on Enter."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        msg("Enter a positive whole number.", "warning")
+
+def prompt_int_range(label: str, default: int, minimum: int, maximum: int) -> int:
+    """Read an integer within an inclusive range; Enter accepts the default."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}; {minimum}-{maximum}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and minimum <= int(raw) <= maximum:
+            return int(raw)
+        msg(f"Enter a whole number from {minimum} to {maximum}.", "warning")
+
+def prompt_nonnegative_int(label: str, default: int) -> int:
+    """Read a non-negative whole number; zero disables the wait."""
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default} seconds; 0 = no wait]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit():
+            return int(raw)
+        msg("Enter zero or a positive whole number of seconds.", "warning")
+
+def choose_adb_device(adb_path: Path) -> str:
+    """Select one authorized device; never guess between multiple devices."""
+    ready, unavailable = adb_devices(adb_path)
+    if not ready:
+        if unavailable:
+            say(f"\n  {Y}ADB devices found but not ready:{R}")
+            for serial, state in unavailable:
+                say(f"    {serial}: {state}")
+        raise RuntimeError(
+            "No authorized Android device is connected. Connect the phone, enable USB debugging, "
+            "accept its authorization prompt, and try again."
+        )
+    if len(ready) == 1:
+        serial, details = ready[0]
+        msg(f"Selected Android device: {serial} {details}".strip(), "success")
+        return serial
+    say(f"\n  {C}{B}Authorized Android devices{R}")
+    for index, (serial, details) in enumerate(ready, 1):
+        say(f"    [{index}] {serial} {details}".rstrip())
+    choice = prompt_int("device number", 1, "/".join(str(i) for i in range(1, len(ready) + 1)))
+    serial = ready[choice - 1][0]
+    msg(f"Selected Android device: {serial}", "success")
+    return serial
+
+def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> None:
+    """Print a compact selection or transfer summary to the terminal."""
+    eligible = [record for record in plan.records if record.selection_status == "eligible"]
+    selected_sources = ", ".join(path.name for path in plan.repair_plan.media_roots) or str(plan.repair_plan.json_index.target_dir)
+    pbul([
+        ("Source root", str(plan.repair_plan.json_index.target_dir)),
+        ("Selected album folder(s)", selected_sources),
+        ("Android device", plan.device_serial),
+        ("Android destination", plan.destination),
+        ("Date cutoff", plan.cutoff_date.isoformat() if plan.cutoff_date else "No limit"),
+        ("Media files scanned", f"{len(plan.records):,}"),
+        ("Eligible for transfer", f"{len(eligible):,}"),
+        ("Excluded by cutoff", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_after_cutoff'):,}"),
+        ("Unknown date excluded", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_unknown_date'):,}"),
+        ("Batch size", f"{plan.initial_batch_size:,}"),
+        ("Automatic transfer loop", "Yes" if plan.transfer_loop_enabled else "No — manual continuation"),
+        ("Wait between batches", f"{plan.inter_batch_wait_seconds:,} seconds" if plan.transfer_loop_enabled else "Not applicable"),
+        ("Audit and summary", str(plan.repair_plan.json_index.target_dir)),
+    ])
+    if mode == "LIVE":
+        pbul([
+            ("Pushed", f"{sum(1 for r in eligible if r.transfer_status == 'pushed'):,}"),
+            ("Already present", f"{sum(1 for r in eligible if r.transfer_status == 'already_present'):,}"),
+            ("Verified and deleted locally", f"{sum(1 for r in eligible if r.source_delete_status == 'deleted_after_verification'):,}"),
+            ("Retained locally", f"{sum(1 for r in eligible if r.source_delete_status != 'deleted_after_verification'):,}"),
+        ])
+
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════
+
+def resolve_tool_path(
+    candidates: list[str], env_var: str, default: Optional[Path]
+) -> Optional[Path]:
+    if env_val := os.environ.get(env_var):
+        p = Path(env_val).expanduser()
+        if p.is_file():
+            return p
+        if p.is_dir():
+            for c in candidates:
+                fp = p / c
+                if fp.is_file():
+                    return fp
+    for c in candidates:
+        if found := shutil.which(c):
+            return Path(found)
+    if default:
+        d = default.expanduser()
+        if d.is_file():
+            return d
+        if d.is_dir():
+            for c in candidates:
+                fp = d / c
+                if fp.is_file():
+                    return fp
+    return None
+
+def find_exiftool() -> Optional[Path]:
+    return resolve_tool_path(
+        ["exiftool.exe", "exiftool"], "EXIFTOOL_PATH",
+        Path.home() / "Downloads" / "exiftool"
+    )
+
+def find_7zip() -> Optional[Path]:
+    return resolve_tool_path(
+        ["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH",
+        Path(r"C:\Program Files\7-Zip") if os.name == "nt" else Path("/usr/bin/7z"),
+        
+    )
+
+def prompt_target(default_target: Path) -> Path:
+    """Use the script folder by default; allow an existing folder to be selected."""
+    shown_def = str(default_target).replace(str(Path.home()), "$HOME")
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Target folder [{D}Enter = script folder: {shown_def}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default_target.resolve()
+        chosen = Path(raw).expanduser()
+        if not chosen.is_absolute():
+            chosen = default_target / chosen
+        chosen = chosen.resolve()
+        if chosen.is_dir():
+            return chosen
+        msg(f"Folder not found or not a directory: {chosen}", "warning")
+
+def prompt_path(label: str, default_path: Optional[Path], tool_type: Optional[str] = None) -> Optional[Path]:
+    """Prompt for an optional tool path; Enter accepts the detected default."""
+    shown_def = str(default_path).replace(str(Path.home()), "$HOME") if default_path else "not found (optional)"
+    try:
+        raw = input(f"  {C}?{R} {label} [{D}{shown_def}{R}]: ").strip()
+    except KeyboardInterrupt:
+        say("\nCancelled.")
+        sys.exit(0)
+    chosen = Path(raw).expanduser().resolve() if raw else default_path
+    if tool_type == "adb":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("adb.exe", "adb"):
+                if (chosen / fn).is_file():
+                    return (chosen / fn).resolve()
+        found = find_adb()
+        if found:
+            return found
+        msg("ADB was not found. Install Android SDK Platform-Tools or provide the adb executable path.", "error")
+        return None
+    if tool_type == "exiftool":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("exiftool.exe", "exiftool"):
+                if (chosen / fn).is_file():
+                    return chosen / fn
+        found = resolve_tool_path(["exiftool.exe", "exiftool"], "EXIFTOOL_PATH", None)
+        if found:
+            return found
+        msg("ExifTool not found; embedded EXIF reading/writing will be unavailable.", "warning")
+        return None
+    if tool_type == "7z":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("7z.exe", "7za.exe", "7z"):
+                if (chosen / fn).is_file():
+                    return chosen / fn
+        found = resolve_tool_path(["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH", None)
+        if found:
+            return found
+        msg("7-Zip not found; using the built-in Python ZIP reader.", "warning")
+        return None
+    return chosen
+
+def prompt_int(label: str, default: int, choices: str) -> int:
+    """Read a validated menu choice; Enter accepts the displayed default."""
+    allowed = {int(x.strip()) for x in choices.split("/") if x.strip().isdigit()}
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{default}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw.isdigit() and (not allowed or int(raw) in allowed):
+            return int(raw)
+        msg(f"Choose one of: {choices}", "warning")
+
+def prompt_bool(label: str, default: bool = True) -> bool:
+    """Read a yes/no answer, showing the default and validating input."""
+    hint = "Y/n" if default else "y/N"
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{Y}{hint}{R}]: ").strip().lower()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        msg("Please answer Y or N.", "warning")
+
+def enable_vt():
+    """Enable ANSI colors and cursor/line escape sequences on Windows consoles."""
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            for std_id in (-11, -12):
+                h = k32.GetStdHandle(std_id)
+                mode = ctypes.c_uint32()
+                if k32.GetConsoleMode(h, ctypes.byref(mode)):
+                    k32.SetConsoleMode(h, mode.value | 0x0004)
+        except Exception:
+            pass
+
+def main() -> None:
+    """Interactive GTMO workflows, including verified ADB-only Android transfer."""
+    enable_vt()
+    say(f"\n  {C}{B}{APP} {VER}{R}")
+    say(f"  {D}{SUB}{R}\n")
+
+    target_dir = prompt_target(APP_ROOT)
+    get_state_store(target_dir)
+    show_recovery_assessment(target_dir)
+
+    say(f"\n  {C}{B}Choose a workflow{R}")
+    say("    [1] Process all media — preview, then confirm LIVE (default)")
+    say("    [2] Process one album — preview, then confirm LIVE")
+    say(f"    [3] {G}Repair dates on remaining files — no re-extraction or flattening{R}")
+    say(f"    [4] {C}Transfer media to Android — ADB only{R}")
+    say("    [5] Tools & reports")
+    mode = prompt_int("choice", 1, "1/2/3/4/5")
+
+    if mode == 4:
+        say(f"\n  {C}{B}Android transfer (ADB){R}")
+        album_folders = discover_flattened_album_folders(target_dir)
+        if album_folders:
+            source_roots = prompt_android_album_folders(target_dir, album_folders)
+            if not source_roots:
+                msg("Android transfer cancelled. No files were selected.", "success")
+                return
+            all_albums = len(source_roots) > 1 and len(source_roots) == len(album_folders)
+            source_dir = target_dir
+            metadata_root = target_dir
+        else:
+            msg("No flattened album folders were detected; using the folder selector instead.", "warning")
+            source_dir = prompt_android_source(target_dir)
+            source_roots = [source_dir]
+            metadata_root = target_dir
+            all_albums = True
+        adb_path = prompt_path("ADB executable (required)", find_adb(), tool_type="adb")
+        if not adb_path:
+            msg("Android transfer cancelled: ADB is required for this workflow.", "error")
+            return
+        try:
+            device_serial = choose_adb_device(adb_path)
+            verify_adb_device(adb_path, device_serial)
+        except Exception as exc:
+            msg(f"Android preflight failed: {exc}", "error")
+            return
+
+        destination = prompt_android_destination("/sdcard/DCIM")
+        cutoff = prompt_android_cutoff()
+        transfer_loop = prompt_bool("Use an automatic transfer loop?", default=False)
+        if transfer_loop:
+            batch_size = prompt_int_range("Files per transfer batch (maximum 500)", 100, 1, 500)
+            inter_batch_wait = prompt_nonnegative_int("Wait between batches", 60)
+        else:
+            # Preserve the previous manual batch workflow when automatic looping is declined.
+            batch_size = prompt_positive_int("Files per batch", 100)
+            inter_batch_wait = 0
+        exiftool_path = None
+        if cutoff:
+            exiftool_path = prompt_path(
+                "ExifTool (optional; fallback for files with no other capture date)",
+                find_exiftool(), tool_type="exiftool",
+            )
+        else:
+            msg("No cutoff; skipping date scan.", "info")
+        cfg = Config(target_dir=source_dir, exiftool_path=exiftool_path)
+        try:
+            plan = run_android_preview(
+                cfg, adb_path, device_serial, destination, cutoff, batch_size,
+                metadata_root=metadata_root, source_roots=source_roots, all_albums=all_albums,
+                transfer_loop=transfer_loop, inter_batch_wait_seconds=inter_batch_wait,
+            )
+        except Exception as exc:
+            msg(f"Android transfer preview stopped: {exc}", "error")
+            return
+
+        say(f"\n  {C}{B}ANDROID TRANSFER PREVIEW{R}")
+        print_android_summary(plan, "PREVIEW")
+        if not any(record.selection_status == "eligible" for record in plan.records):
+            msg("No files meet the selected transfer criteria. Nothing was transferred.", "warning")
+            return
+        if not prompt_bool(
+            "Proceed with LIVE ADB transfer? Local files are deleted only after remote SHA-256 and timestamp verification",
+            default=False,
+        ):
+            msg("Android transfer not approved. No media files were transferred or deleted.", "success")
+            return
+        try:
+            run_android_live(plan)
+        except Exception as exc:
+            plan.stopped_reason = f"stopped safely: {exc}"
+            write_android_reports(plan, "STOPPED")
+            msg(f"Android transfer stopped safely: {exc}", "error")
+            return
+        say(f"\n  {C}{B}ANDROID TRANSFER RESULTS{R}")
+        print_android_summary(plan, "LIVE")
+        if plan.stopped_reason.startswith("stopped after failure"):
+            msg(plan.stopped_reason, "error")
+        elif plan.stopped_reason.startswith("paused by user"):
+            msg(plan.stopped_reason, "warning")
+        else:
+            msg(plan.stopped_reason or "Android transfer finished.", "success")
+        return
+
+    if mode == 5:
+        say(f"\n  {C}{B}Tools & reports{R}")
+        say("    [1] Verify metadata.csv")
+        say("    [2] Generate full manifest (optional export)")
+        say("    [3] Reconcile albums (CSV vs manifest)")
+        tool_mode = prompt_int("choice", 1, "1/2/3")
+        if tool_mode == 1:
+            msg("Check metadata.csv", "stage")
+            cfg = Config(target_dir=target_dir)
+            records, files = load_metadata_records(cfg)
+            archive_records, archive_count = ([], 0)
+            records.extend(archive_records)
+            csv_map, total = index_metadata_records(records)
+            msg(f"Found {len(files) + archive_count:,} metadata.csv file(s), {len(records):,} media rows, {total:,} dated rows", "success")
+            for name, values in list(csv_map.items())[:10]:
+                dt, size, album = values[0]
+                say(f"    {D}{name} -> {dt} ({size or 0:,} bytes, album={album or 'None'}){R}")
+            return
+        sevenzip_path = prompt_path("7-Zip (optional)", find_7zip(), tool_type="7z")
+        sevenzip = SevenZipImpl(sevenzip_path) if sevenzip_path else None
+        if tool_mode == 2:
+            cfg = Config(target_dir=target_dir)
+            records, _ = load_metadata_records(cfg)
+            # metadata.csv is always downloaded separately; ZIPs are not searched for it.
+            records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+            if duplicate_csv_copies:
+                msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
+            msg("Scan archives", "stage")
+            summary, entries = build_manifest(cfg, sevenzip)
+            write_manifest_files(cfg, summary, entries)
+            msg(f"Optional manifest export written to {cfg.target_dir}", "success")
+            return
+        if tool_mode == 3:
+            album = input(f"  {C}?{R} Reconcile specific album [Enter for all]: ").strip() or None
+            reconcile_albums(Config(target_dir=target_dir), sevenzip, album_filter=album)
+            return
+        msg("Unknown utility choice; cancelled.", "warning")
+        return
+
+    if mode == 3:
+        exiftool_path = prompt_path("ExifTool (required for embedded date repair)", find_exiftool(), tool_type="exiftool")
+        if not exiftool_path:
+            msg("Date repair requires ExifTool to write and verify embedded metadata. Nothing was changed.", "error")
+            return
+        video_meta = prompt_bool("Embed video metadata (slower)?", default=True)
+        move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
+        cfg = Config(
+            target_dir=target_dir, exiftool_path=exiftool_path,
+            write_video_metadata=video_meta, move_json=move_json,
+        )
+        exiftool = ExifToolImpl(exiftool_path, chunk_size=cfg.chunk_size)
+        try:
+            plan = run_repair_with_ui(cfg, exiftool, is_dry=True)
+            print_repair_summary(cfg, plan, "DRY PREVIEW")
+        except Exception as exc:
+            msg(f"Date repair preview stopped: {exc}", "error")
+            return
+        if not prompt_bool("Proceed with LIVE date repair? Only existing media dates will be changed", default=False):
+            msg("Date repair not approved. Media files were not changed; preview audit was saved.", "success")
+            return
+        try:
+            run_repair_with_ui(cfg, exiftool, is_dry=False, plan=plan)
+        except Exception as exc:
+            msg(f"LIVE date repair stopped safely: {exc}", "error")
+            return
+        msg("Date repair finished.", "success")
+        return
+
+    if mode not in (1, 2):
+        msg("Unknown choice; cancelled.", "warning")
+        return
+
+    album_filter = None
+    if mode == 2:
+        album_filter = input(f"  {C}?{R} Album name to process: ").strip()
+        if not album_filter:
+            msg("No album specified; cancelled.", "warning")
+            return
+
+    exiftool_path = prompt_path("ExifTool (required to write and verify embedded dates)", find_exiftool(), tool_type="exiftool")
+    if not exiftool_path:
+        msg("Full processing requires ExifTool to normalize and verify embedded date fields. Nothing was changed.", "error")
+        return
+    sevenzip_path = prompt_path("7-Zip (optional; Python fallback available)", find_7zip(), tool_type="7z")
+    say(f"\n  {C}{B}Duplicate handling{R}")
+    say("    [1] Keep and rename collisions (default)")
+    say("    [2] Move duplicates into each album's Duplicates folder")
+    say(f"    [3] {RD}Delete duplicate files permanently{R}")
+    duplicate_mode = prompt_int("choice", 1, "1/2/3")
+    if duplicate_mode == DuplicateMode.DELETE and not prompt_bool("Permanently delete duplicate files?", default=False):
+        msg("Duplicate deletion was not approved; using keep-and-rename.", "warning")
+        duplicate_mode = DuplicateMode.RENAME
+
+    video_meta = prompt_bool("Embed video metadata (slower)?", default=True)
+    move_json = prompt_bool("Move successfully applied JSON sidecars into ./json?", default=True)
+    cfg = Config(
+        target_dir=target_dir, exiftool_path=exiftool_path, sevenzip_path=sevenzip_path,
+        duplicate_mode=duplicate_mode, write_video_metadata=video_meta,
+        album_filter=album_filter, move_json=move_json,
+    )
+
+    preview_stats = RunStats()
+    try:
+        plan = run_with_ui(cfg, preview_stats, is_dry=True)
+    except Exception as exc:
+        msg(f"Dry preview stopped: {exc}", "error")
+        return
+    print_summary(cfg, preview_stats, "DRY PREVIEW")
+
+    if not prompt_bool("Proceed with LIVE processing? This will extract/move media and apply dates", default=False):
+        msg("Live run not approved. Media files were not changed; preview summary was saved.", "success")
+        return
+
+    live_stats = RunStats()
+    try:
+        run_with_ui(cfg, live_stats, is_dry=False, plan=plan)
+    except Exception as exc:
+        msg(f"LIVE stopped safely: {exc}", "error")
+        return
+    print_summary(cfg, live_stats, "LIVE")
+    msg("Processing finished.", "success")
+
+def pause_before_exit() -> None:
+    """Keep the interactive console open until a key is pressed.
+
+    On Windows, msvcrt reads one key immediately (no Enter required). On
+    POSIX terminals, temporarily switch stdin to raw mode for the same
+    behaviour. Non-interactive runs are never blocked.
+    """
+    if sys.stdin is None or not sys.stdin.isatty():
+        return
+
+    try:
+        print(f"\n  {C}?{R} Press any key to exit...", end="", flush=True)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.getwch()
+        else:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            previous = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        print()
+    except (EOFError, KeyboardInterrupt, OSError):
+        print()
+
+
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n  Interrupted by user.")
+    finally:
+        pause_before_exit()
