@@ -1,13 +1,12 @@
-name: Windows single-file release
+name: Build Windows release asset
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
   cancel-in-progress: true
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -43,30 +42,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Publish tagged GTMO release
+  attach-release-asset:
+    name: Attach GTMO.exe to the published release
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           name: gtmo-exe
           path: release-assets
       - name: Verify release asset
         run: test -s release-assets/GTMO.exe
-      - name: Publish tagged GTMO release
+      - name: Upload executable to the release
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ github.ref_name }}
-          target_commitish: ${{ github.sha }}
-          name: GTMO ${{ github.ref_name }}
-          body_path: docs/releases/${{ github.ref_name }}.md
-          prerelease: true
-          draft: false
-          make_latest: false
+          tag_name: ${{ github.event.release.tag_name }}
           files: release-assets/GTMO.exe
           fail_on_unmatched_files: true
+          overwrite_files: true
