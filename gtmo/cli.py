@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from .engine import (
-    APP, APP_ROOT, B, C, D, G, INDENT, R, RD, SUB, VER, W, Y,
+    B, C, D, G, INDENT, R, RD, SUB, VER, W, Y,
     AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RunStats,
     SevenZipImpl, adb_devices, build_manifest,
     deduplicate_identical_metadata_inventories, find_adb, get_state_store,
@@ -24,8 +24,12 @@ from .engine import (
     normalize_android_destination, pbul, print_repair_summary, print_summary,
     reconcile_albums, run_android_live, run_android_preview, run_repair_with_ui,
     run_with_ui, say, show_recovery_assessment, verify_adb_device,
-    write_android_reports, write_manifest_files,
+    write_android_reports, write_manifest_files, MEDIA_EXTS,
 )
+
+APP = "GTMO — Google Takeout Media Organizer"
+SUB = "Reuses verified processing results, reports concise date outcomes, and repairs only outstanding work."
+APP_ROOT = Path(__file__).resolve().parents[1]
 
 
 def discover_flattened_album_folders(target_root: Path) -> list[tuple[Path, int]]:
@@ -277,7 +281,6 @@ def find_7zip() -> Optional[Path]:
     return resolve_tool_path(
         ["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH",
         Path(r"C:\Program Files\7-Zip") if os.name == "nt" else Path("/usr/bin/7z"),
-        
     )
 
 def prompt_target(default_target: Path) -> Path:
