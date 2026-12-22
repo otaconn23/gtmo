@@ -415,7 +415,7 @@ class OfficialComponentInstallTests(unittest.TestCase):
 
             from gtmo.tools import ComponentInstallError
             with patch(
-                "tools._fetch_bytes",
+                "gtmo.tools._fetch_bytes",
                 side_effect=ComponentInstallError("offline"),
             ), patch("gtmo.tools.shutil.which", return_value=None):
                 offline_executable = provider.ensure_exiftool()
@@ -445,14 +445,14 @@ class OfficialComponentInstallTests(unittest.TestCase):
             provider = OfficialComponentProvider(Path(folder))
             provider.target = PlatformTarget("windows", "x86_64")
             with patch("gtmo.tools.shutil.which", return_value=None), patch(
-                "tools._fetch_bytes", return_value=xml
+                "gtmo.tools._fetch_bytes", return_value=xml
             ) as fetch:
                 with self.assertRaises(ComponentInstallError):
                     provider.ensure_adb(license_accepted=False)
                 self.assertEqual(fetch.call_count, 1)
 
             with patch("gtmo.tools.shutil.which", return_value=None), patch(
-                "tools._fetch_bytes",
+                "gtmo.tools._fetch_bytes",
                 side_effect=[xml, archive_bytes],
             ):
                 adb = provider.ensure_adb(license_accepted=True)
