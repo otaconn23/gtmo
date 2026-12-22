@@ -61,7 +61,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional, Protocol
 
-from .events import WorkflowCancelled
+
+class WorkflowCancelled(Exception):
+    """Raised when a workflow observes cancellation at a safe checkpoint."""
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 
