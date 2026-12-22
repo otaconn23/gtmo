@@ -15,6 +15,14 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertTrue((package / "app.py").is_file())
         self.assertFalse((ROOT / "src").exists())
 
+    def test_cli_is_a_separate_adapter_over_the_shared_engine(self):
+        from gtmo import cli, engine
+
+        self.assertTrue(callable(cli.main))
+        self.assertFalse(hasattr(engine, "main"))
+        self.assertTrue(callable(engine.run_pass))
+        self.assertTrue(callable(engine.run_android_preview))
+
     def test_development_resources_are_outside_the_package(self):
         self.assertTrue((ROOT / "tests").is_dir())
         self.assertTrue((ROOT / "docs").is_dir())
