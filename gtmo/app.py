@@ -972,9 +972,5 @@ def main() -> int:
     return app.exec()
 
 
-def run() -> int:
-    return main()
-
-
 if __name__ == "__main__":
     raise SystemExit(main())
