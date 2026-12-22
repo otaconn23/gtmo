@@ -28,7 +28,7 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 - Directory-indexed JSON sidecar matching and safer staging retention
 - One root-level SQLite state database with legacy migration
 - Root-level consolidated audit.csv and summary.txt (no reports subfolder)
-- Interactive CLI with prompts (no flags required)
+- Shared processing engine used by both the desktop app and the separate CLI adapter
 - Recoverable ADB server reconnects and consolidated per-file device checks
 - Batch media-scan requests and continuously refreshed elapsed-time display
 """
