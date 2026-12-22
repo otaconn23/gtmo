@@ -21,7 +21,7 @@ jobs:
           - os: windows-latest
             artifact: gtmo-windows
             asset: GTMO.exe
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             artifact: gtmo-linux
             asset: GTMO-linux-x86_64
     runs-on: ${{ matrix.os }}
@@ -53,7 +53,7 @@ jobs:
   attach-release-asset:
     name: Attach native GTMO builds to the published release
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
