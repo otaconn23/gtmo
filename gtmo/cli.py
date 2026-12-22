@@ -650,11 +650,3 @@ def pause_before_exit() -> None:
 
 
 
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n  Interrupted by user.")
-    finally:
-        pause_before_exit()
