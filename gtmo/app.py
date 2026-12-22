@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
 )
 
 from . import engine as _engine
-from .events import WorkflowCancelled
 from . import __version__
 
 from .tools import (
@@ -121,7 +120,7 @@ class WorkflowWorker(QObject):
                 raise WorkflowCancelled("Cancelled at the next safe component or workflow boundary.")
             capture.flush()
             self.finished.emit(result)
-        except WorkflowCancelled as exc:
+        except _engine.WorkflowCancelled as exc:
             capture.flush()
             self.finished.emit({
                 "workflow": self.request.workflow,
