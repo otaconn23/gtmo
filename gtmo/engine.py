@@ -276,6 +276,24 @@ class LiveDashboard:
             # forcing an immediate redraw avoids terminal overhead on every file.
             self.live.update(self.render(), refresh=False)
 
+@contextmanager
+def dashboard_session():
+    global DASHBOARD
+    if PLAIN_MODE:
+        yield
+        return
+    previous = DASHBOARD
+    ui = LiveDashboard()
+    with ui:
+        DASHBOARD = ui if ui.rich_ok else None
+        if not ui.rich_ok:
+            msg("Rich is unavailable; using plain progress.", "warning")
+        try:
+            yield
+        finally:
+            DASHBOARD = previous
+
+
     def render(self):
         if not self.rich_ok:
             return "GTMO running"
@@ -4056,19 +4074,8 @@ def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
 def run_repair_with_ui(config: Config, exiftool: ExifTool, is_dry: bool,
                        plan: Optional[RepairPlan] = None) -> RepairPlan:
     """Use the same optional Rich dashboard for the targeted repair workflow."""
-    global DASHBOARD
-    if PLAIN_MODE:
+    with dashboard_session():
         return run_date_repair(config, exiftool, is_dry, plan)
-    ui = LiveDashboard()
-    with ui:
-        if ui.rich_ok:
-            DASHBOARD = ui
-        else:
-            msg("Rich is not installed or this is not an interactive terminal; using plain progress. Install with: pip install rich", "warning")
-        try:
-            return run_date_repair(config, exiftool, is_dry, plan)
-        finally:
-            DASHBOARD = None
 
 
 def is_final_output_file(item: MediaItem, target_dir: Path) -> bool:
@@ -6264,35 +6271,13 @@ def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPl
 def run_with_ui(config: Config, stats: RunStats, is_dry: bool,
                 plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
     """Run with Rich when available; --plain preserves the classic console."""
-    global DASHBOARD
-    if PLAIN_MODE:
+    with dashboard_session():
         return run_pass(config, stats, is_dry, plan)
-    ui = LiveDashboard()
-    with ui:
-        if ui.rich_ok:
-            DASHBOARD = ui
-        else:
-            msg("Rich is not installed or this is not an interactive terminal; using plain progress. Install with: pip install rich", "warning")
-        try:
-            return run_pass(config, stats, is_dry, plan)
-        finally:
-            DASHBOARD = None
 
 def _run_android_recipe(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
     """Execute an Android recipe with the same optional live terminal dashboard as GTMO."""
-    global DASHBOARD
-    if PLAIN_MODE:
+    with dashboard_session():
         return execute_workflow(context, recipe)
-    ui = LiveDashboard()
-    with ui:
-        if ui.rich_ok:
-            DASHBOARD = ui
-        else:
-            msg("Rich is unavailable; using standard terminal progress.", "warning")
-        try:
-            return execute_workflow(context, recipe)
-        finally:
-            DASHBOARD = None
 
 
 def run_android_preview(
