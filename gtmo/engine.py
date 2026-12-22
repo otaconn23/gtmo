@@ -36,6 +36,7 @@ Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 wor
 from __future__ import annotations
 
 import bisect
+import ctypes
 import csv
 import hashlib
 import io
@@ -103,6 +104,7 @@ def safe_member_path(name: str) -> Optional[Path]:
 
 from . import __version__
 
+APP = "GTMO — Google Takeout Media Organizer"
 VER = __version__
 WORKLIST_LOGIC_VERSION = 2
 
