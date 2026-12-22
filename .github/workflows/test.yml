@@ -49,4 +49,5 @@ jobs:
       - name: Build standalone executable
         run: python build.py
       - name: Verify native single-file output
-        run: python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'; print(f'{path}: {path.stat().st_size:,} bytes')"
+        run: |
+          python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'; print(f'{path}: {path.stat().st_size:,} bytes')"
