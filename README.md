@@ -54,7 +54,7 @@ PyInstaller extracts the executable's internal runtime to a private temporary lo
 For development:
 
     python -m pip install -e .
-    python -m gtmo.app
+    python run.py
 
 Run the command-line interface with python -m gtmo. Build the native single-file application on the current platform (Windows or Linux) with:
 
@@ -67,7 +67,7 @@ Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a sup
 
 Application modules live in gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
-The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
+The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
 ## Development checks
 
