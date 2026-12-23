@@ -21,7 +21,7 @@ jobs:
         run: |
           set -euo pipefail
           for branch in refactor/remove-src-wrapper refactor/lean-project-layout; do
-            if gh api --silent "repos/${GH_REPOSITORY}/git/ref/heads/${branch}" >/dev/null 2>&1; then
+            if gh api "repos/${GH_REPOSITORY}/git/ref/heads/${branch}" >/dev/null 2>&1; then
               gh api --method DELETE "repos/${GH_REPOSITORY}/git/refs/heads/${branch}" >/dev/null
               echo "Deleted temporary branch: ${branch}"
             fi
