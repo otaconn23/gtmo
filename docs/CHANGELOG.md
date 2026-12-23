@@ -6,6 +6,8 @@
 - Move ExifTool and 7-Zip protocols and implementations into `gtmo/tools.py` alongside platform discovery and verified external-component management.
 - Keep one shared media-processing engine for the GUI and CLI; preserve Google Takeout, ordinary-folder date repair, surplus-media accounting, preview/live validation and verified-before-delete Android safety.
 - Keep Windows and Linux as the only supported desktop build targets.
+- Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
+- Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
 
 ## 5.7.0-beta.4 — Leaner package and Windows/Linux builds
 
@@ -16,8 +18,6 @@
 - Consolidate the previous ten test scripts into four grouped test modules and add Windows and Linux native build checks to CI.
 - Preserve the shared processing engine, SQLite recovery, Takeout and ordinary-folder workflows, and existing ADB transfer implementation.
 - Add a single `run.py` desktop launcher shared by source runs and PyInstaller builds; keep `python -m gtmo` for CLI use.
-- Move terminal prompts and the interactive CLI workflow into `gtmo/cli.py`, leaving `gtmo/engine.py` as the shared processing layer.
-- Move ADB command execution, device recovery, remote inspection and batch verification into `gtmo/android.py`; keep workflow orchestration and recovery state in the shared engine.
 - Move the ExifTool and 7-Zip interfaces and implementations into `gtmo/tools.py`, keeping external-process adapters together.
 - Build and publish native Windows x64 and Linux x86_64 executables; remove macOS from CI.
 - Remove unused event/subprocess abstractions and obsolete Android helpers, consolidate duplicate imports, and share one terminal-dashboard lifecycle across workflows.
