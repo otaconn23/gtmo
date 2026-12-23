@@ -39,19 +39,15 @@ import bisect
 import ctypes
 import csv
 import hashlib
-import io
 import json
 import os
 import re
-import stat as stat_module
 import shutil
-import subprocess
 import sys
 import time
 import threading
 import zipfile
 import zlib
-import sqlite3
 from contextlib import contextmanager
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
