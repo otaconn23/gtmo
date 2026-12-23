@@ -65,6 +65,7 @@ class WorkflowCancelled(Exception):
     """Raised when a workflow observes cancellation at a safe checkpoint."""
 
 from .store import StateStore
+from .tools import EMBEDDED_DATE_TAGS, ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
 from .data import (
     extract_filename_date, parse_taken_dt, _candidate_sidecar_names,
     _album_key, _filename_aliases, _item_csv_identity,
