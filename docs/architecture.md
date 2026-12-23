@@ -6,7 +6,8 @@ GTMO uses a small Python package at the repository root in gtmo/. This keeps app
 
 | Location | Responsibility |
 |---|---|
-| gtmo/engine.py | Shared media workflows, date repair, orchestration and recovery |\n| gtmo/takeout.py | ZIP inventory, manifest caching, album indexing and resumable extraction |
+| gtmo/engine.py | Shared media workflows, date repair, orchestration and recovery |
+| gtmo/takeout.py | ZIP inventory, manifest caching, album indexing and resumable extraction |
 | gtmo/app.py | Compact Qt desktop interface |
 | gtmo/cli.py | Terminal prompts, startup diagnostics and CLI presentation |
 | gtmo/android.py | ADB commands, device recovery, batched remote checks and transfer primitives |
