@@ -65,14 +65,14 @@ Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a sup
 
 ## Project structure
 
-Application modules live in gtmo/. The shared processing engine is in engine.py; CLI prompts and terminal workflows are in cli.py; the compact desktop interface is in app.py. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+The Python package lives in gtmo/. The engine coordinates shared media workflows; cli.py owns terminal interaction; app.py owns the compact desktop interface; android.py contains ADB transport; reports.py writes inventory/audit reports; tools.py handles ExifTool, 7-Zip and managed components. Tests are in tests/, documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
 The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
 ## Development checks
 
     python -m unittest discover -s tests -p "test_*.py" -v
-    python -m compileall -q gtmo tests build.py
+    python -m compileall -q gtmo tests build.py run.py
 
 GitHub Actions runs regression and desktop tests on Windows and Ubuntu with Python 3.10–3.13. Native single-file builds are checked on both platforms.
 
