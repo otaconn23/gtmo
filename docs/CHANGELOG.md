@@ -9,8 +9,7 @@
 - Add a post-merge cleanup workflow that deletes the two temporary development branches, leaving `main` as the sole branch.
 - Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
 - Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
-- Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
-- Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
+- Share a single subprocess runner between ExifTool and 7-Zip, and consolidate CLI integer prompts into one validator.
 
 ## 5.7.0-beta.4 — Leaner package and Windows/Linux builds
 
