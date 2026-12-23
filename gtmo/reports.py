@@ -7,6 +7,7 @@ from . import engine as _engine
 
 _ENGINE_ALIASES = [
     "APP",
+    "G",
     "AUDIT_FILE_NAME",
     "AndroidTransferPlan",
     "AndroidTransferRecord",
