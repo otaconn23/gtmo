@@ -903,3 +903,393 @@ class OfficialComponentProvider:
         self._remember_latest("android-platform-tools", version)
         return installation.executable_path
 
+
+
+"""External executable protocols and adapters used by GTMO workflows."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional, Protocol
+
+
+class SevenZip(Protocol):
+    def list_archive(self, archive: Path) -> list[dict]: ...
+    def extract(self, archive: Path, dest: Path) -> bool: ...
+
+
+class ExifTool(Protocol):
+    def read_dates(self, paths: list[Path],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]: ...
+    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool,
+                    on_progress: Optional[Callable[[], None]] = None) -> set[str]: ...
+
+
+@dataclass
+
+
+class SevenZipImpl:
+    exe: Path
+    create_no_window: bool = True
+
+    def _run(self, args: list[str]) -> subprocess.CompletedProcess:
+        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
+        return subprocess.run(
+            [str(self.exe), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags
+        )
+
+    def list_archive(self, archive: Path) -> list[dict]:
+        proc = self._run(["l", "-slt", str(archive)])
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"7z exit {proc.returncode}")
+        parsed, cur = [], {}
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                if cur and cur.get("Folder") != "+" and cur.get("Path"):
+                    parsed.append(cur)
+                cur = {}
+                continue
+            if " = " in line:
+                k, v = line.split(" = ", 1)
+                cur[k.strip()] = v.strip()
+        if cur and cur.get("Folder") != "+" and cur.get("Path"):
+            parsed.append(cur)
+        return parsed
+
+    def extract(self, archive: Path, dest: Path) -> bool:
+        proc = self._run(["x", "-y", f"-o{dest}", str(archive)])
+        return proc.returncode == 0
+
+
+# Date tags read in every available metadata group. ExifTool's -a and -G1
+# options are essential: without them, same-named EXIF/IPTC/XMP tags can hide
+# one another and a correct first value can mask stale values elsewhere.
+EMBEDDED_DATE_TAGS = (
+    "DateTimeOriginal", "CreateDate", "ModifyDate", "DateTimeDigitized",
+    "DateCreated", "TimeCreated", "DigitalCreationDate", "DigitalCreationTime",
+    "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate",
+    "CreationDate", "SubSecDateTimeOriginal", "SubSecCreateDate", "SubSecModifyDate",
+)
+
+
+@dataclass
+
+
+class ExifToolImpl:
+    exe: Path
+    chunk_size: int = 500
+    create_no_window: bool = True
+    last_errors: dict[str, str] = field(default_factory=dict)
+    last_read_errors: dict[str, str] = field(default_factory=dict)
+    last_date_fields: dict[str, dict[str, list[datetime]]] = field(default_factory=dict)
+
+    def _run(self, args: list[str]) -> subprocess.CompletedProcess:
+        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
+        return subprocess.run(
+            [str(self.exe), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", creationflags=flags
+        )
+
+    @staticmethod
+    def _parse_dt(val: Optional[str]) -> Optional[datetime]:
+        if not val:
+            return None
+        s = str(val).strip()
+        if not s or s.startswith("0000:00:00"):
+            return None
+        s_clean = re.sub(r"([+-]\d{2}:?\d{2}|Z)$", "", s).strip()
+        formats = (
+            "%Y:%m:%d %H:%M:%S.%f", "%Y:%m:%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
+            "%Y:%m:%d", "%Y-%m-%d", "%H:%M:%S.%f", "%H:%M:%S", "%H:%M",
+        )
+        for fmt in formats:
+            try:
+                return datetime.strptime(s_clean, fmt)
+            except ValueError:
+                continue
+        return None
+
+    def read_date_fields(self, paths: list[Path],
+                         on_progress: Optional[Callable[[int], None]] = None,
+                         fast: bool = True) -> dict[str, dict[str, list[datetime]]]:
+        """Read date fields and retain explicit diagnostics for failed ExifTool chunks."""
+        result: dict[str, dict[str, list[datetime]]] = {}
+        self.last_date_fields = result
+        self.last_read_errors = {}
+        if not paths:
+            return result
+
+        tag_args = [f"-{tag}" for tag in EMBEDDED_DATE_TAGS]
+        # Windows CreateProcess has a ~32,767-character command-line ceiling.
+        # A fixed file count is unsafe because full paths vary considerably.
+        # Keep a conservative budget and retain chunk_size as an upper bound.
+        command_budget = 24000 if os.name == "nt" else 120000
+        batches: list[list[Path]] = []
+        current: list[Path] = []
+        fixed_args = ["-a", "-G1", "-s", "-j", "-api", "QuickTimeUTC=1", *tag_args]
+        if fast:
+            fixed_args.insert(4, "-fast2")
+        fixed_len = len(subprocess.list2cmdline(fixed_args)) + 2
+        current_len = fixed_len
+        for path in paths:
+            arg_len = len(subprocess.list2cmdline([str(path)])) + 1
+            if current and (len(current) >= self.chunk_size or current_len + arg_len > command_budget):
+                batches.append(current)
+                current = []
+                current_len = fixed_len
+            current.append(path)
+            current_len += arg_len
+        if current:
+            batches.append(current)
+        for chunk in batches:
+            try:
+                read_args = [*fixed_args, *[str(path) for path in chunk]]
+                proc = self._run(read_args)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    detail = detail[:1000] or f"ExifTool exited with status {proc.returncode}."
+                    for path in chunk:
+                        self.last_read_errors[self._path_key(path)] = detail
+                    continue
+                if not proc.stdout.strip():
+                    continue  # No tags is a valid result, not automatically a read failure.
+                try:
+                    rows = json.loads(proc.stdout)
+                except (json.JSONDecodeError, TypeError) as exc:
+                    detail = f"ExifTool returned unreadable JSON: {exc}"
+                    for path in chunk:
+                        self.last_read_errors[self._path_key(path)] = detail
+                    continue
+                if not isinstance(rows, list):
+                    detail = "ExifTool returned an unexpected JSON structure."
+                    for path in chunk:
+                        self.last_read_errors[self._path_key(path)] = detail
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    source = row.get("SourceFile")
+                    if not source:
+                        continue
+                    key = self._path_key(Path(source))
+                    fields = result.setdefault(key, {})
+                    for raw_key, raw_value in row.items():
+                        if raw_key == "SourceFile":
+                            continue
+                        tag = str(raw_key).rsplit(":", 1)[-1]
+                        if tag not in EMBEDDED_DATE_TAGS:
+                            continue
+                        values = raw_value if isinstance(raw_value, list) else [raw_value]
+                        parsed = [dt for value in values if (dt := self._parse_dt(value)) is not None]
+                        if parsed:
+                            fields.setdefault(str(raw_key), []).extend(parsed)
+            except (OSError, subprocess.SubprocessError) as exc:
+                detail = f"ExifTool read failed: {exc}"[:1000]
+                for path in chunk:
+                    self.last_read_errors[self._path_key(path)] = detail
+            finally:
+                if on_progress:
+                    on_progress(len(chunk))
+        self.last_date_fields = result
+        return result
+
+    def read_dates(self, paths: list[Path],
+                   on_progress: Optional[Callable[[int], None]] = None) -> dict[str, datetime]:
+        """Return the best embedded capture date while retaining all read fields for validation."""
+        fields_by_path = self.read_date_fields(paths, on_progress)
+        result: dict[str, datetime] = {}
+        priorities = (
+            "DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated", "CreationDate",
+            "CreateDate", "SubSecCreateDate", "DateTimeDigitized", "DigitalCreationDate",
+            "MediaCreateDate", "TrackCreateDate",
+        )
+        for path_key, fields in fields_by_path.items():
+            for tag in priorities:
+                found = next((values[0] for key, values in fields.items()
+                              if key.rsplit(":", 1)[-1] == tag and values), None)
+                if found is not None:
+                    result[path_key] = found
+                    break
+        return result
+
+    @staticmethod
+    def _write_args(path: Path, dt: datetime, is_video: bool) -> list[str]:
+        stamp = dt.strftime("%Y:%m:%d %H:%M:%S")
+        if is_video:
+            # Store integer-format QuickTime dates as UTC, and normalize every
+            # track/media date rather than only the movie-header date. String dates
+            # are also written for common Apple/Android media catalogues.
+            tags = [
+                "QuickTime:CreateDate", "QuickTime:ModifyDate",
+                "Track*Date", "Media*Date",
+                "Keys:CreationDate", "UserData:DateTimeOriginal",
+                "XMP-xmp:CreateDate", "XMP-xmp:ModifyDate",
+                "XMP-exif:DateTimeOriginal", "XMP-exif:DateTimeDigitized",
+            ]
+        else:
+            # MWG composite tags synchronize standard EXIF/IPTC/XMP equivalents.
+            # The two XMP-exif fields cover the newer EXIF-for-XMP date properties.
+            tags = [
+                "MWG:DateTimeOriginal", "MWG:CreateDate", "MWG:ModifyDate",
+                "XMP-exif:DateTimeOriginal", "XMP-exif:DateTimeDigitized",
+            ]
+        api_args = ["-api", "QuickTimeUTC=1"] if is_video else []
+        return [
+            "-q", "-m", "-P", "-overwrite_original", *api_args,
+            *[f"-{tag}={stamp}" for tag in tags],
+            "-echo3", "GTMO_STATUS=${status}", str(path),
+        ]
+
+    @staticmethod
+    def _path_key(path: Path) -> str:
+        return os.path.normcase(os.path.abspath(str(path))).casefold()
+
+    def _write_direct(self, items: list[tuple[Path, datetime]], is_video: bool,
+                      on_progress: Optional[Callable[[], None]] = None) -> set[str]:
+        """Compatibility fallback for older ExifTool builds or unusual paths."""
+        failed = set()
+        for path, dt in items:
+            args = self._write_args(path, dt, is_video)
+            # Direct argv is preferable for the rare POSIX filename containing a newline.
+            args = [arg for arg in args if arg not in ("-echo3", "GTMO_STATUS=${status}")]
+            try:
+                proc = self._run(args)
+                key = self._path_key(path)
+                if proc.returncode != 0:
+                    failed.add(key)
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    self.last_errors[key] = detail[:1200] or f"ExifTool exited with status {proc.returncode}."
+                else:
+                    self.last_errors.pop(key, None)
+            except (OSError, subprocess.SubprocessError) as exc:
+                key = self._path_key(path)
+                failed.add(key)
+                self.last_errors[key] = str(exc)[:1200]
+            finally:
+                if on_progress:
+                    on_progress()
+        return failed
+
+    def write_dates(self, items: list[tuple[Path, datetime]], is_video: bool,
+                    on_progress: Optional[Callable[[], None]] = None) -> set[str]:
+        """Batch same-timestamp files while retaining per-file failure accounting.
+
+        Identical capture times share one ExifTool execution. If a grouped write
+        reports an error, that group is retried file-by-file to identify failures.
+        Multiple group commands are submitted per pipe flush to reduce IPC overhead.
+        """
+        self.last_errors = {}
+        if not items:
+            return set()
+        if any("\n" in str(path) or "\r" in str(path) for path, _ in items):
+            return self._write_direct(items, is_video, on_progress)
+
+        # Preserve first-seen timestamp order and bound argument-list size.
+        grouped = defaultdict(list)
+        for path, dt in items:
+            grouped[dt.strftime("%Y:%m:%d %H:%M:%S")].append((path, dt))
+        groups = []
+        limit = max(1, min(self.chunk_size, 100))
+        for group in grouped.values():
+            groups.extend(group[i:i + limit] for i in range(0, len(group), limit))
+
+        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
+        failed: set[str] = set()
+        proc = None
+        done_groups = 0
+        pipe_batch = 25
+        try:
+            proc = subprocess.Popen(
+                [str(self.exe), "-charset", "filename=UTF8", "-stay_open", "True", "-@", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=flags,
+            )
+            for base in range(0, len(groups), pipe_batch):
+                batch = groups[base:base + pipe_batch]
+                try:
+                    payload = []
+                    for offset, group in enumerate(batch, 1):
+                        path, dt = group[0]
+                        command = self._write_args(path, dt, is_video)[:-1]
+                        command.extend(str(path) for path, _ in group)
+                        payload.extend(command)
+                        payload.append(f"-execute{base + offset}")
+                    proc.stdin.write("\n".join(payload) + "\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError, AttributeError):
+                    break
+
+                batch_ok = True
+                for offset, group in enumerate(batch, 1):
+                    index = base + offset
+                    status, ready = None, False
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            batch_ok = False
+                            break
+                        match = re.search(r"GTMO_STATUS=(-?\d+)", line)
+                        if match:
+                            status = int(match.group(1))
+                        if line.strip() == f"{{ready{index}}}":
+                            ready = True
+                            break
+                    if not ready:
+                        batch_ok = False
+                        break
+
+                    if status is None or status != 0:
+                        failed.update(self._write_direct(group, is_video, on_progress))
+                    elif on_progress:
+                        for _ in group:
+                            on_progress()
+                    done_groups += 1
+                if not batch_ok:
+                    break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None and proc.stdin:
+                        proc.stdin.write("-stay_open\nFalse\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    proc.wait(timeout=15)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        proc.kill()
+                        proc.wait()
+                finally:
+                    for stream in (proc.stdin, proc.stdout):
+                        if stream and not stream.closed:
+                            stream.close()
+
+        # A missing ready marker means the remaining groups are uncertain; retry safely.
+        for group in groups[done_groups:]:
+            failed.update(self._write_direct(group, is_video, on_progress))
+        return failed
+
+
+EMBEDDED_DATE_TAGS = (
+    "DateTimeOriginal", "CreateDate", "ModifyDate", "DateTimeDigitized",
+    "DateCreated", "TimeCreated", "DigitalCreationDate", "DigitalCreationTime",
+    "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate",
+    "CreationDate", "SubSecDateTimeOriginal", "SubSecCreateDate", "SubSecModifyDate",
+)
+
