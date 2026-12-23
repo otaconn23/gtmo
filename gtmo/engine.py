@@ -3823,50 +3823,6 @@ def build_list_rows(
 
 
 
-def print_summary(config: Config, stats: RunStats, label: str) -> None:
-    is_preview = label.startswith("DRY")
-    say(f"\n{INDENT}{C}{B}Summary ({label}):{R}")
-    if is_preview:
-        expected = stats.metadata_unique_records or stats.metadata_rows
-        resolved = stats.from_csv + stats.from_fn
-        pct = resolved / stats.source_media * 100 if stats.source_media else 0.0
-        pbul([
-            ("Target folder", str(config.target_dir)),
-            ("Takeout media entries", f"{stats.source_media:,}"),
-            ("Google Photos expected media records", f"{expected:,}"),
-            ("Count above Google Photos benchmark", f"{stats.source_media - expected:+,}"),
-            ("Minimum-count check", "PASS" if stats.source_media >= expected else "FAIL — LIVE blocked"),
-            ("JSON sidecars", f"{stats.jsons:,}"),
-            ("Dates identified from metadata.csv", f"{stats.from_csv:,}"),
-            ("Dates identified from filenames", f"{stats.from_fn:,}"),
-            ("Dates currently resolved across Takeout", f"{resolved:,} / {stats.source_media:,} ({pct:.2f}%)"),
-            ("Awaiting JSON/embedded date checks", f"{stats.unresolved:,}"),
-            ("State database", str(config.state_db)),
-        ])
-        say(f"{INDENT}{D}Additional media remain included in LIVE date correction and Android transfer.{R}")
-        return
-
-    sources = (("metadata.csv", "csv"), ("filename", "fn"), ("JSON", "json"), ("embedded tags", "exif"))
-    source_line = " | ".join(f"{name}: {stats.successful_changed_by_source.get(key, 0):,}" for name, key in sources)
-    pct = stats.dated_output / stats.output_media * 100 if stats.output_media else 0.0
-    say(f"\n{INDENT}{G}{B}LIVE RESULTS{R}")
-    pbul([
-        ("Takeout media files", f"{stats.output_media:,}"),
-        ("Google Photos expected records", f"{stats.csv_inventory_expected:,}"),
-        ("Additional / unmatched media", f"{stats.additional_media:,}"),
-        ("Files with dates successfully applied", f"{stats.dated_output:,} / {stats.output_media:,} ({pct:.2f}%)"),
-        ("Corrected by date source", source_line),
-        ("Already correct and verified", f"{stats.already_correct:,}"),
-        ("Unresolved", f"{stats.skipped_unresolved:,}"),
-        ("Failed date operations", f"{stats.processing_failed:,}"),
-        ("Detailed audit", str(config.report_dir / AUDIT_FILE_NAME)),
-    ])
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# ORCHESTRATION
-# ═══════════════════════════════════════════════════════════════════════════
-
 def archive_signatures(archives: list[Path]) -> dict[str, tuple[int, int]]:
     """Capture archive size and modification time so LIVE can reuse its exact preview."""
     result = {}
@@ -3948,61 +3904,6 @@ def _repair_preview_status(item: MediaItem, embedded_dates: dict[str, datetime],
     return "ready_to_write"
 
 
-
-
-def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
-                         metadata_written: int = 0, metadata_unchanged: int = 0,
-                         synced: int = 0, json_moved: int = 0) -> None:
-    unresolved = sum(1 for item in plan.items if not item.capture_dt)
-    source_counts = [
-        ("Dates from reference CSV", sum(1 for i in plan.items if i.date_source == DateSource.CSV)),
-        ("Dates found in filenames", sum(1 for i in plan.items if i.date_source == DateSource.FILENAME)),
-        ("Dates found in JSON sidecars", sum(1 for i in plan.items if i.date_source == DateSource.JSON)),
-        ("Dates found in embedded metadata", sum(1 for i in plan.items if i.date_source == DateSource.EXIF)),
-    ]
-    say(f"\n{INDENT}{C}{B}Date repair summary ({mode}):{R}")
-    rows = [
-        ("Media files scanned", f"{len(plan.items):,}"),
-        ("Photo files", f"{sum(1 for i in plan.items if i.media_type == MediaType.PHOTO):,}"),
-        ("Video files", f"{sum(1 for i in plan.items if i.media_type == MediaType.VIDEO):,}"),
-        *[(label, f"{count:,}") for label, count in source_counts],
-        ("Files still without a date", f"{unresolved:,}"),
-    ]
-    if plan.metadata_records or plan.metadata_files:
-        rows.extend([
-            ("CSV matches with secondary-field warnings", f"{sum(1 for i in plan.items if i.csv_warning):,}"),
-            ("Ambiguous CSV filename matches", f"{sum(1 for i in plan.items if i.csv_match == 'ambiguous'):,}"),
-        ])
-    pbul(rows)
-    if mode == "DRY PREVIEW":
-        ready = sum(1 for item in plan.items
-                    if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "ready_to_write")
-        unchanged = sum(1 for item in plan.items
-                        if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "already_correct")
-        video_os_only = sum(1 for item in plan.items
-                            if _repair_preview_status(item, plan.embedded_dates, config.write_video_metadata) == "filesystem_only_video_metadata_disabled")
-        created_alignment = [filesystem_date_alignment(item)[0] for item in plan.items if item.capture_dt]
-        modified_alignment = [filesystem_date_alignment(item)[1] for item in plan.items if item.capture_dt]
-        pbul([
-            ("Ready for embedded metadata writing", f"{ready:,}"),
-            ("Embedded dates already correct", f"{unchanged:,}"),
-            ("Windows Date created needs correction", f"{sum(value is False for value in created_alignment):,}"),
-            ("Windows Date modified needs correction", f"{sum(value is False for value in modified_alignment):,}"),
-            ("Videos with embedded writing disabled", f"{video_os_only:,}"),
-        ])
-    else:
-        pbul([
-            ("Embedded metadata written and verified", f"{metadata_written:,}"),
-            ("Already-correct metadata left untouched", f"{metadata_unchanged:,}"),
-            ("Filesystem timestamps fully synchronized", f"{synced:,}"),
-            ("Embedded metadata write failures", f"{sum(1 for item in plan.items if item.metadata_write_status in ('failed', 'unavailable')):,}"),
-            ("Embedded metadata verification failures", f"{sum(1 for item in plan.items if item.metadata_verify_status == 'failed'):,}"),
-            ("Filesystem modification-time failures", f"{sum(1 for item in plan.items if item.filesystem_modified_status == 'failed'):,}"),
-            ("Windows creation-time failures", f"{sum(1 for item in plan.items if item.filesystem_created_status == 'failed'):,}"),
-            ("JSON sidecars moved into ./json", f"{json_moved:,}"),
-            ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
-        ])
-    pbul([("Audit file", str(config.report_dir / AUDIT_FILE_NAME))])
 
 
 def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
