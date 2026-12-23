@@ -43,6 +43,7 @@ class RepositoryLayoutTests(unittest.TestCase):
         commands = (
             "import gtmo.android; import gtmo.engine; import gtmo.reports",
             "import gtmo.reports; import gtmo.android; import gtmo.engine",
+            "import gtmo.cli; import gtmo.app; import gtmo.engine",
         )
         for command in commands:
             with self.subTest(command=command):
