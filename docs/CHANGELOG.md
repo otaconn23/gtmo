@@ -9,6 +9,7 @@
 - Add a single `run.py` desktop launcher shared by source runs and PyInstaller builds; keep `python -m gtmo` for CLI use.
 - Move terminal prompts and the interactive CLI workflow into `gtmo/cli.py`, leaving `gtmo/engine.py` as the shared processing layer.
 - Move ADB command execution, device recovery, remote inspection and batch verification into `gtmo/android.py`; keep workflow orchestration and recovery state in the shared engine.
+- Move the ExifTool and 7-Zip interfaces and implementations into `gtmo/tools.py`, keeping external-process adapters together.
 - Build and publish native Windows x64 and Linux x86_64 executables; remove macOS from CI.
 - Remove unused event/subprocess abstractions and obsolete Android helpers, consolidate duplicate imports, and share one terminal-dashboard lifecycle across workflows.
 
