@@ -56,12 +56,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
 
-
-class WorkflowCancelled(Exception):
-    """Raised when a workflow observes cancellation at a safe checkpoint."""
-
-from .store import StateStore
-from .tools import EMBEDDED_DATE_TAGS, ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
+from . import __version__
 from .data import (
     extract_filename_date, parse_taken_dt, _candidate_sidecar_names,
     _album_key, _filename_aliases, _item_csv_identity,
@@ -73,6 +68,12 @@ from .data import (
     ERR_METADATA_VERIFY, ERR_METADATA_WRITE, ERR_NO_DATE, ERR_SYNC,
     ERR_WINDOWS_CREATED,
 )
+from .store import StateStore
+from .tools import EMBEDDED_DATE_TAGS, ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
+
+
+class WorkflowCancelled(Exception):
+    """Raised when a workflow observes cancellation at a safe checkpoint."""
 
 
 
@@ -97,8 +98,6 @@ def safe_member_path(name: str) -> Optional[Path]:
 # ═══════════════════════════════════════════════════════════════════════════
 # CONSTANTS & ENUMS
 # ═══════════════════════════════════════════════════════════════════════════
-
-from . import __version__
 
 APP = "GTMO — Google Takeout Media Organizer"
 VER = __version__
