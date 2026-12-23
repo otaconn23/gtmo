@@ -510,3 +510,8 @@ def _verify_android_transfer_batch(
 
 
 from . import engine as _engine
+
+AndroidTransferPlan = _engine.AndroidTransferPlan
+AndroidTransferRecord = _engine.AndroidTransferRecord
+MediaItem = _engine.MediaItem
+Progress = _engine.Progress
