@@ -503,6 +503,108 @@ def write_metadata_accounting(
     return audit_path
 
 
+
+
+def reconcile_albums(config: Config, sevenzip: Optional[SevenZip] = None, album_filter: Optional[str] = None) -> None:
+    """Reconcile metadata.csv media rows against manifest — no extraction needed.
+    
+    Compares: for each CSV entry (filename + size + album), check if manifest
+    contains a matching media file. Reports matched, missing (in CSV but not manifest),
+    and extra (in manifest but not CSV).
+    
+    If album_filter is given, only entries for that album are checked.
+    """
+    say(f"\n  {C}{B}RECONCILE — verifying Takeout contains all GPTK album photos{R}")
+    if album_filter:
+        msg(f"Album filter: {album_filter}", "info")
+    raw_filter = album_filter.strip().lower() if album_filter else None
+    
+    # Read metadata.csv first so uncommon media extensions are recognized by the manifest.
+    records, metadata_files = load_metadata_records(config)
+    archive_csv_count = 0
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    if duplicate_csv_copies:
+        msg(f"Ignored {duplicate_csv_copies:,} exact duplicate metadata.csv inventory copy/copies", "info")
+    csv_map, csv_rows = index_metadata_records(records)
+
+    # Build manifest (reads ZIPs, no extraction)
+    summary, manifest_entries = build_manifest(config, sevenzip)
+    write_manifest_files(config, summary, manifest_entries)
+    if not records:
+        msg("No metadata.csv media rows found; nothing to reconcile.", "warning")
+        return
+    
+    # Build lookup: manifest media files by (album, name, size)
+    manifest_media = {}
+    for e in manifest_entries:
+        if not e.is_json and e.ext.lower() in MEDIA_EXTS:
+            alb_key = _album_key(e.album or "")
+            if raw_filter and (e.album or "").strip().lower() != raw_filter:
+                continue
+            key = (alb_key, e.name.lower(), e.size)
+            manifest_media.setdefault(key, []).append(e)
+
+    # Reconcile
+    matched = []
+    missing = []  # in CSV but not in manifest
+
+    for record in records:
+        name_lower, sz, album, dt = record.name.casefold(), record.size, record.album, record.taken_dt
+        if raw_filter and album.strip().casefold() != raw_filter:
+            continue
+        alb_key = _album_key(album or "")
+        key = (alb_key, name_lower, sz)
+        candidates = manifest_media.get(key)
+        if candidates:
+            matched.append((candidates.pop(0), dt, album))
+            if not candidates:
+                del manifest_media[key]
+        else:
+            missing.append((name_lower, sz, dt, album))
+    
+    # Remaining manifest_media are "extra" — in Takeout but not in CSV
+    extra = [e for candidates in manifest_media.values() for e in candidates]
+    
+    # Report
+    say(f"\n  {C}{B}Results{R}")
+    pbul([("Matched", f"{len(matched):,}"),
+          ("Missing", f"{len(missing):,} (in CSV, not in Takeout)"),
+          ("Extra", f"{len(extra):,} (in Takeout, not in CSV)")])
+    
+    if missing:
+        say(f"\n  {Y}MISSING FROM TAKEOUT ({len(missing)}):{R}")
+        for name, sz, dt, album in missing[:20]:
+            say(f"    {name}  ({sz or 0} bytes, album={album or 'None'}, date={dt})")
+        if len(missing) > 20:
+            say(f"    ... and {len(missing) - 20} more")
+    
+    if extra:
+        say(f"\n  {C}EXTRA IN TAKEOUT ({len(extra)}):{R}")
+        for e in extra[:20]:
+            say(f"    {e.name}  ({e.size or 0} bytes, album={e.album or 'None'})")
+        if len(extra) > 20:
+            say(f"    ... and {len(extra) - 20} more")
+    
+    # Write reconciliation report
+    report_name = f"reconcile_report_{album_filter.replace(' ', '_').replace('(', '').replace(')', '')}.txt" if album_filter else "reconcile_report.txt"
+    config.report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = config.report_dir / report_name
+    lines = [
+        f"{APP} {VER} — Reconciliation Report — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Target: {config.target_dir}",
+        f"Matched: {len(matched)}, Missing: {len(missing)}, Extra: {len(extra)}",
+        "",
+        "MISSING (in metadata.csv, not in Takeout):",
+    ]
+    for name, sz, dt, album in missing:
+        lines.append(f"  {name} | {sz or 0} bytes | {album or 'None'} | {dt}")
+    lines.append("")
+    lines.append("EXTRA (in Takeout, not in metadata.csv):")
+    for e in extra:
+        lines.append(f"  {e.name} | {e.size or 0} bytes | {e.album or 'None'} | {e.path}")
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    msg(f"Reconciliation report written to: {report_path}", "success")
+
 def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, Path]:
     """Persist transfer results for all selected media, including unmatched extras."""
     source_dir = plan.repair_plan.json_index.target_dir
@@ -561,8 +663,10 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
 
 
 from .engine import (
-    APP, G, R, INDENT, VER,
+    APP, B, C, G, R, Y, INDENT, VER,
     AndroidTransferPlan, AndroidTransferRecord, Config, MediaItem, MediaType,
-    MetadataAccount, MetadataRecord, Progress, RunStats,
-    say, serialize_embedded_date_fields,
+    MetadataAccount, MetadataRecord, Progress, RunStats, SevenZip,
+    build_manifest, deduplicate_identical_metadata_inventories,
+    index_metadata_records, load_metadata_records, msg, pbul,
+    write_manifest_files, MEDIA_EXTS, say, serialize_embedded_date_fields,
 )
