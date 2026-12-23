@@ -4,7 +4,7 @@
 
 GTMO organizes, repairs and transfers photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing media folder.
 
-> **Development status:** v5.7.0-beta.4 reorganizes the application package, reduces the Windows executable footprint and adds a native Linux build while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
+> **Development status:** v5.7.0-beta.5 refines the application architecture, reduces the Windows executable footprint and adds a native Linux build while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
 
 ## Choose a source
 
