@@ -17,14 +17,14 @@ from typing import Optional
 from .tools import resolve_tool_path
 
 from .engine import (
-    B, C, D, G, INDENT, R, RD, VER, W, Y, AUDIT_FILE_NAME, DateSource, MediaType,
+    B, C, D, G, INDENT, R, RD, VER, W, Y, AUDIT_FILE_NAME, SUMMARY_FILE_NAME, METADATA_CSV_NAME, DateSource, MediaType,
     AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RunStats,
-    SevenZipImpl, adb_devices, build_manifest,
+    SevenZipImpl, FlattenedAlbumIndex, adb_devices, build_manifest, discover_archives, group_takeout_archives,
     deduplicate_identical_metadata_inventories, find_adb, get_state_store,
     index_metadata_records, load_metadata_records, msg,
     normalize_android_destination, pbul, filesystem_date_alignment, _repair_preview_status,
     reconcile_albums, run_android_live, run_android_preview, run_repair_with_ui,
-    run_with_ui, say, show_recovery_assessment, verify_adb_device,
+    run_with_ui, say, verify_adb_device,
     write_android_reports, write_manifest_files, MEDIA_EXTS,
 )
 
@@ -467,6 +467,108 @@ def print_repair_summary(config: Config, plan: RepairPlan, mode: str,
             ("Files requiring attention", f"{sum(1 for item in plan.items if item.error_code != 0):,}"),
         ])
     pbul([("Audit file", str(config.report_dir / AUDIT_FILE_NAME))])
+
+
+def inspect_target_structure(target_dir: Path) -> dict:
+    """Perform a root-only startup assessment; media contents are checked later."""
+    archives = discover_archives(target_dir)
+    groups = group_takeout_archives(archives)
+    store = get_state_store(target_dir)
+    checkpoint = store.get_json("recovery_checkpoint")
+
+    stage_dirs: list[Path] = []
+    takeout_dirs: list[Path] = []
+    metadata_files: list[Path] = []
+    potential_albums: list[tuple[str, int]] = []
+    archived_json = -1
+    scan_errors: list[str] = []
+    try:
+        with os.scandir(target_dir) as root_entries:
+            for entry in root_entries:
+                try:
+                    low = entry.name.casefold()
+                    if entry.is_file(follow_symlinks=False):
+                        if low == METADATA_CSV_NAME or (low.startswith("metadata") and low.endswith(".csv")):
+                            metadata_files.append(Path(entry.path))
+                    elif entry.is_dir(follow_symlinks=False):
+                        path = Path(entry.path)
+                        if low.startswith("_stage_"):
+                            stage_dirs.append(path)
+                        elif low == "takeout" or low.startswith("takeout-"):
+                            takeout_dirs.append(path)
+                        elif low == "json":
+                            # Presence is enough for startup; don't enumerate thousands of sidecars here.
+                            archived_json = -1
+                        elif low not in FlattenedAlbumIndex._RESERVED:
+                            # Directory names are enough to infer likely album output folders.
+                            potential_albums.append((entry.name, -1))
+                except OSError as exc:
+                    scan_errors.append(f"{entry.path}: {exc}")
+    except OSError as exc:
+        scan_errors.append(str(exc))
+
+    return {
+        "archives": archives, "groups": groups, "stage_dirs": stage_dirs,
+        "takeout_dirs": takeout_dirs,
+        "albums": sorted(potential_albums, key=lambda x: x[0].casefold()),
+        "metadata_files": metadata_files, "archived_json": archived_json,
+        "state_db_exists": store.path.is_file(),
+        "audit_exists": (target_dir / AUDIT_FILE_NAME).is_file(),
+        "summary_exists": (target_dir / SUMMARY_FILE_NAME).is_file(),
+        "manifest_cache_count": store.count_rows("manifest_cache"),
+        "checkpoint": checkpoint, "scan_errors": scan_errors,
+    }
+
+
+def show_recovery_assessment(target_dir: Path) -> None:
+    """Brief startup diagnosis; actual decisions are made by per-file verification."""
+    try:
+        state = inspect_target_structure(target_dir)
+    except OSError as exc:
+        msg(f"Recovery scan could not inspect the target folder: {exc}", "warning")
+        return
+    has_evidence = bool(state["archives"] or state["stage_dirs"] or state["takeout_dirs"] or
+                        state["albums"] or state["metadata_files"] or state["archived_json"] == -1 or
+                        state.get("state_db_exists"))
+    if not has_evidence:
+        return
+    groups = state["groups"]
+    stage_count = len(state["stage_dirs"])
+    album_count = len(state["albums"])
+    say(f"\n  {C}{B}TARGET STRUCTURE / RECOVERY CHECK{R}")
+    say(f"    Takeout ZIP parts: {len(state['archives']):,} across {len(groups):,} export group(s)")
+    say(f"    Existing extracted Takeout folders: {len(state['takeout_dirs']):,}")
+    say(f"    Staging folders: {stage_count:,}")
+    say(f"    Potential flattened album folders: {album_count:,} (contents checked only during workflow)")
+    say(f"    metadata.csv files detected: {len(state['metadata_files']):,}")
+    say(f"    Cached ZIP inventories in state.db: {state.get('manifest_cache_count', 0):,}")
+    say(f"    Central state database: {'present' if state.get('state_db_exists') else 'not yet created'}")
+    say(f"    Archived JSON folder: {'present' if state['archived_json'] == -1 else 'not present'}")
+    say(f"    Previous audit/summary: {'yes' if state['audit_exists'] and state['summary_exists'] else 'not both present'}")
+    checkpoint = state.get("checkpoint") or {}
+    last_run = checkpoint.get("last_run") or {}
+    previous_run = checkpoint.get("previous_run") or {}
+    candidate = last_run if last_run else previous_run
+    if candidate:
+        status = candidate.get("status", "unknown")
+        last_stage = candidate.get("last_stage") or "not recorded"
+        say(f"    Checkpoint: {status}; last stage: {last_stage}")
+    elif state["archives"] and (state["stage_dirs"] or state["albums"] or state["takeout_dirs"]):
+        say("    Checkpoint: none found; previous work will be inferred from files and archive contents")
+    for group in groups:
+        if group["missing_parts_between_found"]:
+            missing_text = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
+            msg(f"Takeout part gap in {group['group']}: missing {missing_text}", "warning")
+        if group.get("duplicate_parts"):
+            duplicate_text = ", ".join(f"{n:03d}" for n in group["duplicate_parts"])
+            msg(f"Duplicate Takeout part number(s) in {group['group']}: {duplicate_text}", "warning")
+        if len(group["archives"]) > 1:
+            parts = ", ".join(f"{n:03d}" for n in group["parts"])
+            msg(f"Recognized one Takeout export with {len(group['archives'])} ZIP parts ({parts}); parts remain separate archives.", "info")
+    msg("GTMO checks target/<album>/<file> first, then staging and raw extraction paths; only missing entries are extracted.", "info")
+
+
+# ----- Stage 3: Extract -----
 
 
 def main() -> None:
