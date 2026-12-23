@@ -8,7 +8,7 @@ GTMO uses a small Python package at the repository root in gtmo/. This keeps app
 |---|---|
 | gtmo/engine.py | Shared media workflows, date repair, orchestration and recovery |
 | gtmo/app.py | Compact Qt desktop interface |
-| gtmo/cli.py | Terminal prompts, CLI workflows and console presentation |
+| gtmo/cli.py | Terminal prompts, startup diagnostics and CLI presentation |
 | gtmo/android.py | ADB commands, device recovery, batched remote checks and transfer primitives |
 | gtmo/reports.py | Inventory accounting, unified audit exports and workflow summaries |
 | gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
@@ -24,7 +24,7 @@ The root contains the README, build configuration, native build script, desktop 
 
 ## Design boundaries
 
-The engine owns media inventory, Takeout extraction and organization, date resolution, metadata writing and verification, filesystem timestamp synchronization, SQLite checkpoints and workflow orchestration. The CLI and GUI are adapters over the same engine; neither implements a second processing pipeline. ADB command execution and remote file verification live in android.py; inventory accounting and audit/report file generation live in reports.py.
+The engine owns media inventory, Takeout extraction and organization, date resolution, metadata writing and verification, filesystem timestamp synchronization, SQLite checkpoints and workflow orchestration. Startup recovery diagnostics and terminal summaries are kept in cli.py. The CLI and GUI are adapters over the same engine; neither implements a second processing pipeline. ADB command execution and remote file verification live in android.py; inventory accounting and audit/report file generation live in reports.py.
 
 The Takeout and ordinary-folder workflows share date and metadata operations where appropriate. Android transfer remains independent and does not trigger unrelated date repair.
 
