@@ -15,7 +15,7 @@ from gtmo import engine as GTMO
 from gtmo.store import StateStore as PackageStateStore
 from gtmo.tools import (
     ComponentArtifact, ComponentInstallError, ComponentManager,
-    OfficialComponentProvider, PlatformTarget, _ApprovedRedirectHandler,
+    ExifToolImpl, OfficialComponentProvider, PlatformTarget, SevenZipImpl, _ApprovedRedirectHandler,
     _find_exiftool_sha256, _select_sdk_platform_tools,
     application_data_dir, detect_platform, executable_name,
 )
@@ -52,6 +52,19 @@ class PlatformDetectionTests(unittest.TestCase):
     def test_executable_name_only_adds_windows_suffix(self):
         self.assertEqual(executable_name("adb", PlatformTarget("windows", "x86_64")), "adb.exe")
         self.assertEqual(executable_name("adb", PlatformTarget("linux", "x86_64")), "adb")
+
+
+class ExternalToolRunnerTests(unittest.TestCase):
+    def test_exiftool_and_7zip_share_the_same_process_runner(self):
+        completed = type("Completed", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+        with patch("gtmo.tools.subprocess.run", return_value=completed) as run:
+            self.assertEqual(SevenZipImpl(Path("7z"))._run(["l"]).stdout, "ok")
+            self.assertEqual(ExifToolImpl(Path("exiftool"))._run(["-ver"]).stdout, "ok")
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertFalse(call.kwargs["shell"])
+            self.assertEqual(call.kwargs["encoding"], "utf-8")
+            self.assertEqual(call.kwargs["errors"], "replace")
 
 
 class ComponentManagerTests(unittest.TestCase):
