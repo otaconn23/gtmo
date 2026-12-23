@@ -1,3 +1,12 @@
+## 5.7.0-beta.5 — Leaner processing architecture
+
+- Move interactive CLI prompts, menu routing and terminal summaries into `gtmo/cli.py`.
+- Move ADB command execution, host-server recovery, remote inspection and batched verification into `gtmo/android.py`; preserve engine-owned transfer plans, workflow sequencing and SQLite checkpoints.
+- Move inventory accounting, unified audit exports and workflow report generation into `gtmo/reports.py`.
+- Move ExifTool and 7-Zip protocols and implementations into `gtmo/tools.py` alongside platform discovery and verified external-component management.
+- Keep one shared media-processing engine for the GUI and CLI; preserve Google Takeout, ordinary-folder date repair, surplus-media accounting, preview/live validation and verified-before-delete Android safety.
+- Keep Windows and Linux as the only supported desktop build targets.
+
 ## 5.7.0-beta.4 — Leaner package and Windows/Linux builds
 
 - Move the application package to the repository root as gtmo/, removing the unnecessary src/ wrapper; group regression and desktop tests under tests/ and project notes under docs/.
