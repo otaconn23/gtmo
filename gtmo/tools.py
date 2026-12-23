@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import re
 import shutil
 import stat
@@ -15,9 +16,11 @@ import tempfile
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Protocol
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
@@ -904,26 +907,9 @@ class OfficialComponentProvider:
         return installation.executable_path
 
 
-
-"""External executable protocols and adapters used by GTMO workflows."""
-
-from __future__ import annotations
-
-import json
-import os
-import re
-import subprocess
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
-from typing import Callable, Optional, Protocol
-
-
 class SevenZip(Protocol):
     def list_archive(self, archive: Path) -> list[dict]: ...
     def extract(self, archive: Path, dest: Path) -> bool: ...
-
 
 class ExifTool(Protocol):
     def read_dates(self, paths: list[Path],
@@ -933,8 +919,6 @@ class ExifTool(Protocol):
 
 
 @dataclass
-
-
 class SevenZipImpl:
     exe: Path
     create_no_window: bool = True
@@ -973,6 +957,8 @@ class SevenZipImpl:
 # Date tags read in every available metadata group. ExifTool's -a and -G1
 # options are essential: without them, same-named EXIF/IPTC/XMP tags can hide
 # one another and a correct first value can mask stale values elsewhere.
+
+
 EMBEDDED_DATE_TAGS = (
     "DateTimeOriginal", "CreateDate", "ModifyDate", "DateTimeDigitized",
     "DateCreated", "TimeCreated", "DigitalCreationDate", "DigitalCreationTime",
@@ -982,8 +968,6 @@ EMBEDDED_DATE_TAGS = (
 
 
 @dataclass
-
-
 class ExifToolImpl:
     exe: Path
     chunk_size: int = 500
@@ -1285,11 +1269,6 @@ class ExifToolImpl:
             failed.update(self._write_direct(group, is_video, on_progress))
         return failed
 
-
-EMBEDDED_DATE_TAGS = (
-    "DateTimeOriginal", "CreateDate", "ModifyDate", "DateTimeDigitized",
-    "DateCreated", "TimeCreated", "DigitalCreationDate", "DigitalCreationTime",
-    "MediaCreateDate", "MediaModifyDate", "TrackCreateDate", "TrackModifyDate",
-    "CreationDate", "SubSecDateTimeOriginal", "SubSecCreateDate", "SubSecModifyDate",
-)
-
+# ═══════════════════════════════════════════════════════════════════════════
+# UTILITY FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════
