@@ -188,7 +188,7 @@ class ComponentManagerTests(unittest.TestCase):
             base = Path(temp)
             archive_path = base / "release.zip"
             digest = self._archive(archive_path)
-            from GTMO.tools import _sha1_file
+            from gtmo.tools import _sha1_file
             sha1 = _sha1_file(archive_path)
 
             def downloader(url, destination, limit, hosts):
