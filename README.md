@@ -65,7 +65,7 @@ Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a sup
 
 ## Project structure
 
-The Python package lives in gtmo/. The engine coordinates shared media workflows; cli.py owns terminal interaction; app.py owns the compact desktop interface; android.py contains ADB transport; reports.py writes inventory/audit reports; tools.py handles ExifTool, 7-Zip and managed components. Tests are in tests/, documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+The Python package lives in gtmo/. The engine coordinates shared media workflows; takeout.py owns archive inventory and extraction; cli.py owns terminal interaction; app.py owns the compact desktop interface; android.py contains ADB transport; reports.py writes inventory/audit reports; tools.py handles ExifTool, 7-Zip and managed components. Tests are in tests/, documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
 The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
