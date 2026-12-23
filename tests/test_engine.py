@@ -54,6 +54,26 @@ class PlatformDetectionTests(unittest.TestCase):
         self.assertEqual(executable_name("adb", PlatformTarget("linux", "x86_64")), "adb")
 
 
+class CliIntegerPromptTests(unittest.TestCase):
+    def test_positive_range_zero_and_menu_rules_share_validation(self):
+        from gtmo import cli
+
+        with patch("builtins.input", side_effect=["0", "3"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_positive_int("Batch size", 100), 3)
+            message.assert_called_once()
+
+        with patch("builtins.input", side_effect=["9", "5"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_int_range("Count", 3, 1, 5), 5)
+            message.assert_called_once()
+
+        with patch("builtins.input", return_value="0"):
+            self.assertEqual(cli.prompt_nonnegative_int("Wait", 15), 0)
+
+        with patch("builtins.input", side_effect=["3", "2"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_int("Choice", 1, "1/2"), 2)
+            message.assert_called_once()
+
+
 class ExternalToolRunnerTests(unittest.TestCase):
     def test_exiftool_and_7zip_share_the_same_process_runner(self):
         completed = type("Completed", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
