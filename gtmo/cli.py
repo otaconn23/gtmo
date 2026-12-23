@@ -180,7 +180,6 @@ def prompt_positive_int(label: str, default: int) -> int:
     return _prompt_integer(label, default, minimum=1,
                            invalid_message="Enter a positive whole number.")
 
-
 def prompt_int_range(label: str, default: int, minimum: int, maximum: int) -> int:
     """Read an integer within an inclusive range; Enter accepts the default."""
     return _prompt_integer(
@@ -189,7 +188,6 @@ def prompt_int_range(label: str, default: int, minimum: int, maximum: int) -> in
         invalid_message=f"Enter a whole number from {minimum} to {maximum}.",
     )
 
-
 def prompt_nonnegative_int(label: str, default: int) -> int:
     """Read a non-negative whole number; zero disables the wait."""
     return _prompt_integer(
@@ -197,6 +195,141 @@ def prompt_nonnegative_int(label: str, default: int) -> int:
         invalid_message="Enter zero or a positive whole number of seconds.",
     )
 
+def choose_adb_device(adb_path: Path) -> str:
+    """Select one authorized device; never guess between multiple devices."""
+    ready, unavailable = adb_devices(adb_path)
+    if not ready:
+        if unavailable:
+            say(f"\n  {Y}ADB devices found but not ready:{R}")
+            for serial, state in unavailable:
+                say(f"    {serial}: {state}")
+        raise RuntimeError(
+            "No authorized Android device is connected. Connect the phone, enable USB debugging, "
+            "accept its authorization prompt, and try again."
+        )
+    if len(ready) == 1:
+        serial, details = ready[0]
+        msg(f"Selected Android device: {serial} {details}".strip(), "success")
+        return serial
+    say(f"\n  {C}{B}Authorized Android devices{R}")
+    for index, (serial, details) in enumerate(ready, 1):
+        say(f"    [{index}] {serial} {details}".rstrip())
+    choice = prompt_int("device number", 1, "/".join(str(i) for i in range(1, len(ready) + 1)))
+    serial = ready[choice - 1][0]
+    msg(f"Selected Android device: {serial}", "success")
+    return serial
+
+def print_android_summary(plan: AndroidTransferPlan, mode: str = "PREVIEW") -> None:
+    """Print a compact selection or transfer summary to the terminal."""
+    eligible = [record for record in plan.records if record.selection_status == "eligible"]
+    selected_sources = ", ".join(path.name for path in plan.repair_plan.media_roots) or str(plan.repair_plan.json_index.target_dir)
+    pbul([
+        ("Source root", str(plan.repair_plan.json_index.target_dir)),
+        ("Selected album folder(s)", selected_sources),
+        ("Android device", plan.device_serial),
+        ("Android destination", plan.destination),
+        ("Date cutoff", plan.cutoff_date.isoformat() if plan.cutoff_date else "No limit"),
+        ("Media files scanned", f"{len(plan.records):,}"),
+        ("Eligible for transfer", f"{len(eligible):,}"),
+        ("Excluded by cutoff", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_after_cutoff'):,}"),
+        ("Unknown date excluded", f"{sum(1 for r in plan.records if r.selection_status == 'excluded_unknown_date'):,}"),
+        ("Batch size", f"{plan.initial_batch_size:,}"),
+        ("Automatic transfer loop", "Yes" if plan.transfer_loop_enabled else "No — manual continuation"),
+        ("Wait between batches", f"{plan.inter_batch_wait_seconds:,} seconds" if plan.transfer_loop_enabled else "Not applicable"),
+        ("Audit and summary", str(plan.repair_plan.json_index.target_dir)),
+    ])
+    if mode == "LIVE":
+        pbul([
+            ("Pushed", f"{sum(1 for r in eligible if r.transfer_status == 'pushed'):,}"),
+            ("Already present", f"{sum(1 for r in eligible if r.transfer_status == 'already_present'):,}"),
+            ("Verified and deleted locally", f"{sum(1 for r in eligible if r.source_delete_status == 'deleted_after_verification'):,}"),
+            ("Retained locally", f"{sum(1 for r in eligible if r.source_delete_status != 'deleted_after_verification'):,}"),
+        ])
+
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════
+
+def find_exiftool() -> Optional[Path]:
+    return resolve_tool_path(
+        ["exiftool.exe", "exiftool"], "EXIFTOOL_PATH",
+        Path.home() / "Downloads" / "exiftool"
+    )
+
+def find_7zip() -> Optional[Path]:
+    return resolve_tool_path(
+        ["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH",
+        Path(r"C:\Program Files\7-Zip") if os.name == "nt" else Path("/usr/bin/7z"),
+    )
+
+def prompt_target(default_target: Path) -> Path:
+    """Use the script folder by default; allow an existing folder to be selected."""
+    shown_def = str(default_target).replace(str(Path.home()), "$HOME")
+    while True:
+        try:
+            raw = input(f"  {C}?{R} Target folder [{D}Enter = script folder: {shown_def}{R}]: ").strip()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default_target.resolve()
+        chosen = Path(raw).expanduser()
+        if not chosen.is_absolute():
+            chosen = default_target / chosen
+        chosen = chosen.resolve()
+        if chosen.is_dir():
+            return chosen
+        msg(f"Folder not found or not a directory: {chosen}", "warning")
+
+def prompt_path(label: str, default_path: Optional[Path], tool_type: Optional[str] = None) -> Optional[Path]:
+    """Prompt for an optional tool path; Enter accepts the detected default."""
+    shown_def = str(default_path).replace(str(Path.home()), "$HOME") if default_path else "not found (optional)"
+    try:
+        raw = input(f"  {C}?{R} {label} [{D}{shown_def}{R}]: ").strip()
+    except KeyboardInterrupt:
+        say("\nCancelled.")
+        sys.exit(0)
+    chosen = Path(raw).expanduser().resolve() if raw else default_path
+    if tool_type == "adb":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("adb.exe", "adb"):
+                if (chosen / fn).is_file():
+                    return (chosen / fn).resolve()
+        found = find_adb()
+        if found:
+            return found
+        msg("ADB was not found. Install Android SDK Platform-Tools or provide the adb executable path.", "error")
+        return None
+    if tool_type == "exiftool":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("exiftool.exe", "exiftool"):
+                if (chosen / fn).is_file():
+                    return chosen / fn
+        found = resolve_tool_path(["exiftool.exe", "exiftool"], "EXIFTOOL_PATH", None)
+        if found:
+            return found
+        msg("ExifTool not found; embedded EXIF reading/writing will be unavailable.", "warning")
+        return None
+    if tool_type == "7z":
+        if chosen and chosen.is_file():
+            return chosen
+        if chosen and chosen.is_dir():
+            for fn in ("7z.exe", "7za.exe", "7z"):
+                if (chosen / fn).is_file():
+                    return chosen / fn
+        found = resolve_tool_path(["7z.exe", "7za.exe", "7z"], "SEVENZIP_PATH", None)
+        if found:
+            return found
+        msg("7-Zip not found; using the built-in Python ZIP reader.", "warning")
+        return None
+    return chosen
 
 def prompt_int(label: str, default: int, choices: str) -> int:
     """Read a validated menu choice; Enter accepts the displayed default."""
@@ -206,6 +339,35 @@ def prompt_int(label: str, default: int, choices: str) -> int:
         invalid_message=f"Choose one of: {choices}",
     )
 
+def prompt_bool(label: str, default: bool = True) -> bool:
+    """Read a yes/no answer, showing the default and validating input."""
+    hint = "Y/n" if default else "y/N"
+    while True:
+        try:
+            raw = input(f"  {C}?{R} {label} [{Y}{hint}{R}]: ").strip().lower()
+        except KeyboardInterrupt:
+            say("\nCancelled.")
+            sys.exit(0)
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        msg("Please answer Y or N.", "warning")
+
+def enable_vt():
+    """Enable ANSI colors and cursor/line escape sequences on Windows consoles."""
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            for std_id in (-11, -12):
+                h = k32.GetStdHandle(std_id)
+                mode = ctypes.c_uint32()
+                if k32.GetConsoleMode(h, ctypes.byref(mode)):
+                    k32.SetConsoleMode(h, mode.value | 0x0004)
+        except Exception:
+            pass
 
 def print_summary(config: Config, stats: RunStats, label: str) -> None:
     is_preview = label.startswith("DRY")
