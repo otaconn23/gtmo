@@ -82,7 +82,7 @@ class ExternalToolRunnerTests(unittest.TestCase):
             self.assertEqual(ExifToolImpl(Path("exiftool"))._run(["-ver"]).stdout, "ok")
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
-            self.assertFalse(call.kwargs["shell"])
+            self.assertNotIn("shell", call.kwargs)
             self.assertEqual(call.kwargs["encoding"], "utf-8")
             self.assertEqual(call.kwargs["errors"], "replace")
 
