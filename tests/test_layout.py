@@ -17,6 +17,7 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertTrue((package / "app.py").is_file())
         self.assertTrue((package / "cli.py").is_file())
         self.assertTrue((package / "android.py").is_file())
+        self.assertTrue((package / "takeout.py").is_file())
         self.assertFalse((ROOT / "src").exists())
 
     def test_cli_is_a_separate_adapter_over_the_shared_engine(self):
@@ -37,6 +38,14 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIs(engine.write_metadata_accounting, reports.write_metadata_accounting)
         self.assertIs(engine.write_android_reports, reports.write_android_reports)
         self.assertIs(engine.reconcile_albums, reports.reconcile_albums)
+        from gtmo import takeout
+        self.assertIs(engine.build_manifest, takeout.build_manifest)
+        self.assertIs(engine.write_manifest_files, takeout.write_manifest_files)
+        self.assertIs(engine.extract_archives, takeout.extract_archives)
+        self.assertIs(engine.RecoveryCheckpoint, takeout.RecoveryCheckpoint)
+        self.assertIs(engine.FlattenedAlbumIndex, takeout.FlattenedAlbumIndex)
+        self.assertIs(get_type_hints(takeout.build_manifest)["config"], engine.Config)
+        self.assertIs(get_type_hints(takeout.extract_archives)["config"], engine.Config)
         self.assertEqual(engine.AUDIT_FILE_NAME, reports.AUDIT_FILE_NAME)
         self.assertEqual(engine.SUMMARY_FILE_NAME, reports.SUMMARY_FILE_NAME)
         self.assertIs(get_type_hints(android._inspect_remote_batch)["plan"], engine.AndroidTransferPlan)
@@ -45,9 +54,11 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIs(get_type_hints(cli.print_repair_summary)["plan"], engine.RepairPlan)
         self.assertIs(get_type_hints(reports.reconcile_albums)["sevenzip"], engine.SevenZip)
 
-    def test_android_and_reports_modules_import_independently(self):
+    def test_adapter_and_domain_modules_import_independently(self):
         commands = (
             "import gtmo.android; import gtmo.engine; import gtmo.reports",
+            "import gtmo.takeout; import gtmo.engine",
+            "import gtmo.engine; import gtmo.takeout",
             "import gtmo.reports; import gtmo.android; import gtmo.engine",
             "import gtmo.cli; import gtmo.app; import gtmo.engine",
         )
