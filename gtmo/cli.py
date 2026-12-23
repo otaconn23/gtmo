@@ -161,7 +161,7 @@ def _prompt_integer(
         try:
             raw = input(f"  {C}?{R} {label} [{default}{suffix}]: ").strip()
         except KeyboardInterrupt:
-            say("\\nCancelled.")
+            say("\nCancelled.")
             sys.exit(0)
         if not raw:
             return default
