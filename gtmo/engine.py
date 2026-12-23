@@ -46,8 +46,6 @@ import shutil
 import sys
 import time
 import threading
-import zipfile
-import zlib
 from contextlib import contextmanager
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
