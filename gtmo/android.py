@@ -17,7 +17,6 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 from urllib.parse import quote
 
-from . import engine as _engine
 from .tools import resolve_tool_path
 
 
@@ -508,3 +507,6 @@ def _verify_android_transfer_batch(
         if progress:
             progress.step(len(chunk))
     return first_failure
+
+
+from . import engine as _engine
