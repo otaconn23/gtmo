@@ -1,0 +1,28 @@
+name: Remove temporary development branches
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete temporary branches after merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for branch in refactor/remove-src-wrapper refactor/lean-project-layout; do
+            if gh api --silent "repos/${GH_REPOSITORY}/git/ref/heads/${branch}" >/dev/null 2>&1; then
+              gh api --method DELETE "repos/${GH_REPOSITORY}/git/refs/heads/${branch}" >/dev/null
+              echo "Deleted temporary branch: ${branch}"
+            fi
+          done
