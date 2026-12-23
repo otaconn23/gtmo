@@ -2,44 +2,12 @@
 
 from __future__ import annotations
 
-from . import engine as _engine
-
-
-_ENGINE_ALIASES = [
-    "APP",
-    "G",
-    "AUDIT_FILE_NAME",
-    "AndroidTransferPlan",
-    "AndroidTransferRecord",
-    "Config",
-    "Counter",
-    "INDENT",
-    "MediaItem",
-    "MediaType",
-    "MetadataAccount",
-    "MetadataRecord",
-    "Optional",
-    "Path",
-    "Progress",
-    "R",
-    "RunStats",
-    "SUMMARY_FILE_NAME",
-    "VER",
-    "_album_key",
-    "_filename_aliases",
-    "_item_csv_identity",
-    "csv",
-    "date",
-    "datetime",
-    "defaultdict",
-    "json",
-    "metadata_unique_count",
-    "say",
-    "serialize_embedded_date_fields",
-]
-
-for _name in _ENGINE_ALIASES:
-    globals()[_name] = getattr(_engine, _name)
+import csv
+import json
+from collections import Counter, defaultdict
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
 
 
 def write_preflight_summary(config: Config, stats: RunStats) -> Path:
@@ -585,3 +553,12 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
     ]
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return audit_path, summary_path
+
+
+from .engine import (
+    APP, G, R, INDENT, AUDIT_FILE_NAME, SUMMARY_FILE_NAME, VER,
+    AndroidTransferPlan, AndroidTransferRecord, Config, MediaItem, MediaType,
+    MetadataAccount, MetadataRecord, Progress, RunStats,
+    _album_key, _filename_aliases, _item_csv_identity, metadata_unique_count,
+    say, serialize_embedded_date_fields,
+)
