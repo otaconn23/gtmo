@@ -9,6 +9,11 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
+from .data import _album_key, _filename_aliases, _item_csv_identity, metadata_unique_count
+
+AUDIT_FILE_NAME = "audit.csv"
+SUMMARY_FILE_NAME = "summary.txt"
+
 
 def write_preflight_summary(config: Config, stats: RunStats) -> Path:
     """Write a compact preview with separate Google Photos and Takeout totals."""
@@ -556,9 +561,8 @@ def write_android_reports(plan: AndroidTransferPlan, mode: str) -> tuple[Path, P
 
 
 from .engine import (
-    APP, G, R, INDENT, AUDIT_FILE_NAME, SUMMARY_FILE_NAME, VER,
+    APP, G, R, INDENT, VER,
     AndroidTransferPlan, AndroidTransferRecord, Config, MediaItem, MediaType,
     MetadataAccount, MetadataRecord, Progress, RunStats,
-    _album_key, _filename_aliases, _item_csv_identity, metadata_unique_count,
     say, serialize_embedded_date_fields,
 )
