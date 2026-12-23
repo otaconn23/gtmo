@@ -907,6 +907,19 @@ class OfficialComponentProvider:
         return installation.executable_path
 
 
+def _run_external(executable: Path, args: list[str], create_no_window: bool = True) -> subprocess.CompletedProcess:
+    """Run one external tool with consistent UTF-8 output and hidden Windows console."""
+    flags = subprocess.CREATE_NO_WINDOW if (create_no_window and os.name == "nt") else 0
+    return subprocess.run(
+        [str(executable), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    )
+
+
 class SevenZip(Protocol):
     def list_archive(self, archive: Path) -> list[dict]: ...
     def extract(self, archive: Path, dest: Path) -> bool: ...
@@ -924,11 +937,7 @@ class SevenZipImpl:
     create_no_window: bool = True
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
-        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
-        return subprocess.run(
-            [str(self.exe), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags
-        )
+        return _run_external(self.exe, args, self.create_no_window)
 
     def list_archive(self, archive: Path) -> list[dict]:
         proc = self._run(["l", "-slt", str(archive)])
@@ -977,11 +986,7 @@ class ExifToolImpl:
     last_date_fields: dict[str, dict[str, list[datetime]]] = field(default_factory=dict)
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
-        flags = subprocess.CREATE_NO_WINDOW if (self.create_no_window and os.name == "nt") else 0
-        return subprocess.run(
-            [str(self.exe), *args], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", creationflags=flags
-        )
+        return _run_external(self.exe, args, self.create_no_window)
 
     @staticmethod
     def _parse_dt(val: Optional[str]) -> Optional[datetime]:
