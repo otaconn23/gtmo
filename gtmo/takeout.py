@@ -1723,9 +1723,6 @@ def extract_archives(
     return staging_dirs
 
 
-# ----- Stage 4: Discover Media & Hash -----
-
-
 def discover_archives(target_dir: Path) -> list[Path]:
     """Find Takeout ZIP parts. Numbered volumes are grouped for inventory/progress, not concatenated."""
     return sorted(
