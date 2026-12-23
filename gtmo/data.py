@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 MNF_JSON = "manifest_export.json"
@@ -294,9 +295,6 @@ class Config:
     def manifest_txt(self) -> Path:
         return self.report_dir / MNF_TXT
 
-import re
-from datetime import datetime, timedelta, timezone
-from typing import Optional
 
 
 def parse_taken_dt(raw_val: str, offset_ms: Optional[str] = None) -> Optional[datetime]:
@@ -357,10 +355,6 @@ def extract_filename_date(name: str) -> Optional[datetime]:
             continue
     return None
 
-import re
-from datetime import datetime
-from pathlib import Path, PurePosixPath
-from typing import Optional
 
 def _album_key(value: Optional[str]) -> str:
     return re.sub(r"\s*\(\d+\)\s*$", "", (value or "")).strip().casefold()
@@ -449,8 +443,6 @@ def lookup_csv_date(
     """Compatibility wrapper used by manifest/list generation."""
     return lookup_csv_match(csv_map, name, size, album)[0]
 
-import re
-from pathlib import Path
 
 
 _CANDIDATE_SUFFIXES = (
