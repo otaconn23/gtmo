@@ -10,7 +10,7 @@ GTMO uses a small Python package at the repository root in gtmo/. This keeps app
 | gtmo/app.py | Compact Qt desktop interface |\n| gtmo/cli.py | Terminal prompts, CLI workflows and console presentation |\n| gtmo/android.py | ADB commands, device recovery, batched remote checks and transfer primitives |\n| gtmo/reports.py | Inventory accounting, unified audit exports and workflow summaries |
 | gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
 | gtmo/store.py | SQLite processing state and recovery |
-| gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
+| gtmo/tools.py | Platform integration, ExifTool/7-Zip adapters and managed external components |
 | gtmo/__init__.py | Single runtime version source |
 | gtmo/__main__.py | CLI module entry point |
 | tests/ | Automated regression and desktop smoke tests |
