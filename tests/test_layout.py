@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from typing import get_type_hints
 import unittest
 from pathlib import Path
 
@@ -35,6 +36,8 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIs(engine.write_unified_audit, reports.write_unified_audit)
         self.assertIs(engine.write_metadata_accounting, reports.write_metadata_accounting)
         self.assertIs(engine.write_android_reports, reports.write_android_reports)
+        self.assertIs(get_type_hints(android._inspect_remote_batch)["plan"], engine.AndroidTransferPlan)
+        self.assertIs(get_type_hints(reports.write_android_reports)["plan"], engine.AndroidTransferPlan)
 
     def test_android_and_reports_modules_import_independently(self):
         commands = (
