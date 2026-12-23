@@ -265,7 +265,6 @@ def normalize_android_destination(raw: str) -> str:
 
 def _inspect_remote_batch(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> dict[int, Optional[tuple[int, str]]]:
     """Check destination collisions in groups, avoiding one ADB round-trip per file."""
-    from itertools import islice
     results: dict[int, Optional[tuple[int, str]]] = {}
     # Keep each shell command comfortably below Windows command-line limits.
     for base in range(0, len(records), 20):
@@ -310,7 +309,6 @@ def _request_android_media_scans(plan: AndroidTransferPlan, records: list[Androi
     pending = [r for r in records if r.media_scan_status == "queued"]
     if not pending:
         return
-    from urllib.parse import quote
     scan_uri = "file://" + quote(plan.destination.rstrip("/"), safe="/")
     proc = _engine.adb_shell(
         plan.adb_path, plan.device_serial,
