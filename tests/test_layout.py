@@ -41,6 +41,9 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertEqual(engine.SUMMARY_FILE_NAME, reports.SUMMARY_FILE_NAME)
         self.assertIs(get_type_hints(android._inspect_remote_batch)["plan"], engine.AndroidTransferPlan)
         self.assertIs(get_type_hints(reports.write_android_reports)["plan"], engine.AndroidTransferPlan)
+        self.assertIs(get_type_hints(cli.print_android_summary)["plan"], engine.AndroidTransferPlan)
+        self.assertIs(get_type_hints(cli.print_repair_summary)["plan"], engine.RepairPlan)
+        self.assertIs(get_type_hints(reports.reconcile_albums)["sevenzip"], engine.SevenZip)
 
     def test_android_and_reports_modules_import_independently(self):
         commands = (
