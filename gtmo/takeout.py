@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import zipfile
 import zlib
 from collections import Counter, defaultdict
