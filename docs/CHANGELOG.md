@@ -8,6 +8,8 @@
 - Keep Windows and Linux as the only supported desktop build targets.
 - Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
 - Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
+- Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
+- Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
 
 ## 5.7.0-beta.4 — Leaner package and Windows/Linux builds
 
