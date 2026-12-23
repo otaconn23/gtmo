@@ -1,6 +1,7 @@
 ## 5.7.0-beta.5 — Leaner processing architecture
 
 - Move interactive CLI prompts, menu routing and terminal summaries into `gtmo/cli.py`.
+- Move the startup recovery/target-structure diagnostic into the CLI adapter, leaving inventory and SQLite recovery operations in the engine.
 - Move ADB command execution, host-server recovery, remote inspection and batched verification into `gtmo/android.py`; preserve engine-owned transfer plans, workflow sequencing and SQLite checkpoints.
 - Move inventory accounting, unified audit exports and workflow report generation into `gtmo/reports.py`.
 - Move ExifTool and 7-Zip protocols and implementations into `gtmo/tools.py` alongside platform discovery and verified external-component management.
