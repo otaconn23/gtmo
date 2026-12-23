@@ -27,6 +27,9 @@ class RepositoryLayoutTests(unittest.TestCase):
         from gtmo import android
         self.assertIs(engine.adb_run, android.adb_run)
         self.assertIs(engine._verify_android_transfer_batch, android._verify_android_transfer_batch)
+        from gtmo import tools
+        self.assertIs(engine.ExifToolImpl, tools.ExifToolImpl)
+        self.assertIs(engine.SevenZipImpl, tools.SevenZipImpl)
         from gtmo import reports
         self.assertIs(engine.write_unified_audit, reports.write_unified_audit)
         self.assertIs(engine.write_metadata_accounting, reports.write_metadata_accounting)
