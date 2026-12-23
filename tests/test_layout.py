@@ -27,6 +27,10 @@ class RepositoryLayoutTests(unittest.TestCase):
         from gtmo import android
         self.assertIs(engine.adb_run, android.adb_run)
         self.assertIs(engine._verify_android_transfer_batch, android._verify_android_transfer_batch)
+        from gtmo import reports
+        self.assertIs(engine.write_unified_audit, reports.write_unified_audit)
+        self.assertIs(engine.write_metadata_accounting, reports.write_metadata_accounting)
+        self.assertIs(engine.write_android_reports, reports.write_android_reports)
 
     def test_development_resources_are_outside_the_package(self):
         self.assertTrue((ROOT / "tests").is_dir())
