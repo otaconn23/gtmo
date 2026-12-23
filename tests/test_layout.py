@@ -13,6 +13,8 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertTrue((package / "__main__.py").is_file())
         self.assertTrue((package / "engine.py").is_file())
         self.assertTrue((package / "app.py").is_file())
+        self.assertTrue((package / "cli.py").is_file())
+        self.assertTrue((package / "android.py").is_file())
         self.assertFalse((ROOT / "src").exists())
 
     def test_cli_is_a_separate_adapter_over_the_shared_engine(self):
@@ -22,6 +24,9 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertFalse(hasattr(engine, "main"))
         self.assertTrue(callable(engine.run_pass))
         self.assertTrue(callable(engine.run_android_preview))
+        from gtmo import android
+        self.assertIs(engine.adb_run, android.adb_run)
+        self.assertIs(engine._verify_android_transfer_batch, android._verify_android_transfer_batch)
 
     def test_development_resources_are_outside_the_package(self):
         self.assertTrue((ROOT / "tests").is_dir())
