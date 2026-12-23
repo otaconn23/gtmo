@@ -59,7 +59,7 @@ from typing import Callable, Optional
 from . import __version__
 from .data import (
     extract_filename_date, parse_taken_dt, _candidate_sidecar_names,
-    _album_key, _filename_aliases, _item_csv_identity,
+    _item_csv_identity,
     lookup_csv_date, lookup_csv_match, metadata_unique_count,
     Config, DateSource, DuplicateMode, ListRow, ManifestEntry, ManifestSummary,
     MediaItem, MediaType, MetadataAccount, MetadataRecord, RunPlan, RunStats,
@@ -104,8 +104,6 @@ VER = __version__
 WORKLIST_LOGIC_VERSION = 2
 
 METADATA_CSV_NAME = "metadata.csv"
-AUDIT_FILE_NAME = "audit.csv"
-SUMMARY_FILE_NAME = "summary.txt"
 INDENT = "  "
 PROGRESS_LABEL_WIDTH = 30
 ADB_RECOVERY_ATTEMPTS = 3
