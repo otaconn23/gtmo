@@ -67,7 +67,7 @@ from .data import (
     ERR_WINDOWS_CREATED,
 )
 from .store import StateStore
-from .tools import EMBEDDED_DATE_TAGS, ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
+from .tools import ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
 
 
 class WorkflowCancelled(Exception):
