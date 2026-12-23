@@ -36,6 +36,7 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIs(engine.write_unified_audit, reports.write_unified_audit)
         self.assertIs(engine.write_metadata_accounting, reports.write_metadata_accounting)
         self.assertIs(engine.write_android_reports, reports.write_android_reports)
+        self.assertIs(engine.reconcile_albums, reports.reconcile_albums)
         self.assertEqual(engine.AUDIT_FILE_NAME, reports.AUDIT_FILE_NAME)
         self.assertEqual(engine.SUMMARY_FILE_NAME, reports.SUMMARY_FILE_NAME)
         self.assertIs(get_type_hints(android._inspect_remote_batch)["plan"], engine.AndroidTransferPlan)
