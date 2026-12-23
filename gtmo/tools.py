@@ -6,10 +6,10 @@ import hashlib
 import io
 import json
 import os
-import subprocess
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Optional, Protocol
-from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 
