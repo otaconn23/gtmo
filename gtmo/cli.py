@@ -18,7 +18,7 @@ from .tools import resolve_tool_path
 
 from .engine import (
     B, C, D, G, INDENT, R, RD, VER, W, Y, AUDIT_FILE_NAME, SUMMARY_FILE_NAME, METADATA_CSV_NAME, DateSource, MediaType,
-    AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RunStats,
+    AndroidTransferPlan, Config, DuplicateMode, ExifToolImpl, RepairPlan, RunStats,
     SevenZipImpl, FlattenedAlbumIndex, adb_devices, build_manifest, discover_archives, group_takeout_archives,
     deduplicate_identical_metadata_inventories, find_adb, get_state_store,
     index_metadata_records, load_metadata_records, msg,
