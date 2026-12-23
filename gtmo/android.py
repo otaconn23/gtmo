@@ -218,7 +218,7 @@ def verify_adb_device(adb_path: Path, serial: str) -> None:
         "command -v touch >/dev/null 2>&1 && "
         "command -v stat >/dev/null 2>&1 && echo GTMO_ADB_READY"
     )
-    proc = adb_shell(adb_path, serial, command, timeout=20)
+    proc = _engine.adb_shell(adb_path, serial, command, timeout=20)
     if proc.returncode != 0 or "GTMO_ADB_READY" not in proc.stdout:
         raise RuntimeError(
             "The selected Android device does not expose the required shell tools "
@@ -262,32 +262,6 @@ def normalize_android_destination(raw: str) -> str:
     return normalized.rstrip("/")
 
 
-ZE='; wc -c < {quoted}; "
-        f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
-    )
-    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=180)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Could not inspect Android destination.").strip())
-    if "GTMO_MISSING" in proc.stdout:
-        return None
-    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
-    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
-    if "GTMO_EXISTS" not in proc.stdout or not size_match or not hash_match:
-        raise RuntimeError(f"Android returned an incomplete destination inspection for {remote_path}.")
-    return int(size_match.group(1)), hash_match.group(1).lower()
-
-
-ZE='; wc -c < {quoted}; "
-        f"printf 'GTMO_SHA='; sha256sum {quoted}; else printf 'GTMO_MISSING\\n'; fi"
-    )
-    proc = adb_shell(plan.adb_path, plan.device_serial, command, timeout=240)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "Android file verification failed.").strip())
-    size_match = re.search(r"(?m)^GTMO_SIZE=(\d+)\s*$", proc.stdout)
-    hash_match = re.search(r"(?m)^GTMO_SHA=.*?\b([0-9a-fA-F]{64})\b", proc.stdout)
-    if not size_match or not hash_match:
-        raise RuntimeError(f"Android returned incomplete verification for {remote_path}.")
-    return int(size_match.group(1)), hash_match.group(1).lower()
 
 def _inspect_remote_batch(plan: AndroidTransferPlan, records: list[AndroidTransferRecord]) -> dict[int, Optional[tuple[int, str]]]:
     """Check destination collisions in groups, avoiding one ADB round-trip per file."""
