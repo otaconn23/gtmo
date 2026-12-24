@@ -39,8 +39,6 @@ def detect_platform(system: Optional[str] = None, machine: Optional[str] = None)
     raw_system = (system or sys.platform).strip().lower()
     if raw_system.startswith("win"):
         normalized_system = "windows"
-    elif raw_system in {"darwin", "mac", "macos"}:
-        normalized_system = "macos"
     elif raw_system.startswith("linux"):
         normalized_system = "linux"
     else:
@@ -89,8 +87,6 @@ def application_data_dir(
     if target.system == "windows":
         base = variables.get("LOCALAPPDATA") or variables.get("APPDATA")
         return (Path(base).expanduser() if base else user_home / "AppData" / "Local") / app_name
-    if target.system == "macos":
-        return user_home / "Library" / "Application Support" / app_name
     if target.system == "linux":
         xdg = variables.get("XDG_DATA_HOME")
         if xdg:
@@ -841,7 +837,7 @@ class OfficialComponentProvider:
 
         try:
             xml_bytes = _fetch_bytes(ANDROID_REPOSITORY_URL, ANDROID_HOSTS, 32 * 1024 * 1024)
-            host_os = {"windows": "windows", "macos": "macosx", "linux": "linux"}.get(self.target.system)
+            host_os = {"windows": "windows", "linux": "linux"}.get(self.target.system)
             if not host_os:
                 raise ComponentInstallError(f"ADB is not supported on {self.target.system}.")
             version, trusted_digest, url = _select_sdk_platform_tools(xml_bytes, host_os)
