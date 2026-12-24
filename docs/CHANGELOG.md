@@ -8,7 +8,8 @@
 - Move the optional album reconciliation utility and its report out of the engine; reuse the shared album-key normalization.
 - Move ExifTool and 7-Zip protocols and implementations into `gtmo/tools.py` alongside platform discovery and verified external-component management.
 - Keep one shared media-processing engine for the GUI and CLI; preserve Google Takeout, ordinary-folder date repair, surplus-media accounting, preview/live validation and verified-before-delete Android safety.
-- Keep Windows and Linux as the only supported desktop build targets.
+- Remove macOS-specific platform helpers and keep Windows/Linux as the only supported desktop targets.
+- Add focused regression tests for atomic Takeout extraction, flattened album indexing, SQLite checkpoint recovery and same-device ADB reconnect handling.
 - Add a post-merge cleanup workflow that deletes the two temporary development branches, leaving `main` as the sole branch.
 - Remove the redundant event framework, unused subprocess wrapper and obsolete Android helper functions.
 - Share one terminal dashboard lifecycle across Takeout, date repair and Android CLI workflows.
