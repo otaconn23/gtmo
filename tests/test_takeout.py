@@ -138,6 +138,27 @@ class RecoveryCheckpointTests(unittest.TestCase):
 
 
 class AndroidReconnectTests(unittest.TestCase):
+    def test_restart_accepts_only_the_requested_authorized_device(self):
+        stopped = android.subprocess.CompletedProcess(["adb", "kill-server"], 0, "", "")
+        started = android.subprocess.CompletedProcess(["adb", "start-server"], 0, "daemon started", "")
+        devices = android.subprocess.CompletedProcess(
+            ["adb", "devices", "-l"],
+            0,
+            "List of devices attached\\ndevice-serial device product:dm1q model:SM_S911W\\n",
+            "",
+        )
+
+        with (
+            patch.object(android.subprocess, "run", side_effect=[stopped, started, devices]) as run,
+            patch.object(android.time, "sleep"),
+        ):
+            ready, detail = android._restart_adb_server(Path("adb"), "device-serial")
+
+        self.assertTrue(ready)
+        self.assertEqual(detail, "")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[2].args[0], ["adb", "devices", "-l"])
+
     def test_adb_command_retries_after_server_reconnect(self):
         disconnected = android.subprocess.CompletedProcess(
             ["adb"], 1, "", "cannot connect to 127.0.0.1:5037"
