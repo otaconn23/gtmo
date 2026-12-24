@@ -85,6 +85,36 @@ class AtomicExtractionTests(unittest.TestCase):
             self.assertFalse(destination.with_name(destination.name + ".partial").exists())
 
 
+class TakeoutExtractionIntegrationTests(unittest.TestCase):
+    def test_missing_archive_entries_extract_directly_to_album_and_json_roots(self):
+        media = b"GTMO direct album extraction"
+        sidecar = b'{"photoTakenTime":{"timestamp":"1715697137"}}'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive_path = root / "Takeout-20240514T120000Z-001.zip"
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("Takeout/Google Photos/Summer Trip/IMG_20240514.jpg", media)
+                archive.writestr(
+                    "Takeout/Google Photos/Summer Trip/IMG_20240514.jpg.supplemental-metadata.json",
+                    sidecar,
+                )
+
+            config = takeout.Config(target_dir=root)
+            stage_roots = takeout.extract_archives(config, None, [archive_path])
+
+            self.assertEqual(
+                (root / "Summer Trip" / "IMG_20240514.jpg").read_bytes(),
+                media,
+            )
+            self.assertEqual(
+                (root / "json" / "IMG_20240514.jpg.supplemental-metadata.json").read_bytes(),
+                sidecar,
+            )
+            self.assertTrue(stage_roots)
+            self.assertTrue(all(not stage_root.exists() for stage_root in stage_roots))
+            self.assertFalse(any(path.name.startswith("_stage_") for path in root.iterdir()))
+
+
 class FlattenedAlbumIndexTests(unittest.TestCase):
     def test_index_finds_flattened_media_json_and_legacy_recovery_folders(self):
         with tempfile.TemporaryDirectory() as folder:
