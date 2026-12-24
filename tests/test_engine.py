@@ -30,9 +30,8 @@ class PlatformDetectionTests(unittest.TestCase):
     def test_application_data_paths_follow_platform_conventions(self):
         home = Path("/home/tester")
         normalize = lambda path: str(path).replace("\\", "/")
-        self.assertEqual(
-            with self.assertRaises(ValueError):
-                application_data_dir(target=PlatformTarget("darwin", "arm64"), home=home)
+        with self.assertRaises(ValueError):
+            application_data_dir(target=PlatformTarget("darwin", "arm64"), home=home)
         self.assertEqual(
             normalize(application_data_dir(
                 target=PlatformTarget("linux", "x86_64"),
