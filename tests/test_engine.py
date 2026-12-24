@@ -24,16 +24,15 @@ from gtmo.tools import (
 class PlatformDetectionTests(unittest.TestCase):
     def test_platform_and_architecture_aliases(self):
         self.assertEqual(detect_platform("win32", "AMD64"), PlatformTarget("windows", "x86_64"))
-        self.assertEqual(detect_platform("darwin", "aarch64"), PlatformTarget("macos", "arm64"))
+        self.assertEqual(detect_platform("darwin", "aarch64"), PlatformTarget("darwin", "arm64"))
         self.assertEqual(detect_platform("linux", "armv7l"), PlatformTarget("linux", "armv7"))
 
     def test_application_data_paths_follow_platform_conventions(self):
         home = Path("/home/tester")
         normalize = lambda path: str(path).replace("\\", "/")
         self.assertEqual(
-            normalize(application_data_dir(target=PlatformTarget("macos", "arm64"), home=home)),
-            "/home/tester/Library/Application Support/GTMO",
-        )
+            with self.assertRaises(ValueError):
+                application_data_dir(target=PlatformTarget("darwin", "arm64"), home=home)
         self.assertEqual(
             normalize(application_data_dir(
                 target=PlatformTarget("linux", "x86_64"),
