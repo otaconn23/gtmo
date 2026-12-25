@@ -48,18 +48,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: gtmo-beta4-windows
           path: release-assets
       - name: Verify release asset
         run: test -s release-assets/GTMO.exe
+      - name: Create the Beta 4 source tag
+        run: |
+          git tag -a v5.7.0-beta.4 7a2f989b010b8b7ddf82480b20bbcc2a49ec26f9 -m "GTMO 5.7.0 Beta 4"
+          git push origin refs/tags/v5.7.0-beta.4
       - name: Publish the Beta 4 GitHub release
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: v5.7.0-beta.4
-          target_commitish: 7a2f989b010b8b7ddf82480b20bbcc2a49ec26f9
           name: GTMO 5.7.0 Beta 4
           body_path: docs/releases/v5.7.0-beta.4.md
           prerelease: true
