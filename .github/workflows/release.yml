@@ -1,10 +1,14 @@
 name: Build Windows and Linux release assets
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || github.sha }}
+  cancel-in-progress: false
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
   release:
     types: [published]
 
@@ -13,6 +17,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ github.event_name == 'release' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 5' }}
     name: Build GTMO (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -29,6 +34,9 @@ jobs:
       QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v6
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -51,12 +59,14 @@ jobs:
           retention-days: 14
 
   attach-release-asset:
-    name: Attach native GTMO builds to the published release
+    if: ${{ github.event_name == 'release' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 5' }}
+    name: Publish GTMO release assets
     needs: build
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           pattern: gtmo-*
@@ -64,11 +74,24 @@ jobs:
           merge-multiple: true
       - name: Verify release assets
         run: test -s release-assets/GTMO.exe && test -s release-assets/GTMO-linux-x86_64
-      - name: Upload native executables to the release
+      - name: Prepare Beta 5 release notes
+        if: ${{ github.event_name == 'push' }}
+        run: cp docs/releases/v5.7.0-beta.5.md release-notes.md
+      - name: Preserve existing release notes
+        if: ${{ github.event_name == 'release' }}
+        env:
+          RELEASE_BODY: ${{ github.event.release.body }}
+        run: python -c "import os; from pathlib import Path; Path('release-notes.md').write_text(os.environ.get('RELEASE_BODY', ''), encoding='utf-8')"
+      - name: Publish or update the GitHub release
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ github.event.release.tag_name }}
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || 'v5.7.0-beta.5' }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ github.event_name == 'release' && github.event.release.name || 'GTMO 5.7.0 Beta 5' }}
+          body_path: release-notes.md
+          prerelease: ${{ github.event_name == 'push' || github.event.release.prerelease }}
+          make_latest: ${{ github.event_name == 'push' && 'false' || 'legacy' }}
           files: release-assets/*
           fail_on_unmatched_files: true
           overwrite_files: true
