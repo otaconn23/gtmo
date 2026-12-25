@@ -26,9 +26,9 @@ A compact desktop tool for Google Photos exports and existing photo/video folder
 
 1. Download **Google Photos** from [Google Takeout](https://takeout.google.com/)
 2. Keep every ZIP part together in one folder
-3. Export a reference `metadata.csv` using [Google Photos Toolkit (GPTK)](https://github.com/xob0t/Google-Photos-Toolkit#readme)
+3. Export a reference `metadata.csv` using [Google Photos Toolkit (GPTK)](https://github.com/xob0t/Google-Photos-Toolkit)
 
-**GPTK setup:** install the [Tampermonkey browser extension](https://www.tampermonkey.net/), install the GPTK userscript from its README, open Google Photos and use GPTK's metadata export. Save `metadata.csv` in the same folder as the Takeout ZIP files.
+**GPTK setup:** install the [Tampermonkey browser extension](https://www.tampermonkey.net/), install the [GPTK userscript](https://github.com/xob0t/Google-Photos-Toolkit), open Google Photos and use GPTK's metadata export. Save `metadata.csv` in the same folder as the Takeout ZIP files.
 
 Keep the original ZIP files as your backup. GTMO can read the archives directly; you do not need to extract them first.
 
