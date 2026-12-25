@@ -96,6 +96,7 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: true
 
+  # Beta 4 predates the Linux executable and remains a Windows-only release.
   build-beta4-windows:
     if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 4' }}
     name: Build GTMO Beta 4 (Windows x64)
