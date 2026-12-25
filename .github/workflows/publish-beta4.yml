@@ -58,6 +58,8 @@ jobs:
         run: test -s release-assets/GTMO.exe
       - name: Create the Beta 4 source tag
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a v5.7.0-beta.4 7a2f989b010b8b7ddf82480b20bbcc2a49ec26f9 -m "GTMO 5.7.0 Beta 4"
           git push origin refs/tags/v5.7.0-beta.4
       - name: Publish the Beta 4 GitHub release
