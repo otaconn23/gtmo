@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    if: ${{ github.event_name == 'release' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 4' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 5' }}
+    if: ${{ (github.event_name == 'release' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 4' || github.event.head_commit.message == 'Publish GTMO 5.7.0 Beta 5') && (matrix.os == 'windows-latest' || (github.event_name == 'release' && github.event.release.tag_name != 'v5.7.0-beta.4') || (github.event_name == 'push' && github.event.head_commit.message != 'Publish GTMO 5.7.0 Beta 4')) }}
     name: Build GTMO (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -29,7 +29,6 @@ jobs:
           - os: ubuntu-22.04
             artifact: gtmo-linux
             asset: GTMO-linux-x86_64
-    if: ${{ matrix.os == 'windows-latest' || (github.event_name == 'push' && github.event.head_commit.message != 'Publish GTMO 5.7.0 Beta 4') || (github.event_name == 'release' && github.event.release.tag_name != 'v5.7.0-beta.4') }}
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
