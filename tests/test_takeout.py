@@ -138,11 +138,14 @@ class FlattenedAlbumIndexTests(unittest.TestCase):
             found_media = index.find_media("Summer Trip", photo.name)
             self.assertEqual(len(found_media), 1)
             self.assertTrue(found_media[0].samefile(photo))
-            self.assertIn(sidecar, index.find_json(sidecar.name))
-            self.assertEqual(index.album_dirs["summer trip"], album)
+            found_sidecars = index.find_json(sidecar.name)
+            self.assertEqual(len(found_sidecars), 1)
+            self.assertTrue(found_sidecars[0].samefile(sidecar))
+            self.assertTrue(index.album_dirs["summer trip"].samefile(album))
             self.assertEqual([path.name for path in index.stage_dirs], ["_stage_legacy"])
             self.assertEqual([path.name for path in index.takeout_dirs], ["Takeout-legacy"])
-            self.assertEqual(index.metadata_files, [root / "metadata.csv"])
+            self.assertEqual(len(index.metadata_files), 1)
+            self.assertTrue(index.metadata_files[0].samefile(root / "metadata.csv"))
 
 
 class RecoveryCheckpointTests(unittest.TestCase):
