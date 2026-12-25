@@ -13,6 +13,7 @@ MNF_JSON = "manifest_export.json"
 MNF_CSV = "manifest_export.csv"
 MNF_TXT = "manifest_export_summary.txt"
 STATE_DB_NAME = "state.db"
+METADATA_CSV_NAME = "metadata.csv"
 
 PHOTO_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
