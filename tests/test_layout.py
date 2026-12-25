@@ -1,6 +1,6 @@
 import subprocess
 import sys
-from typing import get_type_hints
+from typing import get_args, get_type_hints
 import unittest
 from pathlib import Path
 
@@ -52,7 +52,7 @@ class RepositoryLayoutTests(unittest.TestCase):
         self.assertIs(get_type_hints(reports.write_android_reports)["plan"], engine.AndroidTransferPlan)
         self.assertIs(get_type_hints(cli.print_android_summary)["plan"], engine.AndroidTransferPlan)
         self.assertIs(get_type_hints(cli.print_repair_summary)["plan"], engine.RepairPlan)
-        self.assertIs(get_type_hints(reports.reconcile_albums)["sevenzip"], engine.SevenZip)
+        self.assertIn(engine.SevenZip, get_args(get_type_hints(reports.reconcile_albums)["sevenzip"]))
 
     def test_adapter_and_domain_modules_import_independently(self):
         commands = (

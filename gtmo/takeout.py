@@ -824,6 +824,10 @@ def _member_album_keys(rel: Path) -> list[str]:
     album = _album_from_directory_components(list(rel.parts[:-1]))
     return [album.casefold()] if album else []
 
+def _member_album_name(rel: Path) -> str:
+    """Return the original album spelling for the flattened output folder."""
+    return _album_from_directory_components(list(rel.parts[:-1])) or "Unsorted"
+
 
 def _json_collision_alias(filename: str) -> str:
     """Normalize unique_dest collision suffixes such as name_1.json/name (1).json."""
@@ -1483,7 +1487,7 @@ def extract_archives(
                     if ext == ".json":
                         final_dest = config.target_dir / "json" / rel.name
                     else:
-                        album_name = album_keys[0] if album_keys else "Unsorted"
+                        album_name = _member_album_name(rel)
                         final_dest = config.target_dir / album_name / rel.name
                     final_dest.parent.mkdir(parents=True, exist_ok=True)
                     if final_dest.exists():
@@ -1521,7 +1525,7 @@ def extract_archives(
                 if ext == ".json":
                     dest = config.target_dir / "json" / rel.name
                 else:
-                    album_name = album_keys[0] if album_keys else "Unsorted"
+                    album_name = _member_album_name(rel)
                     dest = config.target_dir / album_name / rel.name
                 pending_extractions.append((archive, member.filename, dest))
                 if ext == ".json":
@@ -1621,7 +1625,7 @@ def extract_archives(
             if rel_missing is None:
                 continue
             album_keys_missing = _member_album_keys(rel_missing)
-            album_missing = album_keys_missing[0] if album_keys_missing else "Unsorted"
+            album_missing = _member_album_name(rel_missing)
             missing_examples.append(str(config.target_dir / album_missing / rel_missing.name))
         msg(
             f"Extracting {len(pending_extractions):,} genuinely missing archive entries. "

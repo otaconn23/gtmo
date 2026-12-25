@@ -174,7 +174,7 @@ class AndroidReconnectTests(unittest.TestCase):
         devices = android.subprocess.CompletedProcess(
             ["adb", "devices", "-l"],
             0,
-            "List of devices attached\\ndevice-serial device product:dm1q model:SM_S911W\\n",
+            "List of devices attached\ndevice-serial device product:dm1q model:SM_S911W\n",
             "",
         )
 
