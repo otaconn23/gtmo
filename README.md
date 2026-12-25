@@ -4,7 +4,7 @@
 
 **Organize media · Repair dates · Transfer to Android**
 
-A compact desktop tool for Google Photos exports and existing photo/video folders
+A compact desktop utility for Google Photos exports and existing photo and video folders.
 
 [**Download**](https://github.com/otaconn23/gtmo/releases) · [How it works](#how-it-works) · [Changelog](docs/CHANGELOG.md)
 
@@ -14,71 +14,83 @@ A compact desktop tool for Google Photos exports and existing photo/video folder
 
 ## Choose a workflow
 
-| Google Takeout | Existing media folder |
-|---|---|
-| Organize an export and restore dates | Scan and repair dates in a folder you already have |
-| Rebuild album folders | Keep the existing folder structure |
-| Match files with Google Photos metadata | Use available file metadata, sidecars and filenames |
+GTMO has two separate workflows. Choose the one that matches the media you want to work with.
 
-## What you need
+### 1. Google Takeout export
 
-### Google Takeout
+Choose this option to organize a Google Photos export downloaded through Google Takeout.
 
-1. Download **Google Photos** from [Google Takeout](https://takeout.google.com/)
-2. Keep every ZIP part together in one folder
-3. Export a reference `metadata.csv` using [Google Photos Toolkit (GPTK)](https://github.com/xob0t/Google-Photos-Toolkit)
+1. Download your Google Photos library from [Google Takeout](https://takeout.google.com/).
+2. Keep all numbered ZIP parts together in one folder. GTMO can read the archives directly, so you do not need to extract them first.
+3. Export a reference `metadata.csv` using [Google Photos Toolkit (GPTK)](https://github.com/xob0t/Google-Photos-Toolkit). Save the file in the same folder as the Takeout ZIP files.
 
-**GPTK setup:** install the [Tampermonkey browser extension](https://www.tampermonkey.net/), install the [GPTK userscript](https://github.com/xob0t/Google-Photos-Toolkit), open Google Photos and use GPTK's metadata export. Save `metadata.csv` in the same folder as the Takeout ZIP files.
+**GPTK setup:** Install the [Tampermonkey browser extension](https://www.tampermonkey.net/), then install the [GPTK userscript](https://github.com/xob0t/Google-Photos-Toolkit). Open Google Photos, run the metadata export and save the resulting `metadata.csv` beside your Takeout archives.
 
-Keep the original ZIP files as your backup. GTMO can read the archives directly; you do not need to extract them first.
+**What this workflow does**
 
-### Existing photo/video folder
+- Inventories the Takeout archives, media files and JSON sidecars.
+- Matches media with available Google Photos reference data.
+- Extracts media and rebuilds album folders.
+- Resolves and repairs dates using reference data, sidecars, filenames and embedded metadata.
+- Keeps unmatched and additional media in the inventory and processing workflow.
 
-Select the folder containing the media you want to scan
+Keep the original Takeout ZIP files as your backup.
 
-- No Takeout export or `metadata.csv` required
-- A reference `metadata.csv` and JSON sidecars can improve date matching when available
-- GTMO scans supported photo and video formats, including subfolders
+### 2. Existing photo/video folder
 
-**Limitations:** this workflow repairs dates; it does not extract ZIPs, rebuild Google Photos albums or recreate missing media. It cannot determine a reliable capture date when no usable date source exists. Unresolved files are reported rather than assigned a guessed date.
+Choose this option when your photos and videos are already in a folder on your computer and you want to scan or repair dates without processing a Google Takeout export.
 
-## How it works
+Select the folder containing the media you want to scan.
 
-1. **Inventory** — find media, archives and sidecars
-2. **Match** — connect files to CSV records and JSON sidecars when available
-3. **Resolve dates** — use reference data, filenames and embedded metadata
-4. **Repair** — write and verify supported media dates
-5. **Sync** — update filesystem timestamps
+- No Takeout export or reference `metadata.csv` is required.
+- An optional reference `metadata.csv` and JSON sidecars can improve date matching when available.
+- GTMO scans supported photo and video formats, including files in subfolders.
+- GTMO repairs dates while keeping your existing folder structure.
 
-Takeout processing also extracts media and rebuilds album folders. Existing-folder processing leaves your folder structure in place.
+**Limitations:** This workflow does not extract Takeout archives, rebuild Google Photos albums or recreate missing media. When no reliable capture date can be determined, GTMO reports the file as unresolved rather than assigning a guessed date.
 
 ## Transfer to Android
 
-Choose **Transfer to Android** to send a folder or album to a connected Android device
+Transfer to Android is a separate action. It is not a third source workflow. Choose a folder or album, connect your Android device and select the destination.
 
-- Preview files and conflicts
-- Transfer in batches
-- Verify files on the device
-- Keep local originals if verification fails
+- Preview the files and destination conflicts before transferring.
+- Transfer media in batches using Android Debug Bridge (ADB).
+- Verify files on the device.
+- Keep local originals when transfer verification fails.
+
+## How it works
+
+For date repair, GTMO uses a shared processing pipeline:
+
+1. **Inventory** supported media, archives and sidecars.
+2. **Match** files with available reference records and metadata.
+3. **Resolve dates** using the available evidence.
+4. **Repair** supported media dates and verify the changes.
+5. **Sync timestamps** with the resolved capture dates.
+
+The Google Takeout workflow also extracts media and rebuilds album folders. The existing-folder workflow leaves the folder structure in place.
 
 ## Download and run
 
-[**Download the latest release**](https://github.com/otaconn23/gtmo/releases)
+[**Download GTMO from GitHub Releases**](https://github.com/otaconn23/gtmo/releases)
 
-GTMO is in beta. Download availability varies by release and platform. The desktop build includes its Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and managed by GTMO when needed.
+Download the build listed for your platform. GTMO is distributed as a single application file with its Python and Qt runtime included.
+
+ExifTool and Android Platform-Tools are obtained from their official publishers when a workflow first needs them. GTMO verifies the downloads and caches the tools for later use. The first use of a workflow that needs one of these tools requires an internet connection. ADB setup also requires acceptance of the applicable Android SDK licence terms.
+
+GTMO is currently in beta. Keep your original media and Takeout archives until you have reviewed the results.
 
 ## First run
 
-1. Choose a workflow
-2. Select its source folder
-3. Review the preview and unresolved items
-4. Run when the planned changes look right
-
-Keep your original media and Takeout archives until you have checked the results.
+1. Launch GTMO.
+2. Choose **1. Google Takeout export** or **2. Existing photo/video folder**.
+3. Select the source folder.
+4. Review the preview, planned changes and unresolved items.
+5. Start the operation after checking the preview.
 
 ## Developer
 
-Requires Python 3.10+
+Requires Python 3.10 or later.
 
 ```bash
 python -m pip install -e .
