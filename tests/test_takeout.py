@@ -135,7 +135,9 @@ class FlattenedAlbumIndexTests(unittest.TestCase):
 
             index = takeout.FlattenedAlbumIndex(root)
 
-            self.assertEqual(index.find_media("Summer Trip", photo.name), [photo])
+            found_media = index.find_media("Summer Trip", photo.name)
+            self.assertEqual(len(found_media), 1)
+            self.assertTrue(found_media[0].samefile(photo))
             self.assertIn(sidecar, index.find_json(sidecar.name))
             self.assertEqual(index.album_dirs["summer trip"], album)
             self.assertEqual([path.name for path in index.stage_dirs], ["_stage_legacy"])
