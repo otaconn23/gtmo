@@ -31,7 +31,8 @@ jobs:
       - name: Build standalone executable
         run: python build.py
       - name: Verify Windows executable
-        run: python -c "from pathlib import Path; p=Path('dist/GTMO.exe'); assert p.is_file() and p.stat().st_size > 10_000_000, f'Missing or incomplete build: {p}'; print(f'{p}: {p.stat().st_size:,} bytes')"
+        run: |
+          python -c "from pathlib import Path; p=Path('dist/GTMO.exe'); assert p.is_file() and p.stat().st_size > 10_000_000, f'Missing or incomplete build: {p}'; print(f'{p}: {p.stat().st_size:,} bytes')"
       - uses: actions/upload-artifact@v4
         with:
           name: gtmo-beta4-windows
