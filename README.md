@@ -2,96 +2,87 @@
 
 # GTMO
 
-**Organize media. Repair dates. Transfer to Android.**
+**Organize media · Repair dates · Transfer to Android**
 
-One focused desktop utility for Google Takeout exports and everyday photo/video folders.
+A compact desktop tool for Google Photos exports and existing photo/video folders
 
-[**Download GTMO**](https://github.com/otaconn23/gtmo/releases) · [Documentation](docs/gui.md) · [Changelog](docs/CHANGELOG.md)
+[**Download**](https://github.com/otaconn23/gtmo/releases) · [How it works](#how-it-works) · [Changelog](docs/CHANGELOG.md)
 
-![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-526579)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
-![Status](https://img.shields.io/badge/status-Beta-d69b35)
+![Status](https://img.shields.io/badge/status-beta-d69b35)
 
 </div>
 
-## Choose what you're working with
+## Choose a workflow
 
-| Google Takeout export | Existing media folder |
+| Google Takeout | Existing media folder |
 |---|---|
-| Organize an export, rebuild album folders and reconcile Google Photos metadata. | Scan and repair an ordinary photo/video folder. No Takeout export or `metadata.csv` required. |
-| Inventory ZIP parts, resume extraction and account for every discovered media file. | Resolve dates from filenames, sidecars, reference CSV data and embedded metadata. |
+| Organize an export and restore dates | Scan and repair dates in a folder you already have |
+| Rebuild album folders | Keep the existing folder structure |
+| Match files with Google Photos metadata | Use available file metadata, sidecars and filenames |
 
-Both workflows share the same date-resolution and metadata-writing engine.
+## What you need
+
+### Google Takeout
+
+1. Download **Google Photos** from [Google Takeout](https://takeout.google.com/)
+2. Keep every ZIP part together in one folder
+3. Export a reference `metadata.csv` using [Google Photos Toolkit (GPTK)](https://github.com/xob0t/Google-Photos-Toolkit#readme)
+
+**GPTK setup:** install the [Tampermonkey browser extension](https://www.tampermonkey.net/), install the GPTK userscript from its README, open Google Photos and use GPTK's metadata export. Save `metadata.csv` in the same folder as the Takeout ZIP files.
+
+Keep the original ZIP files as your backup. GTMO can read the archives directly; you do not need to extract them first.
+
+### Existing photo/video folder
+
+Select the folder containing the media you want to scan
+
+- No Takeout export or `metadata.csv` required
+- A reference `metadata.csv` and JSON sidecars can improve date matching when available
+- GTMO scans supported photo and video formats, including subfolders
+
+**Limitations:** this workflow repairs dates; it does not extract ZIPs, rebuild Google Photos albums or recreate missing media. It cannot determine a reliable capture date when no usable date source exists. Unresolved files are reported rather than assigned a guessed date.
+
+## How it works
+
+1. **Inventory** — find media, archives and sidecars
+2. **Match** — connect files to CSV records and JSON sidecars when available
+3. **Resolve dates** — use reference data, filenames and embedded metadata
+4. **Repair** — write and verify supported media dates
+5. **Sync** — update filesystem timestamps
+
+Takeout processing also extracts media and rebuilds album folders. Existing-folder processing leaves your folder structure in place.
 
 ## Transfer to Android
 
-Send photos and videos to a connected Android device using ADB.
+Choose **Transfer to Android** to send a folder or album to a connected Android device
 
-- Preview the transfer scope, destination and conflicts.
-- Transfer and verify files in batches.
-- Keep local originals unless remote verification succeeds.
+- Preview files and conflicts
+- Transfer in batches
+- Verify files on the device
+- Keep local originals if verification fails
 
-Android transfer is a separate workflow; it does not run unrelated date-repair work.
+## Download and run
 
-## Download
+[**Download the latest release**](https://github.com/otaconn23/gtmo/releases)
 
-**[Get GTMO from GitHub Releases →](https://github.com/otaconn23/gtmo/releases)**
+GTMO is in beta. Download availability varies by release and platform. The desktop build includes its Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and managed by GTMO when needed.
 
-GTMO is currently in beta. Each release page lists the downloads available for that version and platform. Windows x64 and Linux x86_64 are the supported desktop targets; older beta releases may not include both builds.
+## First run
 
-The desktop app is distributed as a single executable with its Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically when first needed. An internet connection is required for the first download of each component.
+1. Choose a workflow
+2. Select its source folder
+3. Review the preview and unresolved items
+4. Run when the planned changes look right
 
-On Linux, make the downloaded file executable before launching it:
+Keep your original media and Takeout archives until you have checked the results.
 
-```bash
-chmod +x GTMO-linux-x86_64
-./GTMO-linux-x86_64
-```
+## Developer
 
-## Before your first run
-
-GTMO can make changes to media metadata and transfer files. Start with a copy of a small collection:
-
-1. Choose **Google Takeout export** or **Existing photo/video folder**.
-2. Select the source folder.
-3. Review the preview, planned changes and unresolved items.
-4. Run the workflow only when the preview looks right.
-
-Keep your original media and Takeout export until you have checked the results.
-
-## Safety
-
-- Every discovered Takeout media file stays accounted for, including unmatched and surplus files.
-- Preview changes before live processing.
-- SQLite stores processing and recovery state.
-- JSON sidecar archival is separate from date correction.
-- Local files are retained when Android transfer verification fails.
-
-## Run from source
-
-Requires Python 3.10 or newer.
+Requires Python 3.10+
 
 ```bash
 python -m pip install -e .
 python run.py
 ```
 
-To use the command-line interface:
-
-```bash
-python -m gtmo
-```
-
-To build a native executable on Windows or Linux:
-
-```bash
-python -m pip install -e ".[build]"
-python build.py
-```
-
-## Project documentation
-
-- [Desktop interface](docs/gui.md)
-- [Architecture and project structure](docs/architecture.md)
-- [Version history](docs/CHANGELOG.md)
-- [Third-party notices](NOTICE.md)
+[Desktop guide](docs/gui.md) · [Architecture](docs/architecture.md) · [Changelog](docs/CHANGELOG.md) · [Third-party notices](NOTICE.md)
