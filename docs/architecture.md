@@ -2,27 +2,30 @@
 
 ## Repository layout
 
-GTMO uses a small Python package under src/gtmo. This keeps application modules out of the repository root without creating a deep package hierarchy.
+GTMO uses a small Python package at the repository root in gtmo/. This keeps application modules out of the repository root without creating a deep package hierarchy.
 
 | Location | Responsibility |
 |---|---|
-| src/gtmo/engine.py | Shared processing engine, Takeout and folder workflows, Android transfer and CLI |
-| src/gtmo/app.py | Compact Qt desktop interface |
-| src/gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
-| src/gtmo/store.py | SQLite processing state and recovery |
-| src/gtmo/tools.py | Platform integration, subprocesses, ExifTool and ADB component management |
-| src/gtmo/events.py | Cancellation and UI-neutral workflow events |
-| src/gtmo/__init__.py | Single runtime version source |
-| src/gtmo/__main__.py | CLI module entry point |
+| gtmo/engine.py | Shared media workflows, date repair, orchestration and recovery |
+| gtmo/takeout.py | ZIP inventory, manifest caching, album indexing and resumable extraction |
+| gtmo/app.py | Compact Qt desktop interface |
+| gtmo/cli.py | Terminal prompts, startup diagnostics and CLI presentation |
+| gtmo/android.py | ADB commands, device recovery, batched remote checks and transfer primitives |
+| gtmo/reports.py | Inventory accounting, Takeout reconciliation, unified audit exports and workflow summaries |
+| gtmo/data.py | Media models, date parsing, metadata matching and sidecar naming |
+| gtmo/store.py | SQLite processing state and recovery |
+| gtmo/tools.py | Platform integration, ExifTool/7-Zip adapters and managed external components |
+| gtmo/__init__.py | Single runtime version source |
+| gtmo/__main__.py | CLI module entry point |
 | tests/ | Automated regression and desktop smoke tests |
 | docs/ | Architecture, interface and release documentation |
 | .github/workflows/ | GitHub Actions CI and release automation |
 
-The root is reserved for the README, build configuration, build script, licensing notices and Git configuration.
+The root contains the README, build configuration, native build script, desktop launcher, licensing notices and Git configuration.
 
 ## Design boundaries
 
-The engine owns media inventory, Takeout extraction and organization, date resolution, metadata writing and verification, filesystem timestamp synchronization, SQLite checkpoints and Android transfer. The GUI calls the same engine functions; it does not implement a second processing pipeline.
+The engine orchestrates media inventory, Takeout archive extraction and album organization, date resolution, metadata writing and verification, filesystem timestamp synchronization, SQLite checkpoints and shared workflow sequencing. Startup recovery diagnostics and terminal summaries are kept in cli.py. The CLI and GUI are adapters over the same engine; neither implements a second processing pipeline. ADB command execution and remote file verification live in android.py; ZIP inventory and extraction live in takeout.py; inventory accounting, Takeout reconciliation and audit/report file generation live in reports.py.
 
 The Takeout and ordinary-folder workflows share date and metadata operations where appropriate. Android transfer remains independent and does not trigger unrelated date repair.
 
@@ -30,13 +33,13 @@ Modules are grouped by responsibility. Avoid creating extra modules for isolated
 
 ## Versioning
 
-The runtime version is defined once as gtmo.__version__ in src/gtmo/__init__.py. Build metadata reads that value. Each published release has its own immutable Git tag and matching file in docs/releases/.
+The runtime version is defined once as gtmo.__version__ in gtmo/__init__.py. Build metadata reads that value. Each published release has its own immutable Git tag and matching file in docs/releases/.
 
-## Windows executable
+## Native desktop builds
 
-build.py builds a one-file Windows executable with PyInstaller. Python and Qt are embedded. ExifTool and Android Debug Bridge are managed separately: GTMO downloads them from their official publishers, verifies them and caches them in the user's application-data directory on first use. This avoids shipping two large external tool distributions inside every application update while keeping installation automatic. PyInstaller extracts those resources automatically into a private temporary runtime directory at launch.
+build.py builds a native one-file desktop executable with PyInstaller on Windows or Linux. Python and Qt are embedded. ExifTool and Android Debug Bridge are managed separately: GTMO downloads them from their official publishers, verifies them and caches them in the user's application-data directory on first use. This avoids shipping two large external tool distributions inside every application update while keeping installation automatic. PyInstaller extracts those resources automatically into a private temporary runtime directory at launch.
 
-The build uses the Qt Essentials distribution rather than the full PySide6 Addons distribution because the current interface uses QtCore, QtGui and QtWidgets. ExifTool and ADB are not embedded; the desktop app manages their verified downloads and cache. These packaging choices remain covered by cross-platform desktop smoke tests.
+The build uses the Qt Essentials distribution rather than the full PySide6 Addons distribution because the current interface uses QtCore, QtGui and QtWidgets. ExifTool and ADB are not embedded; the desktop app manages their verified downloads and cache. These packaging choices remain covered by Windows and Linux desktop smoke tests. macOS is not a supported target.
 
 ## Safety and performance invariants
 
@@ -54,6 +57,6 @@ The build uses the Qt Essentials distribution rather than the full PySide6 Addon
     python -m pip install -e .
     python -m unittest discover -s tests -p "test_*.py" -v
     python -m gtmo
-    python -m gtmo.app
+    python run.py
     python -m pip install -e ".[build]"
     python build.py

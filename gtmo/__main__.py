@@ -1,6 +1,7 @@
 """Command-line entry point for ``python -m gtmo``."""
 
-from .engine import main, pause_before_exit
+from .cli import main, pause_before_exit
+
 
 if __name__ == "__main__":
     try:

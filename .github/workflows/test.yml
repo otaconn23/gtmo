@@ -6,14 +6,17 @@ concurrency:
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
         python-version: ['3.10', '3.11', '3.12', '3.13']
     runs-on: ${{ matrix.os }}
     env:
@@ -26,13 +29,17 @@ jobs:
       - name: Install project and test dependencies
         run: python -m pip install --upgrade pip .
       - name: Compile application
-        run: python -m compileall -q src tests build.py
+        run: python -m compileall -q gtmo tests build.py run.py
       - name: Run regression and desktop tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
-  windows-build:
-    name: Windows executable build check
-    runs-on: windows-latest
+  native-build:
+    name: Native desktop build check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -44,8 +51,6 @@ jobs:
         run: python -m pip install --upgrade ".[build]"
       - name: Build standalone executable
         run: python build.py
-      - name: Verify single-file output
-        shell: pwsh
+      - name: Verify native single-file output
         run: |
-          if (-not (Test-Path "dist/GTMO.exe" -PathType Leaf)) { throw "GTMO.exe was not produced." }
-          Write-Host "GTMO.exe size: $((Get-Item 'dist/GTMO.exe').Length) bytes"
+          python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'; print(f'{path}: {path.stat().st_size:,} bytes')"

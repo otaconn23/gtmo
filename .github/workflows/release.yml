@@ -1,21 +1,30 @@
-name: Windows single-file release
+name: Build Windows and Linux release assets
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
   cancel-in-progress: true
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 jobs:
-  build-windows:
-    name: Test and build GTMO.exe (Windows x64)
-    runs-on: windows-latest
+  build:
+    name: Build GTMO (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: gtmo-windows
+            asset: GTMO.exe
+          - os: ubuntu-22.04
+            artifact: gtmo-linux
+            asset: GTMO-linux-x86_64
+    runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -26,47 +35,40 @@ jobs:
       - name: Install build dependencies
         run: python -m pip install --upgrade ".[build]"
       - name: Compile source
-        run: python -m compileall -q src tests build.py
+        run: python -m compileall -q gtmo tests build.py run.py
       - name: Run regression and desktop tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Build standalone executable
         run: python build.py
-      - name: Verify single-file output
-        shell: pwsh
+      - name: Verify native single-file output
         run: |
-          if (-not (Test-Path "dist/GTMO.exe" -PathType Leaf)) { throw "GTMO.exe was not produced." }
-          if ((Get-Item "dist/GTMO.exe").Length -lt 10000000) { throw "GTMO.exe is unexpectedly small." }
+          python -c "import os, platform; from pathlib import Path; name = 'GTMO.exe' if os.name == 'nt' else f'GTMO-linux-{platform.machine().lower()}'; path = Path('dist') / name; assert path.is_file() and path.stat().st_size > 10_000_000, f'Missing or incomplete build: {path}'; print(f'{path}: {path.stat().st_size:,} bytes')"
       - uses: actions/upload-artifact@v4
         with:
-          name: gtmo-exe
-          path: dist/GTMO.exe
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Publish tagged GTMO release
-    needs: build-windows
-    runs-on: ubuntu-latest
+  attach-release-asset:
+    name: Attach native GTMO builds to the published release
+    needs: build
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          name: gtmo-exe
+          pattern: gtmo-*
           path: release-assets
-      - name: Verify release asset
-        run: test -s release-assets/GTMO.exe
-      - name: Publish tagged GTMO release
+          merge-multiple: true
+      - name: Verify release assets
+        run: test -s release-assets/GTMO.exe && test -s release-assets/GTMO-linux-x86_64
+      - name: Upload native executables to the release
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ github.ref_name }}
-          target_commitish: ${{ github.sha }}
-          name: GTMO ${{ github.ref_name }}
-          body_path: docs/releases/${{ github.ref_name }}.md
-          prerelease: true
-          draft: false
-          make_latest: false
-          files: release-assets/GTMO.exe
+          tag_name: ${{ github.event.release.tag_name }}
+          files: release-assets/*
           fail_on_unmatched_files: true
+          overwrite_files: true

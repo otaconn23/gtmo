@@ -4,7 +4,7 @@
 
 GTMO organizes, repairs and transfers photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing media folder.
 
-> **Development status:** v5.7.0-beta.4 reorganizes the application package and reduces the Windows executable footprint while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
+> **Development status:** v5.7.0-beta.5 refines the application architecture, reduces the Windows executable footprint and adds a native Linux build while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
 
 ## Choose a source
 
@@ -45,36 +45,36 @@ Both workflows share the same date-resolution and metadata-writing engine wherev
 - Android transfer does not run unrelated date-repair work.
 - A local source is deleted only after successful remote verification.
 
-## Windows desktop app
+## Desktop app (Windows and Linux)
 
-The release is a single GTMO.exe containing the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
+The release provides a native single-file application for Windows x64 (`GTMO.exe`) and Linux x86_64 (`GTMO-linux-x86_64`). Each includes the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
 
-PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts.
+PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts. On Linux, make the downloaded file executable with `chmod +x GTMO-linux-x86_64` and launch it with `./GTMO-linux-x86_64`.
 
 For development:
 
     python -m pip install -e .
-    python -m gtmo.app
+    python run.py
 
-Run the command-line interface with python -m gtmo. Build the Windows executable on Windows with:
+Run the command-line interface with python -m gtmo. Build the native single-file application on the current platform (Windows or Linux) with:
 
     python -m pip install -e ".[build]"
     python build.py
 
-The current downloadable beta is Windows x64. macOS and Linux executables are not included yet.
+Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a supported target.
 
 ## Project structure
 
-Application modules live in src/gtmo/. Tests are in tests/, project documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+The Python package lives in gtmo/. The engine coordinates shared media workflows; takeout.py owns archive inventory and extraction; cli.py owns terminal interaction; app.py owns the compact desktop interface; android.py contains ADB transport; reports.py writes inventory/audit reports; tools.py handles ExifTool, 7-Zip and managed components. Tests are in tests/, documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
 
-The runtime version has one source: gtmo.__version__ in src/gtmo/__init__.py.
+The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
 
 ## Development checks
 
     python -m unittest discover -s tests -p "test_*.py" -v
-    python -m compileall -q src tests build.py
+    python -m compileall -q gtmo tests build.py run.py
 
-GitHub Actions runs regression and desktop tests across Windows, macOS and Ubuntu with Python 3.10–3.13. The standalone one-file executable is built on Windows x64.
+GitHub Actions runs regression and desktop tests on Windows and Ubuntu with Python 3.10–3.13. Native single-file builds are checked on both platforms.
 
 ## Documentation
 

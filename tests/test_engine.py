@@ -1,39 +1,37 @@
-import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
 import hashlib
 import io
+import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.request import Request
 
-import sys
-
+from gtmo import data as models
+from gtmo import engine as GTMO
+from gtmo.store import StateStore as PackageStateStore
 from gtmo.tools import (
     ComponentArtifact, ComponentInstallError, ComponentManager,
-    PlatformTarget, application_data_dir, detect_platform, executable_name,
-    ProcessFailure, ProcessLaunchError, ProcessResult, SubprocessRunner,
+    ExifToolImpl, OfficialComponentProvider, PlatformTarget, SevenZipImpl, _ApprovedRedirectHandler,
+    _find_exiftool_sha256, _select_sdk_platform_tools,
+    application_data_dir, detect_platform, executable_name,
 )
 
 
 class PlatformDetectionTests(unittest.TestCase):
     def test_platform_and_architecture_aliases(self):
         self.assertEqual(detect_platform("win32", "AMD64"), PlatformTarget("windows", "x86_64"))
-        self.assertEqual(detect_platform("darwin", "aarch64"), PlatformTarget("macos", "arm64"))
+        self.assertEqual(detect_platform("darwin", "aarch64"), PlatformTarget("darwin", "arm64"))
         self.assertEqual(detect_platform("linux", "armv7l"), PlatformTarget("linux", "armv7"))
 
     def test_application_data_paths_follow_platform_conventions(self):
         home = Path("/home/tester")
         normalize = lambda path: str(path).replace("\\", "/")
-        self.assertEqual(
-            normalize(application_data_dir(target=PlatformTarget("macos", "arm64"), home=home)),
-            "/home/tester/Library/Application Support/GTMO",
-        )
+        with self.assertRaises(ValueError):
+            application_data_dir(target=PlatformTarget("darwin", "arm64"), home=home)
         self.assertEqual(
             normalize(application_data_dir(
                 target=PlatformTarget("linux", "x86_64"),
@@ -54,26 +52,37 @@ class PlatformDetectionTests(unittest.TestCase):
         self.assertEqual(executable_name("adb", PlatformTarget("linux", "x86_64")), "adb")
 
 
-class ProcessRunnerTests(unittest.TestCase):
-    def test_process_uses_argument_vector_without_shell(self):
+class CliIntegerPromptTests(unittest.TestCase):
+    def test_positive_range_zero_and_menu_rules_share_validation(self):
+        from gtmo import cli
+
+        with patch("builtins.input", side_effect=["0", "3"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_positive_int("Batch size", 100), 3)
+            message.assert_called_once()
+
+        with patch("builtins.input", side_effect=["9", "5"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_int_range("Count", 3, 1, 5), 5)
+            message.assert_called_once()
+
+        with patch("builtins.input", return_value="0"):
+            self.assertEqual(cli.prompt_nonnegative_int("Wait", 15), 0)
+
+        with patch("builtins.input", side_effect=["3", "2"]), patch("gtmo.cli.msg") as message:
+            self.assertEqual(cli.prompt_int("Choice", 1, "1/2"), 2)
+            message.assert_called_once()
+
+
+class ExternalToolRunnerTests(unittest.TestCase):
+    def test_exiftool_and_7zip_share_the_same_process_runner(self):
         completed = type("Completed", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
         with patch("gtmo.tools.subprocess.run", return_value=completed) as run:
-            result = SubprocessRunner(PlatformTarget("linux", "x86_64")).run(["tool", "a b"], check=True)
-        self.assertEqual(result, ProcessResult(("tool", "a b"), 0, "ok", ""))
-        self.assertFalse(run.call_args.kwargs["shell"])
-        self.assertEqual(run.call_args.args[0], ["tool", "a b"])
-
-    def test_nonzero_exit_can_be_raised_as_structured_failure(self):
-        completed = type("Completed", (), {"returncode": 7, "stdout": "", "stderr": "failed"})()
-        with patch("gtmo.tools.subprocess.run", return_value=completed):
-            with self.assertRaises(ProcessFailure) as caught:
-                SubprocessRunner().run(["tool"], check=True)
-        self.assertEqual(caught.exception.result.returncode, 7)
-
-    def test_launch_failure_is_normalized(self):
-        with patch("gtmo.tools.subprocess.run", side_effect=FileNotFoundError("missing")):
-            with self.assertRaises(ProcessLaunchError):
-                SubprocessRunner().run(["missing-tool"])
+            self.assertEqual(SevenZipImpl(Path("7z"))._run(["l"]).stdout, "ok")
+            self.assertEqual(ExifToolImpl(Path("exiftool"))._run(["-ver"]).stdout, "ok")
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertNotIn("shell", call.kwargs)
+            self.assertEqual(call.kwargs["encoding"], "utf-8")
+            self.assertEqual(call.kwargs["errors"], "replace")
 
 
 class ComponentManagerTests(unittest.TestCase):
@@ -278,16 +287,6 @@ class ComponentManagerTests(unittest.TestCase):
 
 
 
-import sys
-import unittest
-from pathlib import Path
-
-
-from gtmo import data as models
-from gtmo import engine as GTMO
-from gtmo.store import StateStore as PackageStateStore
-
-
 class DomainModelExtractionTests(unittest.TestCase):
     def test_legacy_cli_imports_the_canonical_package_models(self):
         self.assertIs(GTMO.Config, models.Config)
@@ -304,23 +303,6 @@ class DomainModelExtractionTests(unittest.TestCase):
         self.assertEqual(config.state_db.name, "state.db")
         self.assertEqual(config.manifest_json.name, "manifest_export.json")
 
-
-
-import hashlib
-import io
-import sys
-import tempfile
-import unittest
-import zipfile
-from pathlib import Path
-from unittest.mock import patch
-from urllib.request import Request
-
-
-from gtmo.tools import (
-    ComponentInstallError, _ApprovedRedirectHandler, PlatformTarget,
-    OfficialComponentProvider, _find_exiftool_sha256, _select_sdk_platform_tools,
-)
 
 
 class PublisherMetadataTests(unittest.TestCase):
@@ -464,18 +446,6 @@ class OfficialComponentInstallTests(unittest.TestCase):
 
 
 
-import hashlib
-import sys
-import tempfile
-import unittest
-from datetime import datetime
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
-
-from gtmo import engine as GTMO
-
-
 class MetadataCacheTests(unittest.TestCase):
     def test_cache_round_trip_preserves_stable_media_keys(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -588,14 +558,6 @@ class ProgressCancellationTests(unittest.TestCase):
             progress.done()
             GTMO.reset_cancel_request()
 
-
-
-import tempfile
-import unittest
-from datetime import datetime
-from pathlib import Path
-
-from gtmo import engine as gtmo
 
 
 class ExistingMediaFolderTests(unittest.TestCase):

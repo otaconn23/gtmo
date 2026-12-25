@@ -1,0 +1,2986 @@
+#!/usr/bin/env python3
+"""GTMO — Google Takeout Media Organizer.
+
+Unpacks Google Takeout ZIP archives (via 7-Zip or Python zipfile), stores
+validated manifests, worklists and recovery state in one SQLite database, and
+writes consolidated audit.csv and summary.txt files beside the separately
+supplied metadata.csv. It flattens media into album folders, resolves true
+capture dates from metadata.csv / filenames / JSON sidecars / embedded tags,
+stamps supported metadata fields, and synchronizes Windows filesystem dates.
+
+Album names are derived dynamically from the Takeout archive path structure —
+nothing is hardcoded.
+
+Ground-up reliability-focused rebuild combining the strongest v2.14 and v3.0 workflows with:
+- Typed dataclasses for all data structures
+- Protocol-based tool abstraction (7-Zip, ExifTool)
+- Reusable operation blocks composed into Full Takeout and Date Repair workflows
+- Pipeline stages as focused functions with dependency injection
+- Parallel hashing, batched EXIF reads, persistent-process metadata writes
+- Structured logging with documented error codes
+- Safe ZIP extraction and run-scoped staging cleanup
+- Deterministic duplicate handling
+- Reversible JSON sidecar archiving to ./json
+- Per-ZIP validated manifest caching and logical multi-part progress
+- Per-entry resumable extraction with .partial files and size/CRC verification
+- Fast size-first reuse for existing media; content hashes are reserved for extraction and small immutable sidecars
+- Incrementally checkpointed SQLite worklist generation
+- Directory-indexed JSON sidecar matching and safer staging retention
+- One root-level SQLite state database with legacy migration
+- Root-level consolidated audit.csv and summary.txt (no reports subfolder)
+- Shared processing engine used by both the desktop app and the separate CLI adapter
+- Recoverable ADB server reconnects and consolidated per-file device checks
+- Batch media-scan requests and continuously refreshed elapsed-time display
+"""
+
+from __future__ import annotations
+
+import bisect
+import ctypes
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import threading
+from contextlib import contextmanager
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Callable, Optional
+
+from . import __version__
+from .data import (
+    extract_filename_date, parse_taken_dt, _candidate_sidecar_names,
+    _item_csv_identity,
+    lookup_csv_date, lookup_csv_match, metadata_unique_count,
+    Config, DateSource, DuplicateMode, ListRow, ManifestEntry, ManifestSummary,
+    MediaItem, MediaType, MetadataAccount, MetadataRecord, RunPlan, RunStats,
+    PHOTO_EXTS, VIDEO_EXTS, MEDIA_EXTS, MNF_CSV, MNF_JSON, MNF_TXT, STATE_DB_NAME,
+    ERR_FILESYSTEM_MODIFIED, ERR_FLATTEN, ERR_HASH, ERR_JSON_ARCHIVE,
+    ERR_METADATA_VERIFY, ERR_METADATA_WRITE, ERR_NO_DATE, ERR_SYNC,
+    ERR_WINDOWS_CREATED,
+)
+from .store import StateStore
+from .tools import ExifTool, ExifToolImpl, SevenZip, SevenZipImpl
+
+
+class WorkflowCancelled(Exception):
+    """Raised when a workflow observes cancellation at a safe checkpoint."""
+
+
+
+def walk(root: Path, topdown: bool = True):
+    """Path-based os.walk with deterministic ordering (Python 3.10+)."""
+    for base, dirs, files in os.walk(root, topdown=topdown):
+        dirs.sort(key=str.lower)
+        files.sort(key=str.lower)
+        yield Path(base), dirs, files
+
+
+def safe_member_path(name: str) -> Optional[Path]:
+    """Reject absolute, drive-qualified, traversal, and empty ZIP member paths."""
+    raw = name.replace("\\", "/")
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return Path(*parts)
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CONSTANTS & ENUMS
+# ═══════════════════════════════════════════════════════════════════════════
+
+APP = "GTMO — Google Takeout Media Organizer"
+VER = __version__
+WORKLIST_LOGIC_VERSION = 2
+
+METADATA_CSV_NAME = "metadata.csv"
+INDENT = "  "
+PROGRESS_LABEL_WIDTH = 30
+ADB_RECOVERY_ATTEMPTS = 3
+ADB_RECOVERY_WAIT_SECONDS = (1, 2, 4)
+ADB_MEDIA_SCAN_CHUNK = 20
+
+# ANSI terminal styling, restored from the original v2.14 interface.
+R, B, D = "\033[0m", "\033[1m", "\033[2m"
+C, G, Y, RD, BL, W = "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[34m", "\033[97m"
+
+
+DASHBOARD = None
+PLAIN_MODE = "--plain" in sys.argv
+CANCEL_REQUESTED = threading.Event()
+
+
+def request_cancel() -> None:
+    """Request cancellation at the next safe workflow or batch boundary."""
+    CANCEL_REQUESTED.set()
+
+
+def reset_cancel_request() -> None:
+    CANCEL_REQUESTED.clear()
+
+
+def say(text: str = "", end: str = "\n", flush: bool = False) -> None:
+    """Print safely when the terminal encoding cannot represent a glyph."""
+    try:
+        print(text, end=end, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"), end=end, flush=flush)
+
+
+def msg(text: str, kind: str = "info") -> None:
+    """Send status to the live dashboard or the traditional console."""
+    if DASHBOARD:
+        DASHBOARD.message(text, kind)
+        return
+    icon, colour = {
+        "stage": ("▸", C), "success": ("✓", G), "warning": ("▲", Y),
+        "error": ("✕", RD), "info": ("•", D),
+    }.get(kind, ("•", D))
+    say(f"{INDENT}{colour}{icon}{R} {text}")
+
+
+def pbul(items: list[tuple[str, object]]) -> None:
+    """Print aligned key/value summary rows."""
+    if not items:
+        return
+    width = max(len(key) for key, _ in items)
+    for key, value in items:
+        say(f"{INDENT}{D}•{R} {key:<{width}} : {W}{value}{R}")
+
+
+def fdur(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+class LiveDashboard:
+    """Optional Rich-powered terminal dashboard; pipeline and logs stay unchanged."""
+    def __init__(self):
+        self.console = self.live = self.progress = None
+        self.task_id = None
+        self.stage = "Starting"
+        self.events = []
+        self.completed = []
+        self.batch_number = None
+        self.path = ""
+        self.detail = ""
+        self.started = time.monotonic()
+        self.current = self.total = 0
+        self.label = "Preparing"
+        self.rich_ok = False
+
+    def __enter__(self):
+        if PLAIN_MODE or not getattr(sys.stdout, "isatty", lambda: False)():
+            return self
+        try:
+            from rich.console import Console, Group
+            from rich.live import Live
+            from rich.panel import Panel
+            from rich.table import Table
+            from rich.text import Text
+            from rich.progress import Progress as RichProgress, BarColumn, TextColumn, TaskProgressColumn, MofNCompleteColumn
+            self.Console, self.Group, self.Panel, self.Table, self.Text = Console, Group, Panel, Table, Text
+            self.console = Console()
+            self.progress = RichProgress(
+                TextColumn("[bold]{task.description}", table_column=None),
+                BarColumn(bar_width=None), TaskProgressColumn(), MofNCompleteColumn(),
+                expand=True, console=self.console,
+            )
+            self.task_id = self.progress.add_task("Waiting for first stage", total=1)
+            self.live = Live(self.render(), console=self.console, refresh_per_second=5, transient=False)
+            self.live.start()
+            self.rich_ok = True
+        except ImportError:
+            self.rich_ok = False
+        return self
+
+    def __exit__(self, *_):
+        if self.live:
+            self.live.stop()
+
+    def message(self, text: str, kind: str) -> None:
+        if kind == "stage":
+            self.stage = text
+            match = re.search(r"Starting Android batch\s+(\d+)", text, re.IGNORECASE)
+            if match:
+                self.batch_number = int(match.group(1))
+                # Keep the processing-stage panel focused on the current batch
+                # cycle; replace the previous batch's phase lines on rollover.
+                self.completed = [name for name in self.completed
+                                  if not name.casefold().startswith(("adb batch", "verifying batch"))]
+            if " RUN — " in text:
+                self.path = text.split(" RUN — ", 1)[1]
+        if kind in ("success", "warning", "error"):
+            # Keep one live entry per severity. In particular, each completed
+            # Android batch replaces the previous success line instead of
+            # growing the Recent activity panel indefinitely. Warnings and
+            # errors remain visible alongside the latest success until another
+            # message of the same severity replaces them.
+            self.events = [(event_kind, event_text)
+                           for event_kind, event_text in self.events
+                           if event_kind != kind]
+            self.events.append((kind, text))
+        self.refresh()
+
+    def start_progress(self, label: str, total: int) -> None:
+        self.label, self.current, self.total = label, 0, max(0, total)
+        self.detail = ""
+        if self.rich_ok:
+            self.progress.update(self.task_id, description=label, total=max(1, total), completed=0)
+        self.refresh()
+
+    def update_progress(self, current: int, total: int) -> None:
+        self.current, self.total = current, total
+        if self.rich_ok:
+            self.progress.update(self.task_id, total=max(1, total), completed=current)
+        self.refresh()
+
+    def finish_progress(self, label: str) -> None:
+        key = label.casefold()
+        if label and key != "batch delay":
+            if key in ("adb batch", "verifying batch") and self.batch_number:
+                label = f"{label} ({self.batch_number})"
+            self.completed.append(label)
+            self.completed = self.completed[-6:]
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self.live:
+            # Rich's Live refresh loop runs at 5 FPS. Updating the renderable without
+            # forcing an immediate redraw avoids terminal overhead on every file.
+            self.live.update(self.render(), refresh=False)
+
+    def render(self):
+        if not self.rich_ok:
+            return "GTMO running"
+        grid = self.Table.grid(expand=True, padding=(0, 1))
+        grid.add_column(ratio=1)
+        grid.add_column(justify="right")
+        grid.add_row(self.Text("GTMO — Google Takeout Media Organizer", style="bold cyan"), self.Text(VER, style="bold"))
+        grid.add_row(self.Text(self.stage, style="bold"), self.Text("RUNNING", style="bold green"))
+        if self.path:
+            grid.add_row(self.Text(self.path, style="dim"), self.Text("", style="dim"))
+        if self.detail:
+            grid.add_row(self.Text(self.detail, style="bold yellow", overflow="ellipsis"), self.Text("CURRENT FILE", style="dim"))
+        elapsed_seconds = time.monotonic() - self.started
+        elapsed = fdur(elapsed_seconds)
+        progress_elapsed = max(0.0, time.monotonic() - getattr(self, "progress_started", time.monotonic()))
+        rate = self.current / max(0.1, progress_elapsed)
+        if self.total <= 0:
+            eta = "--"
+        elif self.current <= 0 or progress_elapsed <= 0:
+            eta = "Calculating…"
+        elif self.current >= self.total:
+            eta = "0s"
+        else:
+            # Use the same elapsed/current × remaining calculation that produced
+            # the working v5.3 estimate. Do not rely on Rich's sampled speed,
+            # which can display 00:00 when its internal sample window is empty.
+            eta = fdur(progress_elapsed / self.current * (self.total - self.current))
+        rate_unit = "steps/s" if self.label.casefold() == "batch delay" else "files/s"
+        grid.add_row(
+            self.Text(f"{self.current:,} / {self.total:,} · {rate:,.1f} {rate_unit}"),
+            self.Text(f"ETA {eta} · Elapsed {elapsed}", style="dim"),
+        )
+        event_lines = []
+        for kind, value in self.events:
+            style = {"success": "green", "warning": "yellow", "error": "bold red"}[kind]
+            event_lines.append(self.Text(value, style=style, overflow="ellipsis"))
+        events = self.Group(*event_lines) if event_lines else self.Text("No warnings or completed stages yet", style="dim")
+        stage_lines = [self.Text(f"✓ {name}", style="green") for name in self.completed]
+        label_key = self.label.casefold()
+        if label_key in ("adb batch", "verifying batch"):
+            phase_label = f"{self.label} ({self.batch_number})" if self.batch_number else self.label
+            stage_lines.append(self.Text(f"● {phase_label}", style="bold cyan"))
+        elif label_key == "batch delay":
+            stage_lines.append(self.Text(f"● Batch delay", style="bold cyan"))
+        else:
+            stage_lines.append(self.Text(f"● {self.label}", style="bold cyan"))
+        stages = self.Group(*stage_lines)
+        # Keep the batch bar inside the live-run panel, directly beneath the
+        # processed/total + files-per-second + ETA row. This makes them one
+        # cohesive transfer display rather than two unrelated panels.
+        live_run = self.Group(grid, self.progress)
+        return self.Group(
+            self.Panel(live_run, border_style="cyan", title="[bold]GTMO LIVE RUN[/bold]"),
+            self.Panel(stages, border_style="green", title="[bold]Processing stages[/bold]"),
+            self.Panel(events, border_style="dim", title="[bold]Recent activity[/bold]"),
+        )
+
+
+@contextmanager
+def dashboard_session():
+    global DASHBOARD
+    if PLAIN_MODE:
+        yield
+        return
+    previous = DASHBOARD
+    ui = LiveDashboard()
+    with ui:
+        DASHBOARD = ui if ui.rich_ok else None
+        if not ui.rich_ok:
+            msg("Rich is unavailable; using plain progress.", "warning")
+        try:
+            yield
+        finally:
+            DASHBOARD = previous
+
+
+class Progress:
+    """Compact live progress bar with percent, count, ETA and elapsed time."""
+    def __init__(self, label: str, total: int, *, cancellable: bool = True):
+        self.label, self.total, self.current = label, max(0, int(total)), 0
+        self.cancellable = cancellable
+        self.detail = ""
+        self.started = time.monotonic()
+        self.last_draw = 0.0
+        self.finished = self.total == 0
+        self.is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)()) or os.name == "nt"
+        self._timer_stop = threading.Event()
+        self._timer_thread = None
+        if DASHBOARD:
+            DASHBOARD.progress_started = self.started
+            DASHBOARD.detail = ""
+            DASHBOARD.start_progress(label, self.total)
+        elif self.total:
+            self.draw(force=True)
+            if self.is_tty:
+                self._timer_thread = threading.Thread(target=self._clock_loop, daemon=True)
+                self._timer_thread.start()
+
+    def _clock_loop(self) -> None:
+        """Refresh elapsed time even while a long operation emits no progress events."""
+        while not self._timer_stop.wait(1.0):
+            if not self.finished:
+                self.draw(force=True)
+
+    def draw(self, force: bool = False) -> None:
+        if DASHBOARD:
+            DASHBOARD.update_progress(self.current, self.total)
+            return
+        now = time.monotonic()
+        if not force and now - self.last_draw < 0.10 and self.current < self.total:
+            return
+        self.last_draw = now
+        pct = min(100.0, self.current / self.total * 100) if self.total else (100.0 if self.finished else 0.0)
+        elapsed = now - self.started
+        eta = fdur(elapsed / self.current * (self.total - self.current)) if 0 < self.current < self.total else ("0s" if self.finished else "--")
+        line = (f"{INDENT}{C}▸{R} {W}{self.label[:PROGRESS_LABEL_WIDTH]:<{PROGRESS_LABEL_WIDTH}}{R} "
+                f"{G}{pct:5.1f}%{R} {D}({self.current:,}/{self.total:,}){R}  "
+                f"{D}ETA{R} {Y}{eta:<6}{R} {D}{fdur(elapsed)}{R}")
+        if self.detail and self.is_tty:
+            line += f"  {Y}{self.detail[:100]}{R}"
+        if self.is_tty:
+            say("\r" + line + "\x1b[K", end="", flush=True)
+        elif force or self.current == self.total:
+            say(line, flush=True)
+
+    def set_detail(self, detail: str) -> None:
+        self.detail = detail
+        if DASHBOARD:
+            DASHBOARD.detail = detail
+            DASHBOARD.refresh()
+        elif self.is_tty:
+            self.draw(force=True)
+
+    def _stop_timer(self) -> None:
+        self.finished = True
+        self._timer_stop.set()
+        if self._timer_thread and self._timer_thread.is_alive() and self._timer_thread is not threading.current_thread():
+            self._timer_thread.join(timeout=1.2)
+
+    def step(self, amount: int = 1) -> None:
+        if self.total:
+            self.current = min(self.total, self.current + amount)
+            self.draw()
+        if self.cancellable and CANCEL_REQUESTED.is_set():
+            self._stop_timer()
+            raise WorkflowCancelled("Cancelled safely after the current item was completed.")
+
+    def done(self) -> None:
+        self._stop_timer()
+        if not self.total:
+            if DASHBOARD:
+                DASHBOARD.finish_progress(self.label)
+            return
+        self.current = self.total
+        self.draw(force=True)
+        if DASHBOARD:
+            DASHBOARD.finish_progress(self.label)
+        elif self.is_tty:
+            say("", flush=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CENTRAL PERSISTENT STATE (SQLite)
+# ═══════════════════════════════════════════════════════════════════════════
+
+_STATE_STORE = None
+
+
+def get_state_store(target_dir: Path) -> StateStore:
+    global _STATE_STORE
+    resolved = target_dir.resolve()
+    if _STATE_STORE is None or _STATE_STORE.target_dir != resolved:
+        _STATE_STORE = StateStore(resolved)
+    return _STATE_STORE
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TOOL PROTOCOLS & IMPLEMENTATIONS
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _album_from_directory_components(components: tuple[str, ...] | list[str]) -> Optional[str]:
+    """Infer the actual Takeout album folder, ignoring extraction wrappers.
+
+    Handles layouts such as:
+      _stage_x/Takeout/Google Photos/Album/file.jpg
+      Quota/Takeout/Google Photos/Album/file.jpg
+      Quota/Album/file.jpg                 (legacy flattened output)
+      Album/file.jpg                       (normal flattened output)
+
+    The same helper is used for archive members, staging paths and existing
+    output paths so the recovery lookup follows the *same* album convention
+    as flatten_items instead of comparing unrelated path components.
+    """
+    parts = [str(part).strip() for part in components if str(part).strip() not in ("", ".")]
+    if not parts:
+        return None
+
+    # A stage folder is an implementation wrapper, wherever it occurs.
+    for index, part in enumerate(parts):
+        if part.casefold().startswith("_stage_"):
+            parts = parts[index + 1:]
+            break
+    if not parts:
+        return None
+
+    # The strongest Takeout anchor is Google Photos. The first directory
+    # beneath it is the album name, regardless of any outer Quota/Takeout path.
+    google_index = next((i for i, part in enumerate(parts)
+                         if part.casefold() == "google photos"), None)
+    if google_index is not None:
+        return parts[google_index + 1] if google_index + 1 < len(parts) else None
+
+    # Some exports omit the Google Photos wrapper but retain Takeout.
+    takeout_index = next((i for i, part in enumerate(parts)
+                          if part.casefold() == "takeout" or part.casefold().startswith("takeout-")), None)
+    if takeout_index is not None:
+        remainder = parts[takeout_index + 1:]
+        if remainder and remainder[0].casefold() == "google photos":
+            remainder = remainder[1:]
+        return remainder[0] if remainder else None
+
+    # Older runs sometimes placed the extracted Takeout payload under a folder
+    # called Quota (or Quota (2)); ignore it only when it is clearly a wrapper
+    # with another directory beneath it. A sole folder named Quota can itself
+    # legitimately be an album.
+    while len(parts) > 1:
+        first = re.sub(r"\s*\(\d+\)$", "", parts[0], flags=re.I).casefold()
+        if first == "quota" or first == "google photos" or first == "takeout" or first.startswith("takeout-"):
+            parts.pop(0)
+        else:
+            break
+    return parts[0] if parts else None
+
+
+def detect_album(target_dir: Path, file_path: Path) -> Optional[str]:
+    """Derive album using the same canonical mapping for staged and final paths."""
+    try:
+        rel = file_path.resolve().relative_to(target_dir.resolve())
+    except (ValueError, OSError):
+        try:
+            rel = file_path.absolute().relative_to(target_dir.absolute())
+        except ValueError:
+            return None
+    parts = list(rel.parts)
+    # JSONIndex also calls detect_album with a directory, while the media
+    # discovery and archive paths pass files. Avoid dropping a real directory
+    # component when the supplied path already exists as a directory.
+    if file_path.is_dir():
+        directories = parts
+    else:
+        directories = parts[:-1]
+    return _album_from_directory_components(directories)
+
+
+def unique_dest(dest_dir: Path, filename: str) -> Path:
+    """Return a non-colliding destination path inside dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    cand = dest_dir / filename
+    if not cand.exists():
+        return cand
+    stem, ext = Path(filename).stem, Path(filename).suffix
+    idx = 1
+    while True:
+        alt = dest_dir / f"{stem}_{idx}{ext}"
+        if not alt.exists():
+            return alt
+        idx += 1
+
+
+
+def read_json_date(json_path: Path) -> Optional[datetime]:
+    """Read photoTakenTime (or creationTime) from a Google Takeout JSON sidecar."""
+    try:
+        with json_path.open("r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        for key in ("photoTakenTime", "creationTime"):
+            obj = data.get(key)
+            if isinstance(obj, dict) and obj.get("timestamp") is not None:
+                ts = float(obj["timestamp"])
+                if ts > 0:
+                    return datetime.fromtimestamp(ts)
+    except Exception:
+        return None
+    return None
+
+
+def _windows_set_file_times(path: Path, local_dt: datetime) -> tuple[str, str, str]:
+    """Set and independently verify Windows Date created and Date modified."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    utc_dt = local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+    epoch = datetime(1601, 1, 1)
+    delta = utc_dt - epoch
+    ticks = ((delta.days * 86400 + delta.seconds) * 10_000_000) + delta.microseconds * 10
+    expected = FILETIME(ticks & 0xFFFFFFFF, (ticks >> 32) & 0xFFFFFFFF)
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.SetFileTime.restype = wintypes.BOOL
+    kernel32.GetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetFileTime.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid = ctypes.c_void_p(-1).value
+    handle = kernel32.CreateFileW(
+        str(path), 0x0100, 0x00000001 | 0x00000002 | 0x00000004, None,
+        3, 0x00000080, None,
+    )
+    if not handle or handle == invalid:
+        error = ctypes.WinError(ctypes.get_last_error())
+        return "failed", "failed", f"Windows could not open file timestamps: {error}"
+
+    try:
+        if not kernel32.SetFileTime(handle, ctypes.byref(expected), None, ctypes.byref(expected)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            return "failed", "failed", f"Windows SetFileTime failed: {error}"
+
+        actual_created, actual_accessed, actual_written = FILETIME(), FILETIME(), FILETIME()
+        if not kernel32.GetFileTime(
+            handle, ctypes.byref(actual_created), ctypes.byref(actual_accessed),
+            ctypes.byref(actual_written),
+        ):
+            error = ctypes.WinError(ctypes.get_last_error())
+            return "failed", "failed", f"Windows GetFileTime verification failed: {error}"
+
+        def ticks_of(value: FILETIME) -> int:
+            return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+
+        expected_ticks = ticks_of(expected)
+        created_ok = abs(ticks_of(actual_created) - expected_ticks) <= 20_000_000
+        modified_ok = abs(ticks_of(actual_written) - expected_ticks) <= 20_000_000
+        details = []
+        if not created_ok:
+            details.append("Windows Date created did not verify within two seconds.")
+        if not modified_ok:
+            details.append("Windows Date modified did not verify within two seconds.")
+        return ("synced" if modified_ok else "failed",
+                "synced" if created_ok else "failed", "; ".join(details))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def sync_os_timestamps_detailed(path: Path, dt: datetime) -> tuple[str, str, str]:
+    """Set filesystem modification time and Windows creation time independently."""
+    try:
+        timestamp = dt.timestamp()
+        local_dt = datetime.fromtimestamp(timestamp).astimezone()
+    except (OverflowError, OSError, ValueError) as exc:
+        return "failed", "not_attempted" if os.name == "nt" else "not_applicable", str(exc)
+
+    if os.name == "nt":
+        try:
+            return _windows_set_file_times(path, local_dt)
+        except (OSError, ValueError, OverflowError) as exc:
+            return "failed", "failed", f"Windows timestamp synchronization: {exc}"
+
+    try:
+        current = path.stat()
+        os.utime(path, (current.st_atime, timestamp))
+        actual_mtime = path.stat().st_mtime
+        if abs(actual_mtime - timestamp) <= 2.0:
+            return "synced", "not_applicable", ""
+        return "failed", "not_applicable", "Filesystem modification time did not verify within two seconds."
+    except (OSError, OverflowError, ValueError) as exc:
+        return "failed", "not_applicable", f"Filesystem modification time: {exc}"
+
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PIPELINE STAGES
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ----- Stage 1: Manifest -----
+
+
+
+def find_metadata_csvs(config: Config, extra_roots: Optional[list[Path]] = None) -> list[Path]:
+    """Find separately downloaded metadata.csv files at the selected root only.
+
+    Takeout ZIPs and extracted Takeout subfolders are not searched for metadata.csv;
+    the user downloads this inventory separately beside the archives.
+    """
+    # Google Takeout metadata.csv is downloaded separately into the selected target root.
+    # Ignore extra_roots deliberately; never search extracted Takeout folders or ZIPs.
+    roots = [config.target_dir]
+    seen_roots, seen_files, found = set(), set(), []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        root_key = str(root.resolve()).casefold()
+        if root_key in seen_roots:
+            continue
+        seen_roots.add(root_key)
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for path in children:
+            if not path.is_file():
+                continue
+            low = path.name.casefold()
+            if not (low == METADATA_CSV_NAME or
+                    (low.startswith("metadata") and low.endswith(".csv"))):
+                continue
+            key = str(path.resolve()).casefold()
+            if key not in seen_files:
+                seen_files.add(key)
+                found.append(path)
+    return sorted(found, key=lambda path: str(path).casefold())
+
+
+def parse_metadata_stream(stream, source_file: str) -> list[MetadataRecord]:
+    """Parse the original metadata inventory, preserving stable Google Photos IDs."""
+    records = []
+    for row_no, row in enumerate(csv.DictReader(stream), 2):
+        values = {re.sub(r"[^a-z0-9]", "", str(key).casefold()): value for key, value in row.items()}
+
+        def value(*names: str) -> str:
+            for name in names:
+                raw = values.get(re.sub(r"[^a-z0-9]", "", name.casefold()))
+                if raw is not None and str(raw).strip():
+                    return str(raw).strip()
+            return ""
+
+        filename = value("fileName", "filename", "name")
+        name = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        ext = Path(name).suffix.casefold()
+        if not name or not ext or ext in {".json", ".csv", ".txt", ".html", ".xml"}:
+            continue
+        MEDIA_EXTS.add(ext)
+        raw_date = value("takenAt", "photoTakenTime", "creationTime", "dateTaken")
+        taken_dt = parse_taken_dt(raw_date, value("timezoneOffsetMs", "timeZoneOffsetMs")) if raw_date else None
+        try:
+            size = int(float(value("sizeBytes", "size", "fileSize"))) if value("sizeBytes", "size", "fileSize") else None
+        except (TypeError, ValueError, OverflowError):
+            size = None
+        records.append(MetadataRecord(
+            source_file, row_no, name, size, value("sourceAlbumTitle", "albumTitle", "album"),
+            taken_dt, value("mediaKey"), value("dedupKey"),
+        ))
+    return records
+
+
+def deduplicate_identical_metadata_inventories(
+    records: list[MetadataRecord],
+) -> tuple[list[MetadataRecord], int]:
+    """Drop repeated *whole CSV inventories*, never individual matching rows.
+
+    Google Takeout data may be present both inside an archive and as an
+    extracted copy. We only treat two metadata.csv sources as copies when
+    their complete row multisets match (filename, size, album, and parsed
+    capture date). Partial overlap is deliberately retained because it may
+    represent distinct album exports.
+    """
+    by_source: dict[str, list[MetadataRecord]] = defaultdict(list)
+    for record in records:
+        by_source[record.source_file].append(record)
+
+    seen_fingerprints: set[tuple] = set()
+    kept: list[MetadataRecord] = []
+    duplicate_sources = 0
+    for source, source_records in by_source.items():
+        # A Counter-like sorted tuple preserves repeated rows within one CSV.
+        fingerprint = tuple(sorted(
+            ((r.name.casefold(), r.size, (r.album or "").strip().casefold(),
+              r.taken_dt.isoformat() if r.taken_dt else None)
+             for r in source_records),
+            key=repr,
+        ))
+        if fingerprint in seen_fingerprints:
+            duplicate_sources += 1
+            continue
+        seen_fingerprints.add(fingerprint)
+        kept.extend(source_records)
+    return kept, duplicate_sources
+
+
+def load_metadata_records(
+    config: Config, extra_roots: Optional[list[Path]] = None
+) -> tuple[list[MetadataRecord], list[Path]]:
+    """Read separately downloaded metadata.csv files; reuse parsed rows only on SHA match."""
+    records: list[MetadataRecord] = []
+    csv_files = find_metadata_csvs(config, extra_roots)
+    store = get_state_store(config.target_dir)
+    for csv_path in csv_files:
+        try:
+            digest = _sha256_path(csv_path)
+            cached = store.load_metadata_cache(csv_path, digest)
+            if cached is not None:
+                records.extend(cached)
+                continue
+            with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
+                try:
+                    source = csv_path.relative_to(config.target_dir).as_posix()
+                except ValueError:
+                    source = str(csv_path)
+                parsed = parse_metadata_stream(stream, source)
+            store.save_metadata_cache(csv_path, digest, parsed)
+            records.extend(parsed)
+        except (OSError, csv.Error, UnicodeError) as exc:
+            msg(f"metadata.csv read warning ({csv_path.name}): {exc}", "warning")
+    return records, csv_files
+
+
+
+
+def index_metadata_records(records: list[MetadataRecord]) -> tuple[dict[str, list[tuple[Optional[datetime], Optional[int], str]]], int]:
+    """Index every media row by exact filename; separately count rows with usable dates."""
+    by_name = defaultdict(list)
+    dated_rows = 0
+    for record in records:
+        by_name[record.name.casefold()].append((record.taken_dt, record.size, record.album))
+        dated_rows += bool(record.taken_dt)
+    return by_name, dated_rows
+
+
+
+
+# ----- Persistent recovery checkpoint and Takeout part grouping -----
+
+
+
+def discover_media(config: Config, scan_roots: list[Path]) -> tuple[list[MediaItem], int]:
+    items, json_count = [], 0
+    album_filter = config.album_filter.strip().casefold() if config.album_filter else None
+    seen_paths = set()
+    source_ids = get_state_store(config.target_dir).load_source_identity_by_output_path()
+    directory_count = 0
+    for root_index, root in enumerate(scan_roots, 1):
+        msg(f"Scanning folder {root_index}/{len(scan_roots)}: {root.name}", "stage")
+        for dp, dirs, files in walk(root):
+            directory_count += 1
+            if directory_count == 1 or directory_count % 25 == 0:
+                msg(f"Scanning {root.name} · {directory_count:,} folders · {len(items):,} media found", "stage")
+            dirs[:] = [d for d in dirs if d.casefold() not in ("duplicates", "json") and
+                       (dp.resolve() != config.target_dir.resolve() or not d.casefold().startswith("_stage_"))]
+            for filename in files:
+                ext = Path(filename).suffix.casefold()
+                fp = dp / filename
+                if ext == ".json":
+                    json_count += 1
+                    continue
+                if ext not in MEDIA_EXTS:
+                    continue
+                key = os.path.normcase(os.path.abspath(str(fp))).casefold()
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                try:
+                    size = fp.stat().st_size
+                except OSError:
+                    size = None
+                try:
+                    rel = fp.relative_to(config.target_dir).as_posix()
+                except ValueError:
+                    rel = filename
+                album = detect_album(config.target_dir, fp)
+                if album_filter and (album or "").strip().casefold() != album_filter:
+                    continue
+                identity = source_ids.get(key, {})
+                items.append(MediaItem(
+                    path=fp, orig_path=fp, rel_path=rel, name=filename,
+                    stem=Path(filename).stem, ext=ext, album=album, size=size,
+                    source_name=identity.get("name"), source_size=identity.get("size"),
+                    source_crc=identity.get("crc"),
+                ))
+    items.sort(key=lambda item: str(item.orig_path).casefold())
+    return items, json_count
+
+
+def hash_same_size(items: list[MediaItem], workers: int, chunk_mb: int) -> dict[str, MediaItem]:
+    """Hash only same-size candidates; deterministic first path wins."""
+    groups = defaultdict(list)
+    for item in items:
+        if item.size is not None:
+            groups[item.size].append(item)
+    candidates = sorted((it for group in groups.values() if len(group) > 1 for it in group),
+                        key=lambda it: str(it.path).casefold())
+    if not candidates:
+        return {}
+    def digest(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(max(1, chunk_mb) * 1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
+    pb = Progress("Hashing same-size files", len(candidates))
+    results = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = {pool.submit(digest, item.path): item for item in candidates}
+        for future in as_completed(futures):
+            item = futures[future]
+            try:
+                results.append((item, future.result()))
+            except (OSError, PermissionError, RuntimeError) as exc:
+                detail = f"Duplicate-check hash failed; file retained and not treated as a duplicate: {exc}"
+                mark_item_error(item, ERR_HASH, detail)
+                msg(f"{item.name}: {detail}", "warning")
+            except Exception as exc:
+                detail = f"Unexpected duplicate-check failure; file retained: {type(exc).__name__}: {exc}"
+                mark_item_error(item, ERR_HASH, detail)
+                msg(f"{item.name}: {detail}", "warning")
+            finally:
+                pb.step()
+    pb.done()
+    results.sort(key=lambda pair: str(pair[0].path).casefold())
+    first = {}
+    for item, value in results:
+        item.sha256 = value
+        if value in first:
+            item.is_duplicate = True
+        else:
+            first[value] = item
+    return first
+
+
+# ----- Stage 5: JSON Sidecar Index -----
+
+class JSONIndex:
+    """Indexes JSON sidecars by directory/album and precomputes name lookup tables."""
+
+    def __init__(self, target_dir: Path, roots: list[Path]):
+        self.target_dir = target_dir
+        self.by_dir: dict[str, list[Path]] = defaultdict(list)
+        self.by_album: dict[str, list[Path]] = defaultdict(list)
+        self._dir_lookup: dict[str, tuple[dict[str, list[Path]], list[str]]] = {}
+        self._album_lookup: dict[str, tuple[dict[str, list[Path]], list[str]]] = {}
+        # Sidecars already archived by GTMO live under target/json, which is
+        # intentionally excluded from album scans. Index that archive separately
+        # so date resolution can reuse it without walking the whole target tree.
+        self._global_json_lookup: tuple[dict[str, list[Path]], list[str]] = ({}, [])
+        self._global_json_aliases: dict[str, list[Path]] = defaultdict(list)
+        seen = set()
+        for root in roots:
+            root_key = str(root.resolve()).casefold()
+            if root_key in seen or not root.exists():
+                continue
+            seen.add(root_key)
+            for directory, dirs, files in walk(root):
+                dirs[:] = [name for name in dirs if name.casefold() not in ("json", "duplicates")
+                           and (directory.resolve() != target_dir.resolve() or not name.casefold().startswith("_stage_"))]
+                dir_key = str(directory.resolve()).casefold()
+                album_key = (detect_album(target_dir, directory) or "").casefold()
+                for filename in files:
+                    if filename.casefold().endswith(".json"):
+                        path = directory / filename
+                        self.by_dir[dir_key].append(path)
+                        if album_key:
+                            self.by_album[album_key].append(path)
+        self._dir_lookup = {key: self._make_lookup(paths) for key, paths in self.by_dir.items()}
+        self._album_lookup = {key: self._make_lookup(paths) for key, paths in self.by_album.items()}
+
+        archived_json_root = target_dir / "json"
+        archived_json_paths: list[Path] = []
+        if archived_json_root.is_dir():
+            for directory, dirs, files in walk(archived_json_root):
+                dirs.sort(key=str.casefold)
+                files.sort(key=str.casefold)
+                for filename in files:
+                    if filename.casefold().endswith(".json") and not filename.casefold().endswith(".partial"):
+                        path = directory / filename
+                        archived_json_paths.append(path)
+                        self._global_json_aliases[_json_collision_alias(filename)].append(path)
+        self._global_json_lookup = self._make_lookup(archived_json_paths)
+
+    @staticmethod
+    def _make_lookup(paths: list[Path]) -> tuple[dict[str, list[Path]], list[str]]:
+        names: dict[str, list[Path]] = defaultdict(list)
+        for path in paths:
+            names[path.name.casefold()].append(path)
+        return dict(names), sorted(names)
+
+    def _match(self, lookup: Optional[tuple[dict[str, list[Path]], list[str]]], media_path: Path) -> Optional[Path]:
+        if not lookup:
+            return None
+        names, sorted_names = lookup
+        for candidate_name in _candidate_sidecar_names(media_path.name):
+            matches = names.get(candidate_name, [])
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                # Multiple same-name sidecars in an album are ambiguous; never pick arbitrarily.
+                return None
+        stem_prefix = Path(media_path.name).stem.casefold()[:24]
+        if len(stem_prefix) >= 12:
+            position = bisect.bisect_left(sorted_names, stem_prefix)
+            prefix_matches = []
+            while position < len(sorted_names) and sorted_names[position].startswith(stem_prefix):
+                prefix_matches.extend(names[sorted_names[position]])
+                position += 1
+            unique_paths = {str(path.resolve()).casefold(): path for path in prefix_matches}
+            if len(unique_paths) == 1:
+                return next(iter(unique_paths.values()))
+        return None
+
+    def _match_archived_json(self, media_path: Path) -> Optional[Path]:
+        """Find a unique archived sidecar, including unique_dest collision names."""
+        names, _ = self._global_json_lookup
+        for candidate_name in _candidate_sidecar_names(media_path.name):
+            exact = list(names.get(candidate_name, []))
+            alias = list(self._global_json_aliases.get(_json_collision_alias(candidate_name), []))
+            paths = {str(path.resolve()).casefold(): path for path in (*exact, *alias)}
+            if len(paths) == 1:
+                return next(iter(paths.values()))
+            if len(paths) > 1:
+                # Do not guess between archived sidecars with the same alias.
+                return None
+        # Prefix fallback is deliberately limited to a unique result.
+        return self._match(self._global_json_lookup, media_path)
+
+    def find(self, media_path: Path, album: Optional[str], orig_path: Optional[Path] = None) -> Optional[Path]:
+        for candidate in (media_path, orig_path):
+            if candidate:
+                directory_key = str(candidate.parent.resolve()).casefold()
+                hit = self._match(self._dir_lookup.get(directory_key), candidate)
+                if hit:
+                    return hit
+        album_key = (album or detect_album(self.target_dir, orig_path or media_path) or "").casefold()
+        if album_key:
+            hit = self._match(self._album_lookup.get(album_key), orig_path or media_path)
+            if hit:
+                return hit
+        # Previously archived JSON sidecars are global to the target, not
+        # necessarily co-located with their album media.
+        return self._match_archived_json(orig_path or media_path)
+
+
+@dataclass
+class RepairPlan:
+    """Reusable preview state for repairing dates without rerunning Takeout processing."""
+    items: list[MediaItem]
+    metadata_records: list[MetadataRecord]
+    csv_map: dict
+    json_index: JSONIndex
+    embedded_dates: dict[str, datetime]
+    metadata_files: list[Path]
+    archives: list[Path]
+    media_signatures: dict[str, tuple[int, int]]
+    metadata_signatures: dict[str, tuple[int, int]]
+    json_signatures: dict[str, tuple[int, int]]
+    archive_signatures: dict[str, tuple[int, int]]
+    metadata_csv_duplicate_copies: int = 0
+    metadata_csv_in_archives: int = 0
+    json_count: int = 0
+    dated_csv_rows: int = 0
+    media_roots: list[Path] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AndroidIndexRoot:
+    """Minimal path context for Android transfers; sidecar indexing is not needed."""
+    target_dir: Path
+
+
+@dataclass
+class AndroidTransferRecord:
+    """Per-file Android transfer outcome retained for the unified audit."""
+    item: MediaItem
+    remote_path: str
+    selection_status: str = "eligible"
+    transfer_status: str = "pending"
+    local_sha256: str = ""
+    remote_sha256: str = ""
+    integrity_status: str = "not_attempted"
+    timestamp_expected: str = ""
+    timestamp_actual: str = ""
+    timestamp_status: str = "not_attempted"
+    media_scan_status: str = "not_attempted"
+    source_delete_status: str = "not_attempted"
+    error: str = ""
+    device_serial: str = ""
+
+
+@dataclass
+class AndroidTransferPlan:
+    """Frozen selection and source inventory for one resumable ADB transfer run."""
+    repair_plan: RepairPlan
+    adb_path: Path
+    device_serial: str
+    destination: str
+    cutoff_date: Optional[date]
+    initial_batch_size: int
+    records: list[AndroidTransferRecord]
+    accounts: list[MetadataAccount]
+    transfer_loop_enabled: bool = False
+    inter_batch_wait_seconds: int = 60
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    batches_completed: int = 0
+    stopped_reason: str = ""
+
+
+@dataclass
+class PipelineContext:
+    """State passed between reusable GTMO operation blocks."""
+    config: Config
+    mode: str
+    stats: RunStats = field(default_factory=RunStats)
+    state: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WorkflowRecipe:
+    """An ordered selection of named operation blocks."""
+    name: str
+    blocks: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OperationBlock:
+    """One reusable operation that can be composed into multiple workflows."""
+    name: str
+    handler: Callable[[PipelineContext], None]
+
+
+# ----- Stage 6: Flatten -----
+
+def flatten_items(config: Config, items: list[MediaItem], dup_mode: int) -> tuple[int, int, int, int]:
+    """Move nested media into album folders at target root with duplicate handling.
+
+    Returns (kept, dups_dir, dups_del, renamed).
+    """
+    kept = dups_dir = dups_del = renamed = 0
+    nested = [it for it in items if str(it.path.parent.resolve()).lower() != str(config.target_dir.resolve()).lower()]
+    pb = Progress("Flattening nested media", len(nested))
+    for it in nested:
+        pb.step()
+        if not it.path.exists():
+            it.flattened_ok = False
+            it.error_code = ERR_FLATTEN
+            continue
+        target_album = it.album or "Unsorted"
+        dest_folder = config.target_dir / target_album
+        if it.is_duplicate:
+            if dup_mode == DuplicateMode.DUPLICATES_FOLDER:
+                dest_folder = dest_folder / "Duplicates"
+            elif dup_mode == DuplicateMode.DELETE:
+                try:
+                    it.path.unlink()
+                    dups_del += 1
+                    it.path = None
+                    continue
+                except Exception:
+                    it.flattened_ok = False
+                    it.error_code = ERR_FLATTEN
+                    continue
+        # Already in its final album folder: do not move it onto itself or
+        # manufacture a needless _1 collision name.
+        if it.path and it.path.exists() and it.path.parent.resolve() == dest_folder.resolve():
+            kept += 1
+            continue
+        dest_path = unique_dest(dest_folder, it.name)
+        if dest_path.name != it.name:
+            renamed += 1
+        try:
+            shutil.move(str(it.path), str(dest_path))
+            it.path = dest_path
+            if it.is_duplicate and dup_mode == DuplicateMode.DUPLICATES_FOLDER:
+                dups_dir += 1
+            else:
+                kept += 1
+        except Exception:
+            it.flattened_ok = False
+            it.error_code = ERR_FLATTEN
+
+    # Prune empty folders (except target root and staging dirs)
+    for dp, _, _ in walk(config.target_dir, topdown=False):
+        dp_norm = str(dp.resolve()).lower()
+        if dp_norm == str(config.target_dir.resolve()).lower() or dp.name.casefold() in ("json",):
+            continue
+        if any(dp_norm.startswith(str(s.resolve()).lower()) for s in config.target_dir.glob("_stage_*")):
+            continue
+        try:
+            if not any(dp.iterdir()):
+                dp.rmdir()
+        except OSError:
+            pass
+    pb.done()
+    return kept, dups_dir, dups_del, renamed
+
+
+# ----- Stage 7: Date Resolution -----
+
+def resolve_dates(
+    items: list[MediaItem],
+    csv_map: dict,
+    json_index: JSONIndex,
+    embedded_dates: dict[str, datetime],
+) -> tuple[int, int, int, int, int]:
+    """Resolve dates in priority order, reusing the pre-resolved external lookup."""
+    from_csv = from_fn = from_json = from_exif = unresolved = 0
+    need_json = []
+
+    pb = Progress("Checking metadata.csv + names", len(items))
+    for it in items:
+        pb.step()
+        pre = getattr(it, "_pre_resolved_external", None)
+        if pre:
+            dt, source, match_kind, match_warning, sidecar = pre
+            it.csv_match, it.csv_warning = match_kind, match_warning
+            if sidecar:
+                it.sidecar_path = sidecar
+            if dt is not None:
+                it.capture_dt, it.date_source = dt, source
+                if source == DateSource.CSV:
+                    from_csv += 1
+                elif source == DateSource.FILENAME:
+                    from_fn += 1
+                elif source == DateSource.JSON:
+                    from_json += 1
+                continue
+        else:
+            dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, *_item_csv_identity(it), it.album)
+            it.csv_match, it.csv_warning = match_kind, match_warning
+            if dt_csv:
+                it.capture_dt, it.date_source = dt_csv, DateSource.CSV
+                from_csv += 1
+                continue
+            if dt := extract_filename_date(it.name):
+                it.capture_dt, it.date_source = dt, DateSource.FILENAME
+                from_fn += 1
+                continue
+        need_json.append(it)
+    pb.done()
+
+    pb = Progress("Reading JSON timestamps", len(need_json))
+    need_exif = []
+    for it in need_json:
+        pb.step()
+        # A pre-resolved JSON lookup was already read in the cache-validation pass.
+        pre = getattr(it, "_pre_resolved_external", None)
+        if pre and pre[1] == DateSource.JSON and pre[0] is not None:
+            it.capture_dt, it.date_source = pre[0], DateSource.JSON
+            it.sidecar_path = pre[4]
+            from_json += 1
+            continue
+        jp = json_index.find(it.path, it.album, it.orig_path)
+        it.sidecar_path = jp
+        if dt := (read_json_date(jp) if jp else None):
+            it.capture_dt, it.date_source = dt, DateSource.JSON
+            from_json += 1
+        else:
+            need_exif.append(it)
+    pb.done()
+
+    pb = Progress("Using embedded capture dates", len(need_exif))
+    for it in need_exif:
+        pb.step()
+        dt = embedded_dates.get(it.norm_path)
+        if dt:
+            it.capture_dt, it.date_source = dt, DateSource.EXIF
+            from_exif += 1
+        else:
+            unresolved += 1
+            if it.error_code == 0:
+                it.error_code = ERR_NO_DATE
+    pb.done()
+    return from_csv, from_fn, from_json, from_exif, unresolved
+
+
+# ----- Stage 8: Stamp & Sync -----
+
+def mark_item_error(item: MediaItem, code: int, detail: str) -> None:
+    """Preserve the first error code while retaining every stage-specific detail."""
+    if not item.error_code:
+        item.error_code = code
+    if detail:
+        item.error_detail = " | ".join(part for part in (item.error_detail, detail) if part)
+
+
+def _date_field_tag_names(fields: dict[str, list[datetime]]) -> set[str]:
+    return {key.rsplit(":", 1)[-1] for key, values in fields.items() if values}
+
+
+def _embedded_field_matches(key: str, value: datetime, expected: datetime) -> bool:
+    """Compare IPTC split date/time components at their actual stored precision."""
+    group, _, leaf = key.rpartition(":")
+    if group.casefold() == "iptc":
+        if leaf in ("DateCreated", "DigitalCreationDate"):
+            return value.date() == expected.date()
+        if leaf in ("TimeCreated", "DigitalCreationTime"):
+            return value.time().replace(microsecond=0) == expected.time().replace(microsecond=0)
+    return abs((value - expected).total_seconds()) <= 2.0
+
+
+def embedded_date_fields_match(fields: dict[str, list[datetime]], expected: datetime, is_video: bool) -> bool:
+    """True only when all present date tags agree and the format's core date families exist."""
+    flat = [(key, value) for key, values in fields.items() for value in values]
+    if not flat:
+        return False
+    if any(not _embedded_field_matches(key, value, expected) for key, value in flat):
+        return False
+
+    names = _date_field_tag_names(fields)
+    capture_names = {"DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated", "CreationDate"}
+    create_names = {"CreateDate", "SubSecCreateDate", "DateTimeDigitized", "DigitalCreationDate", "MediaCreateDate", "TrackCreateDate"}
+    modify_names = {"ModifyDate", "SubSecModifyDate", "MediaModifyDate", "TrackModifyDate"}
+
+    # Photos must have all three conventional date dimensions. Video containers
+    # vary, so require a creation/capture date and a modification date family.
+    if is_video:
+        return bool(names & (capture_names | create_names)) and bool(names & modify_names)
+    return bool(names & capture_names) and bool(names & create_names) and bool(names & modify_names)
+
+
+def serialize_embedded_date_fields(fields: dict[str, list[datetime]]) -> str:
+    """Compact, audit-friendly representation of every recognized embedded date field."""
+    payload = {key: [value.isoformat(sep=" ") for value in values]
+               for key, values in sorted(fields.items()) if values}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def filesystem_date_snapshot(path: Optional[Path]) -> tuple[str, str]:
+    """Read Windows creation and filesystem modification timestamps for auditing."""
+    if not path or not path.exists():
+        return "", ""
+    try:
+        st = path.stat()
+        if os.name == "nt":
+            created_ts = getattr(st, "st_birthtime", st.st_ctime)
+            created = datetime.fromtimestamp(created_ts).isoformat(sep=" ")
+        else:
+            created = "not_supported"
+        modified = datetime.fromtimestamp(st.st_mtime).isoformat(sep=" ")
+        return created, modified
+    except (OSError, OverflowError, ValueError):
+        return "", ""
+
+
+def filesystem_date_alignment(item: MediaItem) -> tuple[Optional[bool], Optional[bool]]:
+    """Preview whether Windows creation and filesystem modification dates match capture date."""
+    if not item.capture_dt:
+        return None, None
+
+    def aligned(raw: str) -> Optional[bool]:
+        if not raw or raw == "not_supported":
+            return None
+        try:
+            actual = datetime.fromisoformat(raw)
+        except (TypeError, ValueError):
+            return None
+        return abs((actual - item.capture_dt).total_seconds()) <= 2.0
+
+    created_raw = getattr(item, "_filesystem_created_before", "")
+    modified_raw = getattr(item, "_filesystem_modified_before", "")
+    created = aligned(created_raw) if os.name == "nt" else None
+    modified = aligned(modified_raw)
+    return created, modified
+
+
+def write_metadata(
+    items: list[MediaItem],
+    exiftool: ExifTool,
+    write_video: bool,
+    embedded_dates: dict[str, datetime],
+) -> tuple[set[str], int, int]:
+    """Normalize all supported embedded date fields, not just the first date found."""
+    candidates = [it for it in items if it.capture_dt]
+    pending_photos, pending_videos = [], []
+    unchanged = 0
+    pb = Progress("Checking all embedded date fields", len(candidates))
+    for item in candidates:
+        if item.media_type == MediaType.VIDEO and not write_video:
+            item.metadata_write_status = "not_requested"
+            item.metadata_verify_status = "not_required"
+            pb.step()
+            continue
+        if item.media_type not in (MediaType.PHOTO, MediaType.VIDEO):
+            item.metadata_write_status = "not_supported"
+            item.metadata_verify_status = "not_required"
+            pb.step()
+            continue
+
+        current_fields = getattr(item, "_embedded_date_fields_before", {})
+        if embedded_date_fields_match(current_fields, item.capture_dt, item.media_type == MediaType.VIDEO):
+            item.metadata_write_status = "already_correct"
+            item.metadata_verify_status = "verified"
+            item.embedded_date_after = item.capture_dt
+            item._embedded_date_fields_after = current_fields
+            unchanged += 1
+            pb.step()
+            continue
+
+        item.metadata_write_status = "pending"
+        item.metadata_verify_status = "pending"
+        pair = (item.path, item.capture_dt)
+        (pending_videos if item.media_type == MediaType.VIDEO else pending_photos).append(pair)
+    pb.done()
+
+    total_pending = len(pending_photos) + len(pending_videos)
+    pb = Progress("Writing normalized embedded dates", total_pending)
+    failed = exiftool.write_dates(pending_photos, is_video=False, on_progress=pb.step)
+    failure_details = dict(getattr(exiftool, "last_errors", {}))
+    failed_video = exiftool.write_dates(pending_videos, is_video=True, on_progress=pb.step)
+    failed.update(failed_video)
+    failure_details.update(getattr(exiftool, "last_errors", {}))
+    pb.done()
+
+    for item in candidates:
+        if item.metadata_write_status != "pending":
+            continue
+        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        if key in failed:
+            item.metadata_write_status = "failed"
+            item.metadata_verify_status = "not_run"
+            item.metadata_write_error = failure_details.get(key, "ExifTool reported a write failure; no diagnostic was returned.")
+            mark_item_error(item, ERR_METADATA_WRITE, f"Embedded metadata write failed: {item.metadata_write_error}")
+        else:
+            item.metadata_write_status = "written"
+            item.metadata_verify_status = "pending"
+    return failed, total_pending - len(failed), unchanged
+
+
+def verify_written_metadata(
+    items: list[MediaItem], exiftool: ExifTool,
+) -> set[str]:
+    """Read back every recognized embedded date field and verify consistency."""
+    written = [item for item in items if item.metadata_write_status == "written" and item.path]
+    if not written:
+        return set()
+
+    msg("Verify dates", "stage")
+    pb = Progress("Reading back embedded date fields", len(written))
+    if hasattr(exiftool, "read_date_fields"):
+        actual_by_path = exiftool.read_date_fields(
+            [item.path for item in written], on_progress=lambda count: pb.step(count), fast=False
+        )
+    else:
+        # Protocol-compatible fallback for third-party ExifTool adapters.
+        simple = exiftool.read_dates([item.path for item in written], on_progress=lambda count: pb.step(count))
+        actual_by_path = {key: {"DateTimeOriginal": [value]} for key, value in simple.items()}
+    pb.done()
+
+    failed: set[str] = set()
+    for item in written:
+        key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        actual_fields = actual_by_path.get(key, {})
+        item._embedded_date_fields_after = actual_fields
+        all_values = [(tag, value) for tag, values in actual_fields.items() for value in values]
+        mismatches = [
+            f"{tag}={actual.isoformat(sep=' ')}"
+            for tag, actual in all_values
+            if not _embedded_field_matches(tag, actual, item.capture_dt)
+        ]
+        if not embedded_date_fields_match(actual_fields, item.capture_dt, item.media_type == MediaType.VIDEO):
+            item.metadata_verify_status = "failed"
+            if mismatches:
+                item.metadata_verify_error = "Date fields differ from the resolved capture date: " + "; ".join(mismatches[:12])
+            elif not all_values:
+                item.metadata_verify_error = "ExifTool readback returned no recognized embedded date fields."
+            else:
+                item.metadata_verify_error = "One or more required date-field families are missing after writing."
+        else:
+            item.metadata_verify_status = "verified"
+            preferred = next((value for tag, value in all_values
+                              if tag.rsplit(":", 1)[-1] in ("DateTimeOriginal", "SubSecDateTimeOriginal", "CreationDate", "CreateDate")), None)
+            item.embedded_date_after = preferred or item.capture_dt
+            continue
+        failed.add(key)
+        mark_item_error(item, ERR_METADATA_VERIFY, f"Embedded metadata verification failed: {item.metadata_verify_error}")
+    return failed
+
+
+def sync_filesystem_timestamps(items: list[MediaItem]) -> tuple[int, int]:
+    """Attempt filesystem timestamps for every resolved file, regardless of EXIF outcome."""
+    fully_synced = modified_synced = 0
+    pb = Progress("Synchronizing filesystem timestamps", len(items))
+    for item in items:
+        pb.step()
+        if not item.capture_dt:
+            continue
+        if not item.path or not item.path.exists():
+            item.filesystem_modified_status = "failed"
+            item.filesystem_created_status = "not_attempted" if os.name == "nt" else "not_applicable"
+            item.synced_ok = False
+            item.filesystem_error = "Media file is missing at timestamp synchronization."
+            mark_item_error(item, ERR_FILESYSTEM_MODIFIED, item.filesystem_error)
+            continue
+
+        created_aligned, modified_aligned = filesystem_date_alignment(item)
+        # Validate the real filesystem values first. Leave already-correct timestamps untouched.
+        if modified_aligned is True and (created_aligned is True or os.name != "nt"):
+            item.filesystem_modified_status = "synced"
+            item.filesystem_created_status = "synced" if os.name == "nt" else "not_applicable"
+            item.filesystem_error = ""
+            item._filesystem_created_after, item._filesystem_modified_after = filesystem_date_snapshot(item.path)
+            item.synced_ok = True
+            modified_synced += 1
+            fully_synced += 1
+            continue
+
+        modified, created, detail = sync_os_timestamps_detailed(item.path, item.capture_dt)
+        item.filesystem_modified_status = modified
+        item.filesystem_created_status = created
+        item.filesystem_error = detail
+        item._filesystem_created_after, item._filesystem_modified_after = filesystem_date_snapshot(item.path)
+        item.synced_ok = modified == "synced" and created in ("synced", "not_applicable")
+        if modified == "synced":
+            modified_synced += 1
+        else:
+            mark_item_error(item, ERR_FILESYSTEM_MODIFIED, detail or "Filesystem modification time failed.")
+        if created == "failed":
+            mark_item_error(item, ERR_WINDOWS_CREATED, detail or "Windows creation time failed.")
+        if item.synced_ok:
+            fully_synced += 1
+    pb.done()
+    return fully_synced, modified_synced
+
+
+def archive_json_sidecars(
+    items: list[MediaItem], json_index: JSONIndex, target_dir: Path, move_json: bool = True,
+) -> int:
+    """Archive every matched sidecar, whether or not its media date was resolved."""
+    if not move_json:
+        return 0
+    json_dir = target_dir / "json"
+    moved = 0
+    pb = Progress("Archiving JSON sidecars", len(items))
+    for item in items:
+        pb.step()
+        if not item.path or not item.path.exists():
+            continue
+        sidecar = json_index.find(item.path, item.album, item.orig_path)
+        item.sidecar_path = sidecar
+        if not sidecar or not sidecar.exists():
+            continue
+        try:
+            json_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                archived = sidecar.resolve().is_relative_to(json_dir.resolve())
+            except (OSError, ValueError):
+                archived = False
+            if archived:
+                item.sidecar_archived = True
+                continue
+            dest = unique_dest(json_dir, sidecar.name)
+            shutil.move(str(sidecar), str(dest))
+            item.sidecar_path, item.sidecar_archived = dest, True
+            moved += 1
+        except OSError as exc:
+            detail = f"JSON sidecar archive failed ({sidecar.name}): {exc}"
+            mark_item_error(item, ERR_JSON_ARCHIVE, detail)
+            msg(detail, "warning")
+    pb.done()
+    return moved
+
+
+
+
+# ----- Stage 9: List.csv -----
+
+def _make_list_row(idx: int, manifest_entry: ManifestEntry, csv_map: dict) -> ListRow:
+    """Build one deterministic worklist row from one media manifest entry."""
+    name = manifest_entry.name or ""
+    ext = (manifest_entry.ext or "").lower()
+    album = manifest_entry.album or "Unsorted"
+    archive = manifest_entry.archive or ""
+    rel_path = manifest_entry.path or ""
+    size = manifest_entry.size
+    crc = manifest_entry.crc or ""
+    target_dt = None
+    date_source = ""
+    notes = []
+
+    dt_csv = lookup_csv_date(csv_map, name, size, album)
+    if dt_csv:
+        target_dt = dt_csv
+        date_source = "csv"
+    else:
+        dt_fn = extract_filename_date(name)
+        if dt_fn:
+            target_dt = dt_fn
+            date_source = "fn"
+
+    if target_dt is None:
+        date_source = "json_pending"
+        notes.append("awaiting_json_or_exif")
+
+    needs_attention = target_dt is None
+    status = "needs_check" if target_dt else "missing_date"
+    return ListRow(
+        item_id=idx, needs_attention=needs_attention, status=status,
+        date_source=date_source, target_date=target_dt, current_date=target_dt,
+        name=name, ext=ext, album=album, archive=archive, rel_path=rel_path,
+        size=size, crc=crc, notes=";".join(notes),
+    )
+
+
+def _worklist_row_matches_manifest(row: ListRow, entry: ManifestEntry) -> bool:
+    """Reject a partial saved row if its identity no longer matches the manifest."""
+    return (
+        row.name.casefold() == (entry.name or "").casefold()
+        and row.ext.casefold() == (entry.ext or "").casefold()
+        and row.archive.casefold() == (entry.archive or "").casefold()
+        and row.rel_path.replace("\\", "/").casefold() == (entry.path or "").replace("\\", "/").casefold()
+        and row.album.casefold() == (entry.album or "Unsorted").casefold()
+        and row.size == entry.size
+        and (row.crc or "").upper() == (entry.crc or "").upper()
+    )
+
+
+def build_list_rows(
+    manifest_rows: list[ManifestEntry], csv_map: dict,
+    album_filter: Optional[str] = None,
+    state_store: Optional[StateStore] = None,
+    fingerprint: Optional[str] = None,
+    batch_size: int = 250,
+) -> list[ListRow]:
+    """Build/recover the media worklist with incremental SQLite commits.
+
+    The fingerprint covers the complete manifest plus metadata.csv SHA-256 values.
+    Saved rows are reused only when their position and manifest identity still match.
+    On interruption, at most the uncommitted batch is recomputed.
+    """
+    norm_filter = album_filter.strip().casefold() if album_filter else None
+    media = [entry for entry in manifest_rows
+             if not entry.is_json and (entry.ext or "").casefold() in MEDIA_EXTS
+             and (not norm_filter or (entry.album or "").strip().casefold() == norm_filter)]
+
+    saved: dict[int, ListRow] = {}
+    if state_store is not None and fingerprint:
+        state_store.begin_worklist_build(fingerprint, len(media))
+        saved = state_store.load_partial_worklist(fingerprint, len(media))
+        # Validate saved identities before reusing them. Any stale/corrupt row is rebuilt.
+        for index in list(saved):
+            if not _worklist_row_matches_manifest(saved[index], media[index - 1]):
+                del saved[index]
+
+    rows_by_index = dict(saved)
+    pb = Progress("Building / resuming work list", len(media))
+    if saved:
+        pb.step(len(saved))
+        msg(f"Resuming work list: {len(saved):,}/{len(media):,} rows already saved in state.db", "success")
+
+    pending: list[ListRow] = []
+    commit_size = max(1, int(batch_size))
+    for idx, entry in enumerate(media, 1):
+        if idx in rows_by_index:
+            continue
+        row = _make_list_row(idx, entry, csv_map)
+        rows_by_index[idx] = row
+        pending.append(row)
+        if state_store is not None and fingerprint and len(pending) >= commit_size:
+            state_store.save_partial_worklist_batch(fingerprint, pending)
+            pending.clear()
+        pb.step()
+
+    if state_store is not None and fingerprint and pending:
+        state_store.save_partial_worklist_batch(fingerprint, pending)
+    pb.done()
+
+    rows = [rows_by_index[index] for index in range(1, len(media) + 1)]
+    rows.sort(key=lambda row: (0 if row.needs_attention else 1, row.item_id))
+    if state_store is not None and fingerprint:
+        state_store.save_worklist(fingerprint, rows)
+        msg(f"Work list saved and verified in state.db ({len(rows):,} media rows)", "success")
+    return rows
+
+
+
+
+
+
+# ----- Logging -----
+
+
+
+def archive_signatures(archives: list[Path]) -> dict[str, tuple[int, int]]:
+    """Capture archive size and modification time so LIVE can reuse its exact preview."""
+    result = {}
+    for archive in archives:
+        stat = archive.stat()
+        result[str(archive.resolve()).casefold()] = (stat.st_size, stat.st_mtime_ns)
+    return result
+
+
+def validate_run_plan(plan: RunPlan) -> None:
+    """Refuse LIVE when sources changed or the Takeout is below the album count."""
+    expected = metadata_unique_count(plan.metadata_records)
+    actual = len(plan.list_rows)
+    if actual < expected:
+        raise RuntimeError(
+            f"Takeout contains {actual:,} media entries but metadata.csv identifies "
+            f"{expected:,} unique Google Photos items. LIVE is blocked to avoid "
+            "processing an incomplete album. Check that all ZIP parts are present."
+        )
+    if archive_signatures(plan.archives) != plan.archive_signatures:
+        raise RuntimeError("A Takeout ZIP changed after the preview. Run a new dry preview before LIVE.")
+    try:
+        if plan.metadata_files and _path_signatures(plan.metadata_files) != plan.metadata_signatures:
+            raise RuntimeError("A metadata.csv file changed after the preview. Run a new dry preview before LIVE.")
+        if plan.folder_files and _path_signatures(plan.folder_files) != plan.folder_signatures:
+            raise RuntimeError("An existing Takeout folder file changed after the preview. Run a new dry preview before LIVE.")
+    except OSError as exc:
+        raise RuntimeError(f"An inventoried source disappeared or became inaccessible after preview: {exc}") from exc
+
+
+def _path_signatures(paths: list[Path], label: str = "Check files") -> dict[str, tuple[int, int]]:
+    signatures = {}
+    progress = Progress(label, len(paths))
+    for path in paths:
+        try:
+            st = path.stat()
+            signatures[str(path.resolve()).casefold()] = (st.st_size, st.st_mtime_ns)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot inspect file signature for {path}: {exc}") from exc
+        progress.step()
+    progress.done()
+    return signatures
+
+
+def build_repair_plan(config: Config, exiftool: ExifTool) -> RepairPlan:
+    """Build repair preview state by running the reusable repair-discovery recipe."""
+    context = PipelineContext(config=config, mode="REPAIR_PREVIEW")
+    context.state["exiftool"] = exiftool
+    execute_workflow(context, REPAIR_PREVIEW_WORKFLOW)
+    return context.state["plan"]
+
+
+
+def validate_repair_plan(config: Config, plan: RepairPlan) -> None:
+    """Ensure media, metadata.csv files, and ZIP sources have not changed since preview."""
+    # The preview already froze the complete media inventory. Re-walking every
+    # directory and rebuilding the identity map here duplicated discovery work;
+    # stat the frozen paths directly to detect changes/disappearances instead.
+    current_media_signatures = _path_signatures([item.path for item in plan.items if item.path])
+    if current_media_signatures != plan.media_signatures:
+        raise RuntimeError("The media files changed after the repair preview. Run a new preview before LIVE.")
+    if _path_signatures(plan.metadata_files) != plan.metadata_signatures:
+        raise RuntimeError("A metadata.csv file changed after the repair preview. Run a new preview before LIVE.")
+    json_paths = [path for paths in plan.json_index.by_dir.values() for path in paths]
+    if _path_signatures(json_paths) != plan.json_signatures:
+        raise RuntimeError("A JSON sidecar changed after the repair preview. Run a new preview before LIVE.")
+    if archive_signatures(plan.archives) != plan.archive_signatures:
+        raise RuntimeError("A Takeout ZIP changed after the repair preview. Run a new preview before LIVE.")
+
+
+def _repair_preview_status(item: MediaItem, embedded_dates: dict[str, datetime], write_video: bool) -> str:
+    if not item.capture_dt:
+        return "unresolved"
+    if item.media_type == MediaType.VIDEO and not write_video:
+        return "filesystem_only_video_metadata_disabled"
+    fields = getattr(item, "_embedded_date_fields_before", {})
+    if embedded_date_fields_match(fields, item.capture_dt, item.media_type == MediaType.VIDEO):
+        return "already_correct"
+    return "ready_to_write"
+
+
+
+
+def run_date_repair(config: Config, exiftool: ExifTool, is_dry: bool,
+                    plan: Optional[RepairPlan] = None) -> RepairPlan:
+    """Execute the native date-repair recipe using the same reusable date blocks."""
+    label = "DRY PREVIEW" if is_dry else "LIVE"
+    if DASHBOARD:
+        DASHBOARD.message(f"DATE REPAIR {label} — {config.target_dir}", "stage")
+    else:
+        say(f"\n{INDENT}{C}{B}DATE REPAIR {label}{R} {D}— {config.target_dir}{R}")
+
+    if is_dry:
+        plan = build_repair_plan(config, exiftool)
+        write_metadata_accounting(config, plan.metadata_records, plan.items, RunStats(), "DATE REPAIR PREVIEW")
+        msg("Repair preview ready; no media files have been changed", "success")
+        return plan
+
+    if plan is None:
+        raise RuntimeError("LIVE date repair requires a completed dry-preview plan.")
+    context = PipelineContext(config=config, mode="LIVE")
+    context.state.update({"plan": plan, "exiftool": exiftool})
+    execute_workflow(context, configured_workflow(REPAIR_LIVE_WORKFLOW, config))
+    return plan
+
+
+def run_repair_with_ui(config: Config, exiftool: ExifTool, is_dry: bool,
+                       plan: Optional[RepairPlan] = None) -> RepairPlan:
+    """Use the same optional Rich dashboard for the targeted repair workflow."""
+    with dashboard_session():
+        return run_date_repair(config, exiftool, is_dry, plan)
+
+
+def execute_workflow(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
+    """Execute operation blocks with an atomic stage journal for Windows/full-run recovery."""
+    recovery = None
+    if context.mode == "LIVE":
+        recovery = RecoveryCheckpoint(context.config.target_dir)
+        recovery.begin_run(recipe.name)
+        context.state["recovery"] = recovery
+        prior = recovery.data.get("previous_run") or {}
+        if prior.get("status") in ("in_progress", "interrupted_or_failed"):
+            msg(
+                f"Previous run was interrupted during '{prior.get('last_stage') or 'an unknown stage'}'. "
+                "Existing files will be verified before any work is repeated.",
+                "warning",
+            )
+    for block_name in recipe.blocks:
+        if CANCEL_REQUESTED.is_set():
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise WorkflowCancelled("Cancelled safely at a workflow-stage boundary.")
+        block = OPERATION_BLOCKS.get(block_name)
+        if block is None:
+            raise RuntimeError(f"Workflow '{recipe.name}' references unknown block '{block_name}'.")
+        if recovery:
+            recovery.stage_started(block_name)
+        try:
+            block.handler(context)
+        except WorkflowCancelled:
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise
+        except Exception as exc:
+            if recovery:
+                recovery.stage_failed(block_name, str(exc))
+            raise RuntimeError(f"Workflow '{recipe.name}' stopped in block '{block_name}': {exc}") from exc
+        if recovery:
+            recovery.stage_completed(block_name)
+        if CANCEL_REQUESTED.is_set():
+            if recovery:
+                recovery.finish_run("cancelled")
+            raise WorkflowCancelled("Cancelled safely after the current workflow stage.")
+    if recovery:
+        recovery.finish_run("completed")
+    return context
+
+
+def _block_full_preflight_metadata(ctx: PipelineContext) -> None:
+    config, stats = ctx.config, ctx.stats
+    archives = discover_archives(config.target_dir)
+    groups = group_takeout_archives(archives)
+    ctx.state["takeout_groups"] = groups
+    if archives:
+        msg(f"Recognized {len(archives):,} ZIP part(s) across {len(groups):,} logical Takeout export(s). Parts are processed independently, not joined.", "info")
+        for group in groups:
+            if group["missing_parts_between_found"]:
+                missing = ", ".join(f"{n:03d}" for n in group["missing_parts_between_found"])
+                msg(f"Missing ZIP part number(s) in {group['group']}: {missing}", "warning")
+    msg("Check optional reference metadata.csv files", "stage")
+    records, metadata_files = load_metadata_records(config)
+    if config.album_filter:
+        selected = [record for record in records
+                    if _album_key(record.album) == _album_key(config.album_filter)]
+        if selected:
+            records = selected
+    archive_csv_count = 0
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    csv_map, csv_dated_rows = index_metadata_records(records)
+    ctx.state.update({
+        "archives": archives, "metadata_records": records, "metadata_files": metadata_files,
+        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
+        "csv_map": csv_map, "csv_dated_rows": csv_dated_rows,
+    })
+    stats.zips = len(archives)
+    stats.takeout_groups = len(groups)
+    stats.missing_takeout_parts = sum(len(group["missing_parts_between_found"]) for group in groups)
+    stats.metadata_csv_files = len(metadata_files)
+    stats.metadata_csv_in_archives = archive_csv_count
+    stats.metadata_csv_duplicate_copies = duplicate_csv_copies
+    stats.metadata_rows = len(records)
+    stats.metadata_unique_records = metadata_unique_count(records)
+    stats.metadata_dated_rows = csv_dated_rows
+
+
+def _worklist_fingerprint(manifest_rows: list[ManifestEntry], metadata_files: list[Path],
+                          album_filter: Optional[str]) -> str:
+    """Fingerprint the exact inputs that determine list.csv/worklist content."""
+    manifest_digest = _manifest_entries_digest([entry.__dict__ for entry in manifest_rows])
+    metadata = []
+    for path in sorted(metadata_files, key=lambda p: str(p).casefold()):
+        try:
+            metadata.append((str(path.resolve()).casefold(), path.stat().st_size, _sha256_path(path)))
+        except OSError:
+            metadata.append((str(path), -1, "missing"))
+    payload = {"manifest": manifest_digest, "metadata": metadata,
+               "album_filter": (album_filter or "").strip().casefold(),
+               "logic_version": WORKLIST_LOGIC_VERSION}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_legacy_worklist_datetime(value) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return parse_taken_dt(text)
+
+
+def _promote_legacy_worklist(
+    store: StateStore, manifest_rows: list[ManifestEntry], csv_map: dict,
+    fingerprint: str, album_filter: Optional[str],
+) -> Optional[list[ListRow]]:
+    """Reuse an old list.csv only when every row agrees with current manifest and date inputs."""
+    legacy = store.load_legacy_work_items()
+    if not legacy:
+        return None
+    norm_filter = album_filter.strip().casefold() if album_filter else None
+    expected = [entry for entry in manifest_rows
+                if not entry.is_json and (entry.ext or "").casefold() in MEDIA_EXTS
+                and (not norm_filter or (entry.album or "Unsorted").strip().casefold() == norm_filter)]
+    if len(legacy) != len(expected):
+        return None
+
+    expected_map = defaultdict(list)
+    for entry in expected:
+        key = (entry.archive.casefold(), entry.path.casefold(), entry.name.casefold())
+        expected_map[key].append(entry)
+
+    promoted: list[ListRow] = []
+    seen = Counter()
+    for data in legacy:
+        archive = str(data.get("archive", "")).strip()
+        rel_path = str(data.get("rel_path", data.get("path", ""))).replace("\\", "/").strip()
+        name = str(data.get("name", "")).strip()
+        key = (archive.casefold(), rel_path.casefold(), name.casefold())
+        candidates = expected_map.get(key, [])
+        if not candidates:
+            return None
+        entry = candidates[0]
+        seen[key] += 1
+        if seen[key] > len(candidates):
+            return None
+
+        try:
+            size = int(data.get("size")) if str(data.get("size", "")).strip() else None
+        except (TypeError, ValueError):
+            return None
+        ext = str(data.get("ext", "")).casefold().strip()
+        album = str(data.get("album", "Unsorted")).strip() or "Unsorted"
+        crc = str(data.get("crc", "")).strip().upper()
+        if size != entry.size or ext != entry.ext.casefold() or album.casefold() != (entry.album or "Unsorted").casefold():
+            return None
+        if entry.crc and crc != entry.crc.upper():
+            return None
+
+        expected_date = lookup_csv_date(csv_map, entry.name, entry.size, entry.album)
+        expected_source = "csv" if expected_date else ""
+        if expected_date is None:
+            expected_date = extract_filename_date(entry.name)
+            expected_source = "fn" if expected_date else "json_pending"
+        saved_date = _parse_legacy_worklist_datetime(data.get("target_date"))
+        saved_source = str(data.get("date_source", "")).casefold().strip()
+        if saved_source != expected_source:
+            return None
+        if (saved_date is None) != (expected_date is None):
+            return None
+        if saved_date is not None and expected_date is not None:
+            if saved_date.replace(tzinfo=None) != expected_date.replace(tzinfo=None):
+                return None
+
+        needs_attention_raw = str(data.get("needs_attention", "")).strip().casefold()
+        needs_attention = needs_attention_raw in {"1", "true", "yes", "y", "on"}
+        if needs_attention != (expected_date is None):
+            return None
+        try:
+            item_id = int(data.get("item_id", len(promoted) + 1))
+        except (TypeError, ValueError):
+            item_id = len(promoted) + 1
+        promoted.append(ListRow(
+            item_id=item_id, needs_attention=needs_attention,
+            status=str(data.get("status", "needs_check" if expected_date else "missing_date")),
+            date_source=expected_source, target_date=expected_date,
+            current_date=_parse_legacy_worklist_datetime(data.get("current_date")),
+            name=entry.name, ext=entry.ext.casefold(), album=entry.album or "Unsorted",
+            archive=entry.archive, rel_path=entry.path,
+            staged_path=str(data.get("staged_path", "")),
+            sidecar_path=str(data.get("sidecar_path", "")),
+            size=entry.size, crc=entry.crc or "", notes=str(data.get("notes", "")),
+        ))
+
+    if len(promoted) != len(expected):
+        return None
+    promoted.sort(key=lambda row: (0 if row.needs_attention else 1, row.item_id))
+    store.save_worklist(fingerprint, promoted)
+    store.clear_legacy_work_items()
+    msg(f"Promoted and validated previous list.csv into state.db ({len(promoted):,} media rows)", "success")
+    return promoted
+
+
+def _block_full_preflight_manifest(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
+    msg("Scan Takeout", "stage")
+    summary, manifest_rows = build_manifest(config, sevenzip)
+    worklist_key = _worklist_fingerprint(manifest_rows, state["metadata_files"], config.album_filter)
+    store = get_state_store(config.target_dir)
+    list_rows = store.load_worklist(worklist_key)
+    if list_rows is not None:
+        msg(f"Reusing validated work list from state.db ({len(list_rows):,} media rows)", "success")
+    else:
+        list_rows = _promote_legacy_worklist(
+            store, manifest_rows, state["csv_map"], worklist_key, config.album_filter
+        )
+        if list_rows is None:
+            msg("Build worklist", "stage")
+            list_rows = build_list_rows(
+                manifest_rows, state["csv_map"], album_filter=config.album_filter,
+                state_store=store, fingerprint=worklist_key, batch_size=250,
+            )
+    stats.source_media = len(list_rows)
+    stats.jsons = sum(1 for row in manifest_rows if row.is_json)
+    stats.from_csv = sum(1 for row in list_rows if row.date_source == "csv")
+    stats.from_fn = sum(1 for row in list_rows if row.date_source == "fn")
+    stats.unresolved = sum(1 for row in list_rows if not row.target_date)
+    stats.needs_attn = sum(1 for row in list_rows if row.needs_attention)
+    stats.skipped = 0
+    folder_files = [
+        config.target_dir / Path(entry.path)
+        for entry in manifest_rows
+        if entry.src == "folder" and (config.target_dir / Path(entry.path)).is_file()
+    ]
+    metadata_files = state["metadata_files"]
+    ctx.state["plan"] = RunPlan(
+        summary, manifest_rows, state["archives"], archive_signatures(state["archives"]),
+        list_rows, state["metadata_records"], len(metadata_files), state["archive_csv_count"],
+        metadata_files=metadata_files,
+        metadata_signatures=_path_signatures(metadata_files),
+        folder_files=folder_files,
+        folder_signatures=_path_signatures(folder_files),
+    )
+    summary_path = write_preflight_summary(config, stats)
+    msg(f"Preview ready: {len(list_rows):,} media entries; plan retained for LIVE; summary: {summary_path}", "success")
+
+
+def _block_validate_full_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("LIVE requires a completed dry-preview plan; run the preview first.")
+    validate_run_plan(plan)
+    ctx.state.update({
+        "archives": plan.archives, "metadata_records": plan.metadata_records,
+        "csv_map": index_metadata_records(plan.metadata_records)[0],
+        "list_rows": plan.list_rows,
+    })
+    ctx.stats.zips = len(plan.archives)
+    ctx.stats.source_media = len(plan.list_rows)
+    ctx.stats.jsons = sum(1 for row in plan.manifest_entries if row.is_json)
+    ctx.stats.metadata_csv_files = plan.metadata_csv_files
+    ctx.stats.metadata_csv_in_archives = plan.metadata_csv_in_archives
+    ctx.stats.metadata_rows = len(plan.metadata_records)
+    ctx.stats.metadata_unique_records = metadata_unique_count(plan.metadata_records)
+    _, ctx.stats.metadata_dated_rows = index_metadata_records(plan.metadata_records)
+    groups = group_takeout_archives(plan.archives)
+    ctx.stats.takeout_groups = len(groups)
+    ctx.stats.missing_takeout_parts = sum(len(group["missing_parts_between_found"]) for group in groups)
+    msg("Reusing dry-run manifest; no second manifest build", "success")
+
+
+def _block_extract_archives(ctx: PipelineContext) -> None:
+    config = ctx.config
+    sevenzip = SevenZipImpl(config.sevenzip_path) if config.sevenzip_path else None
+    msg("Extract media", "stage")
+    ctx.state["staging_dirs"] = extract_archives(
+        config, sevenzip, ctx.state["archives"], ctx.state.get("recovery"),
+        csv_map=ctx.state.get("csv_map"),
+    )
+
+
+def _block_discover_media(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    scan_roots = [config.target_dir] + state.get("staging_dirs", [])
+    msg("Find media + JSON", "stage")
+    items, json_count = discover_media(config, scan_roots)
+    msg(f"Found {len(items):,} unique media files and {json_count:,} JSON sidecars", "success")
+    state.update({"scan_roots": scan_roots, "items": items, "json_count": json_count})
+    if not stats.jsons:
+        stats.jsons = json_count
+    root_path = str(config.target_dir.resolve()).casefold()
+    stats.root_media = sum(1 for it in items if it.path and str(it.path.parent.resolve()).casefold() == root_path)
+    stats.nested_media = len(items) - stats.root_media
+
+
+def _record_item_operation(items: list[MediaItem], operation: str, status_getter) -> None:
+    """Persist operation outcomes with the current final-file stat signature."""
+    if not items:
+        return
+    store = _STATE_STORE or get_state_store((items[0].orig_path.parent if items[0].orig_path else Path.cwd()))
+    pending = []
+    for item in items:
+        key_path = item.orig_path or item.path
+        if not key_path:
+            continue
+        try:
+            key = str(key_path.resolve()).casefold()
+        except OSError:
+            key = str(key_path).casefold()
+        output_path = item.path or item.orig_path
+        details = {
+            "path": str(output_path), "name": item.name,
+            "size": item.size, "error_code": item.error_code,
+            "error_detail": item.error_detail[:500] if item.error_detail else "",
+            "capture_date": item.capture_dt.isoformat() if item.capture_dt else "",
+            "date_source": str(item.date_source or ""),
+            "metadata_write_status": item.metadata_write_status,
+            "metadata_verify_status": item.metadata_verify_status,
+            "filesystem_modified_status": item.filesystem_modified_status,
+            "filesystem_created_status": item.filesystem_created_status,
+        }
+        try:
+            if output_path and output_path.is_file():
+                st = output_path.stat()
+                details.update({
+                    "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns),
+                    "ctime_ns": int(st.st_ctime_ns), "st_dev": int(st.st_dev),
+                    "st_ino": int(st.st_ino),
+                })
+        except OSError:
+            pass
+        pending.append((key, operation, str(status_getter(item)), details))
+        if len(pending) >= 250:
+            store.record_operations(pending)
+            pending.clear()
+    if pending:
+        store.record_operations(pending)
+
+
+def _block_organize_media(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    items = state["items"]
+    store = get_state_store(config.target_dir)
+    prior = store.load_operation_status_by_output_path(("organize",))
+    all_organized = bool(items)
+    for item in items:
+        if not item.path or not item.path.is_file():
+            all_organized = False
+            break
+        path_key = os.path.normcase(os.path.abspath(str(item.path))).casefold()
+        record = prior.get(path_key, {}).get("organize", {})
+        details = record.get("details", {})
+        if record.get("status") != "complete" or str(details.get("path", "")).casefold() != str(item.path).casefold():
+            all_organized = False
+            break
+    if all_organized:
+        # The final paths and prior successful organization records agree for
+        # every discovered item. Duplicate hashing and flattening would repeat
+        # completed work without changing the result.
+        stats.kept = len(items)
+        stats.dups_dir = stats.dups_del = stats.renamed = 0
+        msg(f"Reusing completed organization for {len(items):,} existing media files; skipping duplicate hashing and flattening.", "success")
+    else:
+        msg("Check duplicates", "stage")
+        hash_same_size(items, config.workers, config.hash_chunk_mb)
+        msg("Organize albums", "stage")
+        kept, dups_dir, dups_del, renamed = flatten_items(config, items, config.duplicate_mode)
+        stats.kept, stats.dups_dir, stats.dups_del, stats.renamed = kept, dups_dir, dups_del, renamed
+    state["json_index"] = JSONIndex(config.target_dir, state["scan_roots"])
+    state["active_items"] = [it for it in items if it.path and it.flattened_ok]
+    expected = metadata_unique_count(state.get("metadata_records", []))
+    if len(state["active_items"]) < expected:
+        raise RuntimeError(
+            f"Only {len(state['active_items']):,} media files reached final album folders, "
+            f"below the {expected:,} unique Google Photos records. Processing stopped "
+            "before date correction so the incomplete output is not reported as complete."
+        )
+    if not all_organized:
+        _record_item_operation(items, "organize", lambda item: "complete" if item.path and item.flattened_ok else "needs_attention")
+
+
+def _block_load_repair_inventory(ctx: PipelineContext) -> None:
+    config, state = ctx.config, ctx.state
+    msg("Read metadata.csv", "stage")
+    records, metadata_files = load_metadata_records(config)
+    archives = discover_archives(config.target_dir)
+    archive_csv_count = 0
+    records, duplicate_csv_copies = deduplicate_identical_metadata_inventories(records)
+    # Date-repair uses the complete separately downloaded metadata.csv inventory.
+    # Media selection is applied independently, avoiding stale Android-only state.
+    csv_map, dated_rows = index_metadata_records(records)
+    msg("Find remaining media", "stage")
+    items, json_count = discover_media(config, [config.target_dir])
+    if not items:
+        raise RuntimeError("No existing media files were found in the selected target folder.")
+    json_index = JSONIndex(config.target_dir, [config.target_dir])
+    json_paths = {str(path.resolve()).casefold() for paths in json_index.by_dir.values() for path in paths}
+    json_paths.update(str(path.resolve()).casefold() for paths in json_index._global_json_lookup[0].values() for path in paths)
+    ctx.stats.jsons = len(json_paths)
+    state.update({
+        "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
+        "archive_csv_count": archive_csv_count, "duplicate_csv_copies": duplicate_csv_copies,
+        "csv_map": csv_map, "dated_rows": dated_rows, "items": items,
+        "json_count": len(json_paths), "json_index": json_index,
+    })
+
+
+def _block_read_embedded_dates(ctx: PipelineContext) -> None:
+    """Reuse previously verified metadata when the final file is unchanged.
+
+    Existing v5.3.9 operation records are supported: their path and size are
+    checked, and the current Windows timestamps must still agree with the
+    freshly resolved CSV/filename date. New records also validate mtime/file ID.
+    Failed or inconclusive files are always sent through ExifTool again.
+    """
+    state, config = ctx.state, ctx.config
+    items = state.get("active_items", state.get("items", []))
+    exiftool = state.get("exiftool")
+    if exiftool is None and config.exiftool_path:
+        exiftool = ExifToolImpl(config.exiftool_path, chunk_size=config.chunk_size)
+    state["exiftool"] = exiftool
+
+    # Resolve the non-embedded sources once; this both verifies the current
+    # date inputs and allows unchanged, previously verified files to bypass a
+    # repeated full ExifTool metadata read.
+    json_index = state.get("json_index")
+    csv_map = state.get("csv_map", {})
+    for item in items:
+        dt, source, match_kind, match_warning, sidecar = None, DateSource.UNKNOWN, "", "", None
+        dt_csv, match_kind, match_warning = lookup_csv_match(csv_map, *_item_csv_identity(item), item.album)
+        if dt_csv:
+            dt, source = dt_csv, DateSource.CSV
+        elif (dt_fn := extract_filename_date(item.name)) is not None:
+            dt, source = dt_fn, DateSource.FILENAME
+        elif json_index is not None:
+            sidecar = json_index.find(item.path, item.album, item.orig_path)
+            dt_json = read_json_date(sidecar) if sidecar else None
+            if dt_json:
+                dt, source = dt_json, DateSource.JSON
+        item._pre_resolved_external = (dt, source, match_kind, match_warning, sidecar)
+        item.csv_match, item.csv_warning = match_kind, match_warning
+        if sidecar:
+            item.sidecar_path = sidecar
+        item._filesystem_created_before, item._filesystem_modified_before = filesystem_date_snapshot(item.path)
+
+    store = get_state_store(config.target_dir)
+    previous = store.load_operation_status_by_output_path((
+        "embedded_metadata_write", "embedded_metadata_verify", "windows_timestamps"
+    ))
+    cached_count = 0
+    items_to_read: list[MediaItem] = []
+
+    for item in items:
+        cached_item = False
+        candidate = getattr(item, "_pre_resolved_external", None)
+        saved = previous.get(os.path.normcase(os.path.abspath(str(item.path))).casefold(), {}) if item.path else {}
+        write_rec = saved.get("embedded_metadata_write", {})
+        verify_rec = saved.get("embedded_metadata_verify", {})
+        fs_rec = saved.get("windows_timestamps", {})
+        write_status = str(write_rec.get("status", ""))
+        verified = str(verify_rec.get("status", "")) == "verified"
+        fs_verified = str(fs_rec.get("status", "")) == "verified"
+        date_text = str((fs_rec.get("details") or {}).get("capture_date", "") or
+                        (verify_rec.get("details") or {}).get("capture_date", "") or
+                        (write_rec.get("details") or {}).get("capture_date", ""))
+        source_text = str((fs_rec.get("details") or {}).get("date_source", "") or
+                          (verify_rec.get("details") or {}).get("date_source", "") or
+                          (write_rec.get("details") or {}).get("date_source", ""))
+        current_date = candidate[0] if candidate and candidate[0] is not None else None
+        current_source = candidate[1] if candidate and candidate[0] is not None else None
+
+        # For records created by 5.3.10+, embedded-only dates can also be reused.
+        if current_date is None and date_text and source_text == DateSource.EXIF:
+            try:
+                current_date = datetime.fromisoformat(date_text)
+                current_source = DateSource.EXIF
+            except ValueError:
+                current_date = None
+
+        if (current_date is not None and write_status in
+                ("written", "already_correct", "cached_written", "cached_already_correct")
+                and verified and fs_verified and item.path and item.path.is_file()):
+            try:
+                st = item.path.stat()
+                details = {}
+                for saved_record in (write_rec, verify_rec, fs_rec):
+                    details.update(saved_record.get("details") or {})
+                saved_size = details.get("size")
+                same_stat = saved_size is not None and int(saved_size) == int(st.st_size)
+                # New records carry a full stat signature. Legacy records only
+                # have size; those are accepted only if the current OS dates align.
+                if details.get("mtime_ns") is not None:
+                    same_stat = same_stat and int(details.get("mtime_ns")) == int(st.st_mtime_ns)
+                if details.get("ctime_ns") is not None:
+                    same_stat = same_stat and int(details.get("ctime_ns")) == int(st.st_ctime_ns)
+                if details.get("st_dev") is not None:
+                    same_stat = same_stat and int(details.get("st_dev")) == int(st.st_dev)
+                if details.get("st_ino") is not None:
+                    same_stat = same_stat and int(details.get("st_ino")) == int(st.st_ino)
+                if date_text and datetime.fromisoformat(date_text).replace(tzinfo=None) != current_date.replace(tzinfo=None):
+                    same_stat = False
+                item.capture_dt = current_date
+                created_aligned, modified_aligned = filesystem_date_alignment(item)
+                fs_aligned = modified_aligned is True and (created_aligned is True or os.name != "nt")
+                cached_item = bool(same_stat and fs_aligned)
+            except (OSError, ValueError, TypeError, OverflowError):
+                cached_item = False
+
+        if cached_item:
+            original_status = write_status
+            item._cached_metadata_verified = True
+            item._cached_original_write_status = original_status
+            item.metadata_write_status = (
+                "cached_written" if original_status in ("written", "cached_written")
+                else "cached_already_correct"
+            )
+            item.metadata_verify_status = "verified"
+            item.embedded_date_after = current_date
+            item.date_source = current_source
+            item.synced_ok = True
+            item.filesystem_modified_status = "synced"
+            item.filesystem_created_status = "synced" if os.name == "nt" else "not_applicable"
+            if current_source == DateSource.EXIF:
+                # Populate the embedded fallback so the normal date resolver
+                # can count this cached date without invoking ExifTool.
+                state.setdefault("cached_embedded_dates", {})[item.norm_path] = current_date
+            cached_count += 1
+        elif state.get("android_cutoff_only") and current_date is not None:
+            # A date cutoff needs no EXIF read when a trusted external source resolved it.
+            item.capture_dt, item.date_source = current_date, current_source
+        else:
+            items_to_read.append(item)
+
+    if cached_count:
+        msg(f"Reusing {cached_count:,} previously verified date results; ExifTool will read only remaining files.", "success")
+
+    if exiftool and items_to_read:
+        msg(f"Reading embedded date fields for {len(items_to_read):,} file(s) not already verified", "stage")
+        pb = Progress("Reading embedded date fields", len(items_to_read))
+        if hasattr(exiftool, "read_date_fields"):
+            date_fields = exiftool.read_date_fields(
+                [item.path for item in items_to_read if item.path],
+                on_progress=lambda count: pb.step(count), fast=False,
+            )
+            embedded_dates = {}
+            read_errors = getattr(exiftool, "last_read_errors", {})
+            if read_errors:
+                msg(f"ExifTool could not read embedded dates from {len(read_errors):,} file(s); other date sources will still be checked.", "warning")
+            priorities = ("DateTimeOriginal", "SubSecDateTimeOriginal", "DateCreated",
+                          "CreationDate", "CreateDate", "SubSecCreateDate", "DateTimeDigitized",
+                          "DigitalCreationDate", "MediaCreateDate", "TrackCreateDate")
+            for path_key, fields in date_fields.items():
+                for tag in priorities:
+                    value = next((values[0] for key, values in fields.items()
+                                  if key.rsplit(":", 1)[-1] == tag and values), None)
+                    if value is not None:
+                        embedded_dates[path_key] = value
+                        break
+        else:
+            date_fields = {}
+            embedded_dates = exiftool.read_dates(
+                [item.path for item in items_to_read if item.path],
+                on_progress=lambda count: pb.step(count),
+            )
+        pb.done()
+    else:
+        date_fields, embedded_dates = {}, {}
+        if not exiftool and items_to_read:
+            msg("ExifTool is unavailable; embedded metadata will not be read or written", "warning")
+
+    embedded_dates.update(state.get("cached_embedded_dates", {}))
+    state["embedded_dates"] = embedded_dates
+    state["embedded_date_fields"] = date_fields
+    read_keys = {item.norm_path for item in items_to_read}
+    read_errors = getattr(exiftool, "last_read_errors", {}) if exiftool else {}
+    for item in items:
+        item._embedded_date_before = embedded_dates.get(item.norm_path)
+        if item.norm_path in read_keys:
+            item._embedded_date_fields_before = date_fields.get(item.norm_path, {})
+        elif getattr(item, "_cached_metadata_verified", False):
+            item._embedded_date_fields_before = {"CACHE:Verified": [item.capture_dt]} if item.capture_dt else {}
+        else:
+            item._embedded_date_fields_before = {}
+        if item.norm_path in read_errors:
+            item.error_detail = " | ".join(part for part in (item.error_detail, "Embedded date read warning: " + read_errors[item.norm_path]) if part)
+
+
+def _block_resolve_dates(ctx: PipelineContext) -> None:
+    state, stats = ctx.state, ctx.stats
+    items = state.get("active_items", state.get("items", []))
+    msg("Resolve dates", "stage")
+    stats.from_csv, stats.from_fn, stats.from_json, stats.from_exif, stats.unresolved = resolve_dates(
+        items, state["csv_map"], state["json_index"], state.get("embedded_dates", {})
+    )
+    state["resolved_items"] = [item for item in items if item.capture_dt is not None]
+
+
+def _block_write_embedded_metadata(ctx: PipelineContext) -> None:
+    """Write missing/different embedded dates and retain per-file write outcomes."""
+    state, config = ctx.state, ctx.config
+    resolved = state.get("resolved_items", [])
+    exiftool = state.get("exiftool")
+    pending = [item for item in resolved if not getattr(item, "_cached_metadata_verified", False)]
+    if exiftool:
+        failed = set()
+        if pending:
+            msg(f"Writing only missing or different embedded metadata ({len(pending):,} file(s) require inspection)", "stage")
+            failed, _, _ = write_metadata(
+                pending, exiftool, config.write_video_metadata, state.get("embedded_dates", {})
+            )
+        else:
+            msg("All resolved files were previously verified; no embedded metadata writes needed.", "success")
+    else:
+        failed = set()
+        for item in pending:
+            if item.media_type == MediaType.VIDEO and not config.write_video_metadata:
+                item.metadata_write_status = "not_requested"
+                item.metadata_verify_status = "not_required"
+            else:
+                item.metadata_write_status = "unavailable"
+                item.metadata_verify_status = "not_run"
+                key = os.path.normcase(os.path.abspath(str(item.path))).casefold() if item.path else ""
+                if key:
+                    failed.add(key)
+                mark_item_error(item, ERR_METADATA_WRITE, "ExifTool is unavailable; embedded metadata was not written.")
+    state["failed_paths"] = failed
+    _record_item_operation(resolved, "embedded_metadata_write", lambda item: item.metadata_write_status)
+
+
+def _block_verify_embedded_metadata(ctx: PipelineContext) -> None:
+    """Read back only newly written dates and merge verification failures."""
+    state, stats = ctx.state, ctx.stats
+    resolved = state.get("resolved_items", [])
+    exiftool = state.get("exiftool")
+    failed = set(state.get("failed_paths", set()))
+    if exiftool and resolved:
+        failed.update(verify_written_metadata(resolved, exiftool))
+    state["failed_paths"] = failed
+    stats.metadata_written = sum(
+        1 for item in resolved
+        if item.metadata_write_status == "written" and item.metadata_verify_status == "verified"
+    )
+    stats.metadata_unchanged = sum(1 for item in resolved if item.metadata_write_status in ("already_correct", "cached_already_correct"))
+    stats.metadata_write_failed = sum(
+        1 for item in resolved if item.metadata_write_status in ("failed", "unavailable")
+    )
+    stats.metadata_verify_failed = sum(1 for item in resolved if item.metadata_verify_status == "failed")
+    _record_item_operation(resolved, "embedded_metadata_verify", lambda item: item.metadata_verify_status)
+
+
+def _block_sync_filesystem_timestamps(ctx: PipelineContext) -> None:
+    msg("Sync file dates", "stage")
+    synced, modified_synced = sync_filesystem_timestamps(ctx.state.get("resolved_items", []))
+    ctx.state["synced_count"] = synced
+    ctx.state["modified_synced_count"] = modified_synced
+    ctx.stats.synced = synced
+    resolved = ctx.state.get("resolved_items", [])
+    ctx.stats.filesystem_modified_failed = sum(1 for item in resolved if item.filesystem_modified_status == "failed")
+    ctx.stats.filesystem_created_failed = sum(1 for item in resolved if item.filesystem_created_status == "failed")
+    _record_item_operation(resolved, "windows_timestamps", lambda item: "verified" if item.synced_ok else "needs_attention")
+
+
+def _block_archive_json_sidecars(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    items = state.get("active_items", state.get("items", []))
+    moved = archive_json_sidecars(items, state["json_index"], config.target_dir, config.move_json)
+    state["json_moved"] = moved
+    stats.cleaned_jsons = moved
+    _record_item_operation(items, "json_sidecar_archive",
+                           lambda item: "archived" if item.sidecar_archived else
+                           "archive_failed" if item.error_code == ERR_JSON_ARCHIVE else "not_found")
+
+
+def _block_snapshot_repair_plan(ctx: PipelineContext) -> None:
+    state, config = ctx.state, ctx.config
+    items = state["items"]
+    android_only = bool(state.get("android_only_snapshot"))
+    json_paths = [] if android_only else [path for paths in state["json_index"].by_dir.values() for path in paths]
+    msg("Prepare transfer snapshot", "stage")
+    ctx.state["plan"] = RepairPlan(
+        items=items,
+        metadata_records=state["metadata_records"],
+        csv_map=state["csv_map"],
+        json_index=state["json_index"],
+        embedded_dates=state["embedded_dates"],
+        metadata_files=state["metadata_files"],
+        archives=state["archives"],
+        media_signatures=_path_signatures([item.path for item in items if item.path], "Check media files"),
+        metadata_signatures={} if android_only else _path_signatures(state["metadata_files"], "Check metadata files"),
+        json_signatures={} if android_only else _path_signatures(json_paths, "Check JSON sidecars"),
+        archive_signatures={} if android_only else archive_signatures(state["archives"]),
+        metadata_csv_duplicate_copies=state["duplicate_csv_copies"],
+        metadata_csv_in_archives=state["archive_csv_count"],
+        json_count=state["json_count"],
+        dated_csv_rows=state["dated_rows"],
+        media_roots=state.get("scan_roots", [config.target_dir]),
+    )
+
+
+def validate_android_repair_plan(plan: RepairPlan) -> None:
+    """Validate only media sources used by ADB; sidecars, CSVs and ZIPs are irrelevant here."""
+    current = _path_signatures([item.path for item in plan.items if item.path], "Validate Android media")
+    if current != plan.media_signatures:
+        raise RuntimeError("The media files changed after the Android preview. Run a new preview before LIVE.")
+
+
+def _block_validate_android_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("Android LIVE requires a completed transfer preview.")
+    validate_android_repair_plan(plan)
+
+
+def _block_validate_repair_plan(ctx: PipelineContext) -> None:
+    plan = ctx.state.get("plan")
+    if plan is None:
+        raise RuntimeError("LIVE date repair requires a completed dry-preview plan.")
+    validate_repair_plan(ctx.config, plan)
+    ctx.state.update({
+        "items": plan.items, "active_items": plan.items, "resolved_items": [i for i in plan.items if i.capture_dt],
+        "csv_map": plan.csv_map, "json_index": plan.json_index,
+        "embedded_dates": plan.embedded_dates,
+    })
+
+
+def cleanup_staging(config: Config, staging_dirs: list[Path]) -> int:
+    """Remove only fully empty staging trees; retain every unresolved file.
+
+    Earlier releases called this helper but did not include its definition,
+    causing a NameError after successful processing. This implementation never
+    deletes residual media, JSON, partial files, or unknown files.
+    """
+    removed = 0
+    for root in sorted({Path(p) for p in staging_dirs}, key=lambda p: len(p.parts), reverse=True):
+        if not root.exists() or not root.is_dir():
+            continue
+        # Prune empty child directories bottom-up, but never remove file contents.
+        try:
+            for base, dirs, files in os.walk(root, topdown=False):
+                if files:
+                    continue
+                for dirname in dirs:
+                    child = Path(base) / dirname
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
+                try:
+                    Path(base).rmdir()
+                    removed += 1
+                except OSError:
+                    pass
+        except OSError as exc:
+            msg(f"Could not finish staging cleanup for {root}: {exc}", "warning")
+        if root.exists():
+            residual = 0
+            try:
+                for _, _, files in os.walk(root):
+                    residual += len(files)
+            except OSError:
+                residual = -1
+            msg(
+                f"Preserved staging folder {root.name}: {residual if residual >= 0 else 'unknown'} unresolved file(s).",
+                "warning",
+            )
+    return removed
+
+
+def _block_write_full_reports(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    items = state["items"]
+    msg("Write reports", "stage")
+    stats.skipped = sum(1 for item in items if item.error_code != 0)
+    summary_path = write_metadata_accounting(config, state["metadata_records"], items, stats, "FULL PROCESSING")
+    msg(f"Audit and summary written to {config.report_dir}", "success")
+    cleanup_staging(config, state.get("staging_dirs", []))
+
+
+def _block_write_repair_reports(ctx: PipelineContext) -> None:
+    config, stats, state = ctx.config, ctx.stats, ctx.state
+    plan = state["plan"]
+    stats.skipped = sum(1 for item in plan.items if item.error_code != 0)
+    summary_path = write_metadata_accounting(config, plan.metadata_records, plan.items, stats, "DATE REPAIR")
+    print_repair_summary(config, plan, "LIVE", stats.metadata_written,
+                         stats.metadata_unchanged, stats.synced, stats.cleaned_jsons)
+    msg(f"Consolidated audit and summary written to {config.report_dir}", "success")
+
+
+def _block_android_load_inventory(ctx: PipelineContext) -> None:
+    """Load all selected album media; Google Photos records are a benchmark, not a filter."""
+    config, state, stats = ctx.config, ctx.state, ctx.stats
+    metadata_root = state.get("android_metadata_root", config.target_dir)
+    source_roots = list(dict.fromkeys(path.resolve() for path in (state.get("android_source_roots") or [config.target_dir])))
+    msg("Read metadata.csv", "stage")
+    records, metadata_files = load_metadata_records(config)
+    if state.get("android_only_snapshot"):
+        archives = []
+    else:
+        msg("Find ZIP archives", "stage")
+        archives = discover_archives(config.target_dir)
+    records, duplicate_copies = deduplicate_identical_metadata_inventories(records)
+    normalize_album = _album_key
+    if metadata_root.resolve() != config.target_dir.resolve():
+        album = normalize_album(config.target_dir.name)
+        subset = [record for record in records if normalize_album(record.album) == album]
+        if subset:
+            records = subset
+    elif not state.get("android_all_albums", True):
+        selected = {normalize_album(path.name) for path in source_roots}
+        subset = [record for record in records if normalize_album(record.album) in selected]
+        if subset:
+            records = subset
+    if not source_roots or any(not path.is_dir() for path in source_roots):
+        raise RuntimeError("One or more selected Android album folders no longer exist.")
+    msg("Find media files", "stage")
+    items, json_count = discover_media(config, source_roots)
+    if not items:
+        raise RuntimeError("No supported media files were found in the selected Android album folder(s).")
+    msg("Match media to Google Photos", "stage")
+    accounts = account_metadata_rows(records, items, config.target_dir)
+    matched_paths = {row.item.norm_orig_path for row in accounts if row.item and row.status == "present"}
+    additional = sum(1 for item in items if is_final_output_file(item, config.target_dir) and item.norm_orig_path not in matched_paths)
+    stats.metadata_rows = len(records)
+    stats.metadata_unique_records = metadata_unique_count(records)
+    stats.metadata_dated_rows = sum(bool(record.taken_dt) for record in records)
+    state.update({
+        "metadata_records": records, "metadata_files": metadata_files, "archives": archives,
+        "archive_csv_count": 0, "duplicate_csv_copies": duplicate_copies,
+        "csv_map": index_metadata_records(records)[0], "dated_rows": stats.metadata_dated_rows,
+        "items": items, "json_count": json_count, "scan_roots": source_roots,
+        "json_index": AndroidIndexRoot(config.target_dir) if state.get("android_only_snapshot") else JSONIndex(config.target_dir, source_roots),
+        "android_additional_count": additional,
+        "android_accounts": accounts,
+        "embedded_dates": {}, "embedded_date_fields": {},
+    })
+    stats.additional_media = additional
+    for folder in source_roots:
+        folder_items = [item for item in items if item.path and item.path.parent.resolve() == folder.resolve()]
+        msg(f"Source album: {folder} — {len(folder_items):,} media file(s)", "info")
+    msg(
+        f"Google Photos records: {stats.metadata_unique_records:,}; "
+        f"additional/unmatched media: {additional:,}. All {len(items):,} media files remain eligible.",
+        "success",
+    )
+
+
+def _block_android_build_plan(ctx: PipelineContext) -> None:
+    state, config = ctx.state, ctx.config
+    repair_plan: RepairPlan = state["plan"]
+    cutoff: Optional[date] = state["android_cutoff"]
+    destination = state["android_destination"]
+    records = []
+    progress = Progress("Build Android transfer list", len(repair_plan.items))
+    for item in repair_plan.items:
+        if cutoff and not item.capture_dt:
+            selection = "excluded_unknown_date"
+        elif cutoff and item.capture_dt and item.capture_dt.date() >= cutoff:
+            selection = "excluded_after_cutoff"
+        else:
+            selection = "eligible"
+        remote = android_destination_path(config.target_dir, item.path or item.orig_path, destination)
+        records.append(AndroidTransferRecord(
+            item=item, remote_path=remote, selection_status=selection,
+            device_serial=state["android_device"],
+        ))
+        progress.step()
+    progress.done()
+    accounts = state.get("android_accounts") or account_metadata_rows(
+        repair_plan.metadata_records, repair_plan.items, config.target_dir
+    )
+    transfer_plan = AndroidTransferPlan(
+        repair_plan=repair_plan,
+        adb_path=state["adb_path"],
+        device_serial=state["android_device"],
+        destination=destination,
+        cutoff_date=cutoff,
+        initial_batch_size=state["android_batch_size"],
+        records=records,
+        accounts=accounts,
+        transfer_loop_enabled=state.get("android_transfer_loop", False),
+        inter_batch_wait_seconds=state.get("android_inter_batch_wait", 60),
+    )
+    transfer_plan.additional_count = state.get("android_additional_count", 0)
+    state["android_plan"] = transfer_plan
+    ctx.state["android_candidates"] = [r for r in records if r.selection_status == "eligible"]
+
+
+def _block_android_write_preview(ctx: PipelineContext) -> None:
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    write_android_reports(plan, "PREVIEW")
+    candidates = sum(1 for record in plan.records if record.selection_status == "eligible")
+    excluded = len(plan.records) - candidates
+    msg(f"Android preview ready: {candidates:,} eligible; {excluded:,} excluded", "success")
+
+
+def _block_android_transfer_batches(ctx: PipelineContext) -> None:
+    """Transfer in batches; defer remote verification to grouped shell calls."""
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    pending = [r for r in plan.records if r.selection_status == "eligible"
+               and r.source_delete_status != "deleted_after_verification"]
+    batch_size = plan.initial_batch_size
+    if not pending:
+        plan.stopped_reason = "no eligible files remaining"
+        write_android_reports(plan, "LIVE")
+        msg("No eligible Android transfer files remain.", "success")
+        return
+
+    while pending:
+        if CANCEL_REQUESTED.is_set():
+            plan.stopped_reason = "paused by user at a safe batch boundary"
+            msg(plan.stopped_reason, "warning")
+            break
+        batch = pending[:batch_size]
+        msg(
+            f"Starting Android batch {plan.batches_completed + 1:,} "
+            f"({len(batch):,} files; {len(pending):,} eligible files remaining)", "stage"
+        )
+        batch_bytes = sum(max(0, r.item.size or 0) for r in batch)
+        ext_counts = defaultdict(int)
+        for record in batch:
+            ext_counts[(record.item.ext or Path(record.item.name).suffix).lower() or "[no ext]"] += 1
+        ext_summary = ", ".join(f"{ext} {count:,}" for ext, count in sorted(ext_counts.items()))
+        msg(f"Batch payload: {batch_bytes / (1024 ** 3):.2f} GiB across {len(batch):,} files · {ext_summary}", "info")
+        progress = Progress("ADB batch", len(batch), cancellable=False)
+        failed_record = None
+        try:
+            destination_checks = _inspect_remote_batch(plan, batch)
+        except Exception as exc:
+            plan.stopped_reason = f"destination preflight failed: {exc}"
+            msg(f"ADB batch preflight failed: {exc}", "error")
+            progress.done()
+            write_android_reports(plan, "LIVE")
+            return
+
+        # Keep adb push -a as the transfer primitive (one push per file, as in the
+        # user's fast PowerShell loop), but do no per-file follow-up shell calls.
+        for batch_offset, record in enumerate(batch):
+            file_size = max(0, record.item.size or (record.item.path.stat().st_size if record.item.path else 0))
+            ext = record.item.ext or Path(record.item.name).suffix or "[no ext]"
+            progress.set_detail(f"{record.item.name} · {ext} · {file_size / (1024 ** 2):.1f} MiB")
+            try:
+                _transfer_one_android_file(plan, record, destination_checks.get(batch_offset))
+            except Exception as exc:
+                record.error = str(exc)
+                if record.transfer_status == "pending":
+                    record.transfer_status = "failed"
+                if record.integrity_status == "not_attempted":
+                    record.integrity_status = "not_verified"
+                if record.timestamp_status == "not_attempted":
+                    record.timestamp_status = "not_verified"
+                record.source_delete_status = "retained"
+                failed_record = failed_record or record
+            progress.step()
+            if failed_record:
+                break
+
+        # Switch the same dashboard bar from transfer to grouped verification.
+        # Verification advances once per remotely checked chunk (up to 20 files).
+        progress.done()
+        verify_candidates = sum(
+            1 for r in batch
+            if r.transfer_status in ("pushed", "already_present") and not r.error
+        )
+        verify_progress = Progress("Verifying batch", verify_candidates, cancellable=False)
+        verify_failure = _verify_android_transfer_batch(plan, batch, verify_progress)
+        verify_progress.done()
+        failed_record = failed_record or verify_failure
+        verified_for_scan = [r for r in batch if r.source_delete_status == "deleted_after_verification"]
+        _request_android_media_scans(plan, verified_for_scan)
+
+        batch_operations = []
+        for record in batch:
+            source_key_path = record.item.orig_path or record.item.path
+            if source_key_path:
+                try:
+                    source_key = str(source_key_path.resolve()).casefold()
+                except OSError:
+                    source_key = str(source_key_path).casefold()
+                batch_operations.append((
+                    source_key, "android_transfer", record.transfer_status,
+                    {"destination": record.remote_path, "integrity": record.integrity_status,
+                     "timestamp": record.timestamp_status, "source_delete": record.source_delete_status,
+                     "error": record.error[:500] if record.error else ""},
+                ))
+        if batch_operations:
+            get_state_store(plan.repair_plan.json_index.target_dir).record_operations(batch_operations)
+        plan.batches_completed += 1
+        if failed_record:
+            write_android_reports(plan, "LIVE")
+            plan.stopped_reason = f"stopped after failure: {failed_record.item.name}"
+            msg(f"ADB transfer stopped on {failed_record.item.name}: {failed_record.error}", "error")
+            return
+
+        completed_ids = {id(record) for record in batch}
+        pending = [record for record in pending if id(record) not in completed_ids]
+        msg(
+            f"Batch ({plan.batches_completed}) complete. Verified and removed "
+            f"{sum(1 for r in batch if r.source_delete_status == 'deleted_after_verification'):,} "
+            f"local file(s). {len(pending):,} eligible files remain.", "success"
+        )
+        if not pending:
+            plan.stopped_reason = "all eligible files transferred and verified"
+            break
+        if plan.transfer_loop_enabled:
+            wait_seconds = plan.inter_batch_wait_seconds
+            if wait_seconds > 0:
+                msg(f"Waiting {wait_seconds:,} second(s) before the next batch. Press CTRL+C to pause safely.", "stage")
+                delay_progress = Progress("Batch delay", wait_seconds)
+                try:
+                    for _ in range(wait_seconds):
+                        time.sleep(1)
+                        delay_progress.step()
+                    delay_progress.done()
+                except (KeyboardInterrupt, WorkflowCancelled):
+                    delay_progress.done()
+                    plan.stopped_reason = "paused by user during inter-batch wait; remaining source files are intact"
+                    write_android_reports(plan, "LIVE")
+                    msg("Transfer paused. Verified batches remain complete; unprocessed source files are intact.", "warning")
+                    return
+            else:
+                msg("Next batch", "stage")
+            continue
+        while True:
+            try:
+                choice = input(
+                    f"  {C}?{R} Press ENTER for the next 100 files, enter a custom number, "
+                    "or type 'q' to pause: "
+                ).strip().lower()
+            except KeyboardInterrupt:
+                choice = "q"
+            if choice == "":
+                batch_size = 100
+                break
+            if choice == "q":
+                plan.stopped_reason = "paused by user; remaining source files are intact"
+                msg("Transfer paused. Run GTMO again and select Android transfer to resume with remaining source files.", "warning")
+                return
+            if choice.isdigit() and int(choice) > 0:
+                batch_size = int(choice)
+                break
+            msg("Enter a positive number, press ENTER for 100, or type 'q' to pause.", "warning")
+    write_android_reports(plan, "LIVE")
+
+def _block_android_write_reports(ctx: PipelineContext) -> None:
+    plan: AndroidTransferPlan = ctx.state["android_plan"]
+    write_android_reports(plan, "LIVE")
+    msg(f"Android transfer audit and summary updated in {plan.repair_plan.json_index.target_dir}", "success")
+
+
+ANDROID_PREVIEW_WORKFLOW = WorkflowRecipe(
+    "Android transfer preview with date cutoff",
+    ("android_load_inventory", "read_embedded_dates", "resolve_dates", "snapshot_repair_plan",
+     "android_build_plan", "android_write_preview"),
+)
+ANDROID_PREVIEW_NO_CUTOFF_WORKFLOW = WorkflowRecipe(
+    "Android transfer preview",
+    ("android_load_inventory", "snapshot_repair_plan", "android_build_plan", "android_write_preview"),
+)
+ANDROID_LIVE_WORKFLOW = WorkflowRecipe(
+    "Android ADB transfer",
+    ("validate_android_plan", "android_transfer_batches", "android_write_reports"),
+)
+
+
+OPERATION_BLOCKS = {
+    block.name: block for block in (
+        OperationBlock("full_preflight_metadata", _block_full_preflight_metadata),
+        OperationBlock("full_preflight_manifest", _block_full_preflight_manifest),
+        OperationBlock("validate_full_plan", _block_validate_full_plan),
+        OperationBlock("extract_archives", _block_extract_archives),
+        OperationBlock("discover_media", _block_discover_media),
+        OperationBlock("organize_media", _block_organize_media),
+        OperationBlock("load_repair_inventory", _block_load_repair_inventory),
+        OperationBlock("read_embedded_dates", _block_read_embedded_dates),
+        OperationBlock("resolve_dates", _block_resolve_dates),
+        OperationBlock("write_embedded_metadata", _block_write_embedded_metadata),
+        OperationBlock("verify_embedded_metadata", _block_verify_embedded_metadata),
+        OperationBlock("sync_filesystem_timestamps", _block_sync_filesystem_timestamps),
+        OperationBlock("archive_json_sidecars", _block_archive_json_sidecars),
+        OperationBlock("snapshot_repair_plan", _block_snapshot_repair_plan),
+        OperationBlock("validate_repair_plan", _block_validate_repair_plan),
+        OperationBlock("validate_android_plan", _block_validate_android_plan),
+        OperationBlock("write_full_reports", _block_write_full_reports),
+        OperationBlock("write_repair_reports", _block_write_repair_reports),
+        OperationBlock("android_load_inventory", _block_android_load_inventory),
+        OperationBlock("android_build_plan", _block_android_build_plan),
+        OperationBlock("android_write_preview", _block_android_write_preview),
+        OperationBlock("android_transfer_batches", _block_android_transfer_batches),
+        OperationBlock("android_write_reports", _block_android_write_reports),
+    )
+}
+
+FULL_DRY_WORKFLOW = WorkflowRecipe(
+    "Full Takeout preview", ("full_preflight_metadata", "full_preflight_manifest")
+)
+FULL_LIVE_WORKFLOW = WorkflowRecipe(
+    "Full Takeout processing", (
+        "validate_full_plan", "extract_archives", "discover_media", "organize_media",
+        "read_embedded_dates", "resolve_dates", "write_embedded_metadata",
+        "verify_embedded_metadata", "sync_filesystem_timestamps", "archive_json_sidecars",
+        "write_full_reports",
+    ),
+)
+REPAIR_PREVIEW_WORKFLOW = WorkflowRecipe(
+    "Date repair preview", (
+        "load_repair_inventory", "read_embedded_dates", "resolve_dates", "snapshot_repair_plan",
+    ),
+)
+REPAIR_LIVE_WORKFLOW = WorkflowRecipe(
+    "Date repair", (
+        "validate_repair_plan", "write_embedded_metadata", "verify_embedded_metadata",
+        "sync_filesystem_timestamps", "archive_json_sidecars", "write_repair_reports",
+    ),
+)
+
+
+def configured_workflow(recipe: WorkflowRecipe, config: Config) -> WorkflowRecipe:
+    """Apply Config choices to the recipe before running its ordered operation blocks."""
+    selected = tuple(
+        block for block in recipe.blocks
+        if not (block == "archive_json_sidecars" and not config.move_json)
+    )
+    return WorkflowRecipe(recipe.name, selected)
+
+
+def run_pass(config: Config, stats: RunStats, is_dry: bool, plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
+    """Run the selected full-processing recipe; dry preview state is reused for LIVE."""
+    label = "DRY PREVIEW" if is_dry else "LIVE"
+    if DASHBOARD:
+        DASHBOARD.message(f"{label} RUN — {config.target_dir}", "stage")
+    else:
+        say(f"\n{INDENT}{C}{B}{label} RUN{R} {D}— {config.target_dir}{R}")
+    context = PipelineContext(config=config, mode=label, stats=stats)
+    if plan is not None:
+        context.state["plan"] = plan
+    recipe = FULL_DRY_WORKFLOW if is_dry else FULL_LIVE_WORKFLOW
+    execute_workflow(context, configured_workflow(recipe, config))
+    return context.state.get("plan")
+
+
+def run_with_ui(config: Config, stats: RunStats, is_dry: bool,
+                plan: Optional[RunPlan] = None) -> Optional[RunPlan]:
+    """Run with Rich when available; --plain preserves the classic console."""
+    with dashboard_session():
+        return run_pass(config, stats, is_dry, plan)
+
+def _run_android_recipe(context: PipelineContext, recipe: WorkflowRecipe) -> PipelineContext:
+    """Execute an Android recipe with the same optional live terminal dashboard as GTMO."""
+    with dashboard_session():
+        return execute_workflow(context, recipe)
+
+
+def run_android_preview(
+    config: Config, adb_path: Path, device_serial: str, destination: str,
+    cutoff: Optional[date], batch_size: int, metadata_root: Optional[Path] = None,
+    source_roots: Optional[list[Path]] = None, all_albums: bool = True,
+    transfer_loop: bool = False, inter_batch_wait_seconds: int = 60,
+) -> AndroidTransferPlan:
+    """Build an ADB preview; date lookup runs only when a cutoff requires it."""
+    context = PipelineContext(config=config, mode="ANDROID PREVIEW")
+    context.state.update({
+        "android_only_snapshot": True,
+        "adb_path": adb_path, "android_device": device_serial,
+        "android_destination": destination, "android_cutoff": cutoff,
+        "android_cutoff_only": cutoff is not None, "android_batch_size": batch_size,
+        "android_transfer_loop": transfer_loop, "android_inter_batch_wait": inter_batch_wait_seconds,
+        "android_metadata_root": metadata_root or config.target_dir,
+        "android_source_roots": source_roots or [config.target_dir],
+        "android_all_albums": all_albums,
+    })
+    recipe = ANDROID_PREVIEW_WORKFLOW if cutoff else ANDROID_PREVIEW_NO_CUTOFF_WORKFLOW
+    _run_android_recipe(context, recipe)
+    return context.state["android_plan"]
+
+
+def run_android_live(plan: AndroidTransferPlan) -> AndroidTransferPlan:
+    """Validate the previewed source inventory, then execute the ADB-only transfer recipe."""
+    config = Config(target_dir=plan.repair_plan.json_index.target_dir)
+    context = PipelineContext(config=config, mode="ANDROID LIVE")
+    context.state.update({
+        "plan": plan.repair_plan,
+        "android_plan": plan,
+    })
+    _run_android_recipe(context, ANDROID_LIVE_WORKFLOW)
+    return plan
+
+
+from .android import (
+    _adb_connection_lost, _adb_server_listener_pids, _clear_stuck_adb_server,
+    _restart_adb_server, adb_run, adb_shell, find_adb, adb_devices,
+    verify_adb_device, sha256_file, android_destination_path,
+    normalize_android_destination, _inspect_remote_batch, _expected_remote_datetime,
+    _request_android_media_scans, _transfer_one_android_file,
+    _verify_android_transfer_batch,
+)
+
+
+from .takeout import (
+    MANIFEST_CACHE_SCHEMA, CHECKPOINT_SCHEMA, TAKEOUT_PART_RE,
+    _zip_inventory_fingerprint, _manifest_entries_digest,
+    _read_zip_manifest_cache, _write_zip_manifest_cache,
+    _manifest_entry_from_zip, _validated_legacy_manifest_entries,
+    build_manifest, write_manifest_files, RecoveryCheckpoint,
+    group_takeout_archives, _path_stat_record, _fingerprint_file, _archive_key,
+    _same_cached_file, _fingerprint_cache_key, _csv_expected_sizes, _crc32_file,
+    _verify_existing_member, _make_extraction_fingerprint, _stage_tag,
+    _member_album_keys, _json_collision_alias, FlattenedAlbumIndex,
+    _matching_final_candidates, _extract_zip_member_atomic,
+    extract_archives, discover_archives,
+)
+
+
+from .reports import (
+    AUDIT_FILE_NAME, SUMMARY_FILE_NAME,
+    write_preflight_summary, is_final_output_file, account_metadata_rows,
+    item_date_success, additional_date_result, write_unified_audit,
+    reconcile_albums, write_metadata_accounting, write_android_reports,
+)

@@ -13,11 +13,10 @@ dependencies = ["PySide6-Essentials>=6.8,<7"]
 [project.optional-dependencies]
 build = ["PyInstaller>=6.11,<7"]
 
-[tool.setuptools]
-package-dir = {"" = "src"}
-
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["gtmo*"]
+namespaces = false
 
 [tool.setuptools.dynamic]
 version = {attr = "gtmo.__version__"}
