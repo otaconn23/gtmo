@@ -1,84 +1,97 @@
+<div align="center">
+
 # GTMO
 
-**Media Organizer & Date Repair**
+**Organize media. Repair dates. Transfer to Android.**
 
-GTMO organizes, repairs and transfers photo and video collections. Google Takeout is one supported source, not a requirement: GTMO can also work directly on an existing media folder.
+One focused desktop utility for Google Takeout exports and everyday photo/video folders.
 
-> **Development status:** v5.7.0-beta.5 refines the application architecture, reduces the Windows executable footprint and adds a native Linux build while retaining the existing workflows. Test with copies and small batches before using it on a full collection.
+[**Download GTMO**](https://github.com/otaconn23/gtmo/releases) · [Documentation](docs/gui.md) · [Changelog](docs/CHANGELOG.md)
 
-## Choose a source
+![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-526579)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
+![Status](https://img.shields.io/badge/status-Beta-d69b35)
 
-- **Google Takeout export** — inventory ZIP archives, rebuild album folders, reconcile Google Photos metadata and preserve every discovered media file.
-- **Existing photo/video folder** — scan and date-repair an ordinary folder without requiring Takeout archives or metadata.csv.
+</div>
 
-Both workflows share the same date-resolution and metadata-writing engine wherever their operations overlap.
+## Choose what you're working with
 
-## Workflows
+| Google Takeout export | Existing media folder |
+|---|---|
+| Organize an export, rebuild album folders and reconcile Google Photos metadata. | Scan and repair an ordinary photo/video folder. No Takeout export or `metadata.csv` required. |
+| Inventory ZIP parts, resume extraction and account for every discovered media file. | Resolve dates from filenames, sidecars, reference CSV data and embedded metadata. |
 
-### Google Takeout
-- Inventory single and multipart Takeout ZIP exports.
-- Resume interrupted extraction using validated manifests and SQLite recovery state.
-- Match metadata.csv records without dropping unmatched media.
-- Derive album folders from Takeout paths and handle filename collisions safely.
-- Resolve capture dates from CSV metadata, filenames, JSON sidecars and embedded tags.
-- Archive JSON sidecars separately and produce accounting/audit reports.
+Both workflows share the same date-resolution and metadata-writing engine.
 
-### Existing media folders
-- Recursively scan supported photo and video formats.
-- Use a matching metadata.csv when available, but never require it.
-- Resolve dates from reference CSV data, filenames, JSON sidecars and embedded tags.
-- Preview date changes before writing metadata or synchronizing filesystem timestamps.
-- Do not extract archives, flatten folders or reorganize the collection.
+## Transfer to Android
 
-### Android transfer
-- Preview eligible media, destinations and conflicts.
-- Use batched ADB preflight, transfer, remote verification and media-scanner requests.
-- Retain local files unless remote verification succeeds.
-- Recover from recognized ADB connection failures without silently discarding local media.
+Send photos and videos to a connected Android device using ADB.
 
-## Safety and accounting
+- Preview the transfer scope, destination and conflicts.
+- Transfer and verify files in batches.
+- Keep local originals unless remote verification succeeds.
 
-- Every discovered media file remains accounted for, including unmatched and surplus Takeout media.
-- SQLite is the authoritative processing and recovery store.
-- Preview precedes live changes.
-- JSON archival is independent of date correction.
-- Android transfer does not run unrelated date-repair work.
-- A local source is deleted only after successful remote verification.
+Android transfer is a separate workflow; it does not run unrelated date-repair work.
 
-## Desktop app (Windows and Linux)
+## Download
 
-The release provides a native single-file application for Windows x64 (`GTMO.exe`) and Linux x86_64 (`GTMO-linux-x86_64`). Each includes the Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically by GTMO when a workflow first needs them. They are stored in GTMO's application-data area, not beside the executable, and you do not have to install or manage them yourself. An internet connection is required the first time each component is needed; later runs reuse the verified local copy.
+**[Get GTMO from GitHub Releases →](https://github.com/otaconn23/gtmo/releases)**
 
-PyInstaller extracts the executable's internal runtime to a private temporary location automatically when it starts. On Linux, make the downloaded file executable with `chmod +x GTMO-linux-x86_64` and launch it with `./GTMO-linux-x86_64`.
+GTMO is currently in beta. Each release page lists the downloads available for that version and platform. Windows x64 and Linux x86_64 are the supported desktop targets; older beta releases may not include both builds.
 
-For development:
+The desktop app is distributed as a single executable with its Python and Qt runtime. ExifTool and Android Debug Bridge are downloaded from their official publishers, verified and cached automatically when first needed. An internet connection is required for the first download of each component.
 
-    python -m pip install -e .
-    python run.py
+On Linux, make the downloaded file executable before launching it:
 
-Run the command-line interface with python -m gtmo. Build the native single-file application on the current platform (Windows or Linux) with:
+```bash
+chmod +x GTMO-linux-x86_64
+./GTMO-linux-x86_64
+```
 
-    python -m pip install -e ".[build]"
-    python build.py
+## Before your first run
 
-Supported desktop platforms are Windows x64 and Linux x86_64. macOS is not a supported target.
+GTMO can make changes to media metadata and transfer files. Start with a copy of a small collection:
 
-## Project structure
+1. Choose **Google Takeout export** or **Existing photo/video folder**.
+2. Select the source folder.
+3. Review the preview, planned changes and unresolved items.
+4. Run the workflow only when the preview looks right.
 
-The Python package lives in gtmo/. The engine coordinates shared media workflows; takeout.py owns archive inventory and extraction; cli.py owns terminal interaction; app.py owns the compact desktop interface; android.py contains ADB transport; reports.py writes inventory/audit reports; tools.py handles ExifTool, 7-Zip and managed components. Tests are in tests/, documentation is in docs/, and GitHub automation is in .github/workflows/. The repository root is reserved for the project overview, build configuration, build script, notices and Git configuration.
+Keep your original media and Takeout export until you have checked the results.
 
-The desktop launcher is run.py. The runtime version has one source: gtmo.__version__ in gtmo/__init__.py.
+## Safety
 
-## Development checks
+- Every discovered Takeout media file stays accounted for, including unmatched and surplus files.
+- Preview changes before live processing.
+- SQLite stores processing and recovery state.
+- JSON sidecar archival is separate from date correction.
+- Local files are retained when Android transfer verification fails.
 
-    python -m unittest discover -s tests -p "test_*.py" -v
-    python -m compileall -q gtmo tests build.py run.py
+## Run from source
 
-GitHub Actions runs regression and desktop tests on Windows and Ubuntu with Python 3.10–3.13. Native single-file builds are checked on both platforms.
+Requires Python 3.10 or newer.
 
-## Documentation
+```bash
+python -m pip install -e .
+python run.py
+```
 
-- Architecture: docs/architecture.md
-- Desktop interface: docs/gui.md
-- Version history: docs/CHANGELOG.md
-- Third-party notices: NOTICE.md
+To use the command-line interface:
+
+```bash
+python -m gtmo
+```
+
+To build a native executable on Windows or Linux:
+
+```bash
+python -m pip install -e ".[build]"
+python build.py
+```
+
+## Project documentation
+
+- [Desktop interface](docs/gui.md)
+- [Architecture and project structure](docs/architecture.md)
+- [Version history](docs/CHANGELOG.md)
+- [Third-party notices](NOTICE.md)
