@@ -1,4 +1,3 @@
-import gtmo
 import hashlib
 import io
 import sys
@@ -570,14 +569,14 @@ class ExistingMediaFolderTests(unittest.TestCase):
             photo.write_bytes(b"photo")
             video.write_bytes(b"video")
 
-            config = gtmo.Config(target_dir=root)
-            context = gtmo.PipelineContext(config, "FOLDER DATE PREVIEW")
-            gtmo._block_load_repair_inventory(context)
+            config = GTMO.Config(target_dir=root)
+            context = GTMO.PipelineContext(config, "FOLDER DATE PREVIEW")
+            GTMO._block_load_repair_inventory(context)
 
             self.assertEqual(context.state["metadata_records"], [])
             self.assertEqual(len(context.state["items"]), 2)
 
-            gtmo.resolve_dates(
+            GTMO.resolve_dates(
                 context.state["items"],
                 context.state["csv_map"],
                 context.state["json_index"],
@@ -585,15 +584,15 @@ class ExistingMediaFolderTests(unittest.TestCase):
             )
 
             items = {item.name: item for item in context.state["items"]}
-            self.assertEqual(items[photo.name].media_type, gtmo.MediaType.PHOTO)
-            self.assertEqual(items[video.name].media_type, gtmo.MediaType.VIDEO)
+            self.assertEqual(items[photo.name].media_type, GTMO.MediaType.PHOTO)
+            self.assertEqual(items[video.name].media_type, GTMO.MediaType.VIDEO)
             self.assertEqual(items[photo.name].capture_dt, datetime(2024, 5, 14, 14, 32, 17))
             self.assertEqual(items[video.name].capture_dt, datetime(2024, 5, 15, 10, 0, 0))
-            self.assertEqual(items[photo.name].date_source, gtmo.DateSource.FILENAME)
-            self.assertEqual(items[video.name].date_source, gtmo.DateSource.FILENAME)
+            self.assertEqual(items[photo.name].date_source, GTMO.DateSource.FILENAME)
+            self.assertEqual(items[video.name].date_source, GTMO.DateSource.FILENAME)
 
-            gtmo.write_metadata_accounting(
-                config, [], context.state["items"], gtmo.RunStats(), "DATE REPAIR PREVIEW"
+            GTMO.write_metadata_accounting(
+                config, [], context.state["items"], GTMO.RunStats(), "DATE REPAIR PREVIEW"
             )
             report = (root / "summary.txt").read_text(encoding="utf-8")
             self.assertIn("MEDIA FOLDER INVENTORY", report)
