@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   audit:
-    name: Build and inspect the single-file Windows executable
+    name: Build and verify the optimized single-file Windows executable
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
@@ -29,114 +29,38 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Build standalone executable
         run: python build.py
-      - name: Build lean packaging experiment
+      - name: Smoke-test standalone Windows application
         shell: pwsh
         run: |
-          @'
-          from pathlib import Path
-          from PyInstaller.building.build_main import Analysis, EXE, PYZ
-          from PyInstaller.building.datastruct import TOC
-
-          root = Path.cwd()
-          analysis = Analysis(
-              [str(root / "run.py")],
-              pathex=[str(root)],
-              binaries=[],
-              datas=[(str(root / "NOTICE.md"), "licenses")],
-              hiddenimports=[],
-              hookspath=[],
-              hooksconfig={},
-              runtime_hooks=[],
-              excludes=[],
-              noarchive=False,
-              optimize=0,
-          )
-
-          keep_plugins = {
-              "pyside6/plugins/platforms/qwindows.dll",
-              "pyside6/plugins/platforms/qoffscreen.dll",
+          $process = Start-Process -FilePath "dist/GTMO.exe" -ArgumentList @("-platform", "offscreen") -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $process.Refresh()
+            if ($process.HasExited) { throw "GTMO exited during its five-second Qt startup check (exit $($process.ExitCode))." }
+          } finally {
+            if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
           }
-
-          def remove_from_lean_build(destination):
-              normalized = destination.replace("\\", "/").casefold()
-              if normalized == "pyside6/opengl32sw.dll":
-                  return True
-              if normalized.startswith("pyside6/plugins/"):
-                  return normalized not in keep_plugins
-              return False
-
-          analysis.binaries = TOC(
-              entry for entry in analysis.binaries
-              if not remove_from_lean_build(entry[0])
-          )
-
-          archive = PYZ(analysis.pure)
-          EXE(
-              archive,
-              analysis.scripts,
-              analysis.binaries,
-              analysis.datas,
-              [],
-              name="GTMO-lean",
-              debug=False,
-              bootloader_ignore_signals=False,
-              strip=False,
-              upx=True,
-              upx_exclude=[],
-              runtime_tmpdir=None,
-              console=False,
-              disable_windowed_traceback=False,
-              argv_emulation=False,
-              target_arch=None,
-              codesign_identity=None,
-              entitlements_file=None,
-          )
-          '@ | Set-Content -Encoding UTF8 "GTMO-lean.spec"
-          python -m PyInstaller --clean --noconfirm --distpath dist-lean --workpath build/pyinstaller-lean GTMO-lean.spec
-          if (!(Test-Path "dist-lean/GTMO-lean.exe")) { throw "Lean executable was not created." }
-          $process = Start-Process -FilePath "dist-lean/GTMO-lean.exe" -ArgumentList @("-platform", "offscreen") -PassThru
-          Start-Sleep -Seconds 5
-          $process.Refresh()
-          if ($process.HasExited) { throw "Lean executable exited during the five-second Qt startup check (exit $($process.ExitCode))." }
-          Stop-Process -Id $process.Id -Force
-      - name: Compare package sizes
+      - name: Report package size
         shell: pwsh
         run: |
-          $baseline = (Get-Item "dist/GTMO.exe").Length
-          $lean = (Get-Item "dist-lean/GTMO-lean.exe").Length
-          $saved = $baseline - $lean
+          $baseline = 43033667
+          $optimized = (Get-Item "dist/GTMO.exe").Length
+          $saved = $baseline - $optimized
           $percent = [math]::Round(($saved / $baseline) * 100, 2)
-          $report = "package-size-comparison.txt"
-          "GTMO Windows single-file package comparison" | Set-Content $report
+          $report = "package-size-report.txt"
+          "GTMO Windows single-file package" | Set-Content $report
           "Commit: $env:GITHUB_SHA" | Add-Content $report
-          "Baseline: $baseline bytes ($([math]::Round($baseline / 1MB, 2)) MiB)" | Add-Content $report
-          "Lean experiment: $lean bytes ($([math]::Round($lean / 1MB, 2)) MiB)" | Add-Content $report
-          "Saved: $saved bytes ($percent%)" | Add-Content $report
-          "Retained Qt plugins: qwindows.dll and qoffscreen.dll" | Add-Content $report
-          "Removed Qt software OpenGL library and optional plugin directories" | Add-Content $report
-          "" | Add-Content $report
-          "Largest items in lean PyInstaller build:" | Add-Content $report
-          Get-ChildItem "build/pyinstaller-lean" -Recurse -File |
-            Sort-Object Length -Descending |
-            Select-Object -First 80 |
-            ForEach-Object {
-              "{0,12:N0}  {1}" -f $_.Length, $_.FullName.Substring((Get-Location).Path.Length + 1)
-            } | Add-Content $report
-          "" | Add-Content $report
-          "PyInstaller warnings:" | Add-Content $report
-          Get-ChildItem "build/pyinstaller-lean" -Recurse -Filter "warn-*.txt" -File |
-            ForEach-Object {
-              "---- $($_.Name) ----" | Add-Content $report
-              Get-Content $_.FullName | Add-Content $report
-            }
+          "Previous package: $baseline bytes ($([math]::Round($baseline / 1MB, 2)) MiB)" | Add-Content $report
+          "Optimized package: $optimized bytes ($([math]::Round($optimized / 1MB, 2)) MiB)" | Add-Content $report
+          "Reduction: $saved bytes ($percent%)" | Add-Content $report
+          "Qt runtime retains the Windows GUI and offscreen test platforms." | Add-Content $report
           Get-Content $report
       - uses: actions/upload-artifact@v4
         with:
-          name: gtmo-windows-package-comparison
+          name: gtmo-windows-optimized-build
           path: |
-            package-size-comparison.txt
             dist/GTMO.exe
-            dist-lean/GTMO-lean.exe
-            build/pyinstaller-lean
+            package-size-report.txt
+            build/pyinstaller
           if-no-files-found: error
           retention-days: 7
