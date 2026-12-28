@@ -92,7 +92,7 @@ jobs:
               entitlements_file=None,
           )
           '@ | Set-Content -Encoding UTF8 "GTMO-lean.spec"
-          python -m PyInstaller --clean --noconfirm --distpath dist-lean --workpath build/pyinstaller-lean --specpath build/pyinstaller-lean GTMO-lean.spec
+          python -m PyInstaller --clean --noconfirm --distpath dist-lean --workpath build/pyinstaller-lean GTMO-lean.spec
           if (!(Test-Path "dist-lean/GTMO-lean.exe")) { throw "Lean executable was not created." }
           $process = Start-Process -FilePath "dist-lean/GTMO-lean.exe" -ArgumentList @("-platform", "offscreen") -PassThru
           Start-Sleep -Seconds 5
