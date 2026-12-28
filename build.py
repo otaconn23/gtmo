@@ -23,17 +23,26 @@ def main() -> int:
     dist.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
 
-    command = [
-        sys.executable, "-m", "PyInstaller",
-        "--clean", "--noconfirm", "--onefile", "--windowed",
-        "--name", EXECUTABLE_NAME.removesuffix(".exe"),
-        "--paths", str(ROOT),
-        "--distpath", str(dist),
-        "--workpath", str(work),
-        "--specpath", str(work),
-        "--add-data", f"{ROOT / 'NOTICE.md'}{os.pathsep}licenses",
-        str(ROOT / "run.py"),
-    ]
+    if SYSTEM == "windows":
+        command = [
+            sys.executable, "-m", "PyInstaller",
+            "--clean", "--noconfirm",
+            "--distpath", str(dist),
+            "--workpath", str(work),
+            str(ROOT / "GTMO.spec"),
+        ]
+    else:
+        command = [
+            sys.executable, "-m", "PyInstaller",
+            "--clean", "--noconfirm", "--onefile", "--windowed",
+            "--name", EXECUTABLE_NAME.removesuffix(".exe"),
+            "--paths", str(ROOT),
+            "--distpath", str(dist),
+            "--workpath", str(work),
+            "--specpath", str(work),
+            "--add-data", f"{ROOT / 'NOTICE.md'}{os.pathsep}licenses",
+            str(ROOT / "run.py"),
+        ]
     print(f"Building {EXECUTABLE_NAME}…", flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
 
