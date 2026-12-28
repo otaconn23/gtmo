@@ -1,3 +1,9 @@
+## Unreleased — Smaller Windows executable
+
+- Keep Windows distribution as one standalone `GTMO.exe`; no installer, adjacent runtime folder or second download is required.
+- Remove the unused Qt software-OpenGL runtime and optional Qt plugins from the Windows package while retaining the Windows GUI and offscreen test platforms.
+- Reduce the measured Windows executable from 41.04 MiB to 31.86 MiB (22.36%) without changing media-processing code or runtime dependencies.
+
 ## 5.7.0-beta.5 — Leaner processing architecture
 
 - Move interactive CLI prompts, menu routing and terminal summaries into `gtmo/cli.py`.
